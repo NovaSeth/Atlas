@@ -222,6 +222,19 @@ Upgrade note (after an upgrade): an existing `resident.env` without these keys g
 your file; it does not add the keys). If the resident relied on another plugin or a connector, add it to the allowlist,
 or set both keys to `all`.
 
+The process environment never decides: the script clears every key of the env file before parsing it, so only
+`/etc/atlas/resident.env` (or the defaults) counts.
+
+Known limits:
+
+- The plugin listing runs as the agent account on its own `~/.claude`, so an agent can make it fail and get one start
+  without the plugin restriction (plugins only; MCP stays restricted). It is loud: a `Toolset WARNING:` line in the log
+  and in `BOOT`. Watch `BOOT` for that line.
+- The allowlist matches plugin ids (`name@marketplace`), not their source: whoever controls the agent's marketplaces
+  can change what an allowed id contains.
+- `RESIDENT_ENV_TRUSTED_UID` and `RESIDENT_ENV_TRUSTED_ROOT` are test seams read from the process environment. The
+  systemd unit must never set them.
+
 ## Logins and restarts
 
 A restart must not log the agent out. Every login lives in a file in the agent account's home directory, which a
