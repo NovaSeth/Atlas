@@ -726,6 +726,15 @@ def cmd_replay(args):
     return 1 if state_failure else 0
 
 
+def cmd_wake_dir(args):
+    """Print the resident wake directory (wake_state_dir) for the sensor's --once state; exit 1 when there is none."""
+    d = wake_state_dir(args.bus_file)
+    if d is None:
+        return 1
+    print(d)
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -744,9 +753,11 @@ def main(argv=None):
     r.add_argument("inode", type=int)
     r.add_argument("seen_file")
     r.add_argument("--redact-untrusted", action="store_true")
+    w = sub.add_parser("wake-dir")
+    w.add_argument("bus_file", nargs="?")
     args = ap.parse_args(argv)
     try:
-        return {"emit": cmd_emit, "follow": cmd_follow, "replay": cmd_replay}[args.cmd](args)
+        return {"emit": cmd_emit, "follow": cmd_follow, "replay": cmd_replay, "wake-dir": cmd_wake_dir}[args.cmd](args)
     except KeyboardInterrupt:
         return 0
 

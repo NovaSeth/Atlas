@@ -37,14 +37,32 @@ until a human message arrives); see "Taint gate" in the README.
 
 ## 2. Arm the watch: wake on events, never poll
 
-In the agent session, start the session sensor under the monitor tool (Claude Code: the Monitor tool, with the
-longest timeout it allows):
+In the agent session, run the session sensor as a background command that wakes the agent when it exits (Claude
+Code: Bash with `run_in_background`). The first arm of a session adds `--reset` (forget the saved key, so a standing
+ALERT is shown); after the agent has handled what it printed it runs the command again without `--reset`:
 
 ```bash
-SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh
+SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once --reset
+SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once
 ```
 
-It prints a line only when something **changes**:
+Why: a Monitor tool kills its command after 30 minutes and every expiry is a full-context agent turn caused by
+nothing (15 in one quiet day on the reference host). `--once` exits after the first burst (the first line, then 2 s
+for lines of the same moment), so the agent costs **one turn per real event and none on a quiet day**; the agent
+can still be talked to between events. Without `--once` the sensor is unchanged: the fallback for a harness with no
+run-until-exit background command is the Monitor tool on the command without `--once` and `--reset` (Claude Code:
+the longest timeout it allows), re-armed on expiry.
+
+`--once` keeps three owner-only files (0600, directory 0700) in the resident wake directory (the one
+`bus.py wake-dir` prints; never the Atlas state directory, which the resident cannot write), so a re-arm neither
+repeats nor loses anything: `sensor-key` (the last state key: the same standing ALERT is not printed again, a
+changed one is; a return to `clear` is saved, never printed), `sensor-bus-mark` (size and inode of the bus file
+when the previous run's follower started and when it exited: the next run replays the gap through the same filter)
+and `sensor-seen` (fingerprints already shown, last hour). `--reset` forgets only the key. When that directory is
+not usable the sensor prints one line `ATLAS SENSOR: once state not usable ...` and works in memory (a re-arm may
+repeat a standing ALERT). A run that is stopped (SIGTERM, SIGINT) stops everything it started.
+
+Without `--once` it prints a line only when something **changes**:
 
 - `ATLAS ALERT: <first 300 characters>` - a new or changed, unacknowledged ALERT (control, zero-width and bidi characters and ANSI sequences removed);
 - `HH:MM ALERT|CRITICAL <sensor>: <what> [<fingerprint>]` - a bus event of severity `alert` or higher (each
@@ -54,8 +72,8 @@ It prints a line only when something **changes**:
 - `clear — previous event has subsided`.
 
 Silence costs nothing. Do **not** run a periodic "check the server" loop inside the session: every tick re-reads the
-whole context (measured once at about 100 million tokens in a day for a patrol that found nothing). When the monitor
-expires, re-arm it; the sensor's own silence is not proof of health, which is why escalation exists.
+whole context (measured once at about 100 million tokens in a day for a patrol that found nothing). In the Monitor
+fallback, re-arm it when it expires; the sensor's own silence is not proof of health, which is why escalation exists.
 
 ## 3. Tell Atlas whether the agent is present
 
@@ -132,7 +150,7 @@ and stays attachable. This is not an official Claude Code feature; the exact ins
 - `examples/resident/start-resident.sh` - honours `RESIDENT-OFF`, refuses a second session, waits for the network,
   checks the logins, writes `BOOT` into the resident's notes directory, then starts a fresh session whose first prompt points the agent to
   `AGENTS.md`, `BOOT` and `AFTER-REBOOT.md` (absolute paths in that directory; a legacy `AFTER-REBOOT.md` left in the state directory
-  is named too, read-only) and tells it to re-arm the session sensor. `--dry-run` prints what it
+  is named too, read-only) and tells it to arm the session sensor (`--once --reset`; Monitor fallback). `--dry-run` prints what it
   would do. Exit 2 = bad setup (the env file is parsed as KEY=VALUE lines, never executed, and quoted when a value has spaces: `KEY="a b"`; it sets the trust level, so it must be a regular file owned by root and not writable by group/other: `root:root 0644`. The human owns the trust level; the agent account must not be able to raise its own), 3 = a login is missing, 4 = `claude` not found.
 
 ### Choose the trust level
@@ -148,7 +166,7 @@ while it is empty or not one of these four values (exit 2, "choose a permission 
   account has.
 
 Risk: this starts an AI with shell access at boot, with nobody watching; the account's rights limit it. Then set
-`SENTINEL_RESIDENT_UNIT=atlas-resident.service` (step 3). Whatever starts the agent, it must re-arm the session
+`SENTINEL_RESIDENT_UNIT=atlas-resident.service` (step 3). Whatever starts the agent, it must arm the session
 sensor (step 2) at the start of every session. Until it is back, the router sends critical events to the human and
 escalation reports `resident-dead`.
 
@@ -309,9 +327,11 @@ You are the resident AI assistant on this host, working for its operator. Atlas
 (code /opt/atlas, state /var/lib/atlas) detects drift and intrusions and escalates
 to the human without you; you add investigation and a verdict.
 
-At the start of every session, run this under your monitor tool and re-arm it when
-it expires; never poll in a loop:
-  SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh
+At the start of every session, run this as a background command that wakes you when it
+exits (Claude Code: Bash with run_in_background), and run it again without --reset after
+you have handled what it printed; never poll in a loop:
+  SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once --reset
+Without such a tool: your monitor tool on the command without --once and --reset, re-armed on expiry.
 
 On every line it prints, follow the alert procedure in /opt/atlas/AGENTS.md:
 read Atlas data first, verify by probing system state (not raw logs), read raw

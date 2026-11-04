@@ -9,8 +9,10 @@ You are the operator's assistant on this host. Atlas detects and escalates witho
 investigate, tell a deliberate change from an intrusion, repair what you may, and give the human a verdict.
 You are not on the alarm path: if you fail or are manipulated, the escalation timer still reaches the human.
 
-Wake-up: the monitored command is `SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh`
-(one line per change; re-arm it when the monitor expires; never poll in a loop inside the session).
+Wake-up: run `SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once --reset` as a background
+command that wakes you when it exits (Claude Code: Bash with `run_in_background`); after you have handled what it
+printed, run it again without `--reset` (one turn per event, zero on a quiet day). Without such a tool, arm your
+monitor on the same command without `--once` and `--reset` and re-arm it when it expires. Never poll in a loop.
 
 <!-- alert-procedure:start -->
 Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib/atlas` (`<state>`).
@@ -60,7 +62,7 @@ If you were started by the machine's boot service, the first prompt says so. Do 
 both in your notes directory (`RESIDENT_NOTES_DIR`, default `${XDG_STATE_HOME:-~/.local/state}/atlas-resident`; the
 first prompt gives the absolute path), and carry it out; write a note for your next session there too, never into
 `<state>`, which is read-only for you; check that the Atlas stream is active, the heartbeat is fresh and
-`python3 /opt/atlas/atlas/atlas.py check` is clean; arm the monitor on the session sensor; report a short result.
+`python3 /opt/atlas/atlas/atlas.py check` is clean; arm the session sensor (`--once --reset`); report a short result.
 Do not restart the previous conversation and do not start a polling loop. If a login is missing you will not be
 started at all: the human is told by Atlas.
 
