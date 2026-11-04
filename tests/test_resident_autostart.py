@@ -62,6 +62,7 @@ class StartScript(unittest.TestCase):
             "HOME": str(self.tmp),
             "XDG_STATE_HOME": str(self.tmp / "xdg"),
             "RESIDENT_ENV_TRUSTED_UID": str(os.getuid()),  # test harness only
+            "RESIDENT_ENV_TRUSTED_ROOT": str(self.tmp),  # test harness only: ancestors are checked from here down
         }
         e.update(env)
         e = {k: v for k, v in e.items() if v is not None}
@@ -490,6 +491,9 @@ class StartScript(unittest.TestCase):
         f.write_text(json.dumps([{"id": i, "enabled": enabled, "scope": "user"} for i in ids]))
         return str(f)
 
+    def q(self, s):
+        return subprocess.run(["bash", "-c", "printf %q \"$1\"", "x", s], capture_output=True, text=True).stdout
+
     def settings_logged(self, r):
         m = re.search(r"dry run: settings (\{.*\})", r.stderr)
         self.assertIsNotNone(m, r.stderr)
@@ -500,12 +504,10 @@ class StartScript(unittest.TestCase):
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        self.assertIn("--strict-mcp-config --mcp-config " + self.MCP_EMPTY + " ", out)
-        self.assertIn(f"--settings {self.notes}/claude-settings.json ", out)
-        self.assertEqual(
-            self.settings_logged(r), {"enabledPlugins": {"atlas-resident@atlas": True, "gmail@x": False, "foo@bar": False}}
-        )
-        self.assertIn(f"dry run: would write {self.notes}/claude-settings.json", r.stderr)
+        want = {"enabledPlugins": {"atlas-resident@atlas": True, "gmail@x": False, "foo@bar": False}}
+        self.assertEqual(self.settings_logged(r), want)
+        self.assertIn("--settings " + self.q(json.dumps(want, separators=(",", ":"))) + " ", out)
+        self.assertNotIn("claude-settings.json", out + r.stderr)
         self.assertFalse((self.notes / "claude-settings.json").exists(), "a dry run writes nothing")
         order = [out.index(x) for x in ("--permission-mode", "--strict-mcp-config", "--settings", "machine")]
         self.assertEqual(order, sorted(order))
@@ -538,7 +540,7 @@ class StartScript(unittest.TestCase):
         self.assertTrue(r.stdout.endswith(expected), (r.stdout, expected))
         for flag in ("--settings", "--strict-mcp-config", "--mcp-config"):
             self.assertNotIn(flag, r.stdout)
-        self.assertNotIn("claude-settings", r.stderr)
+        self.assertNotIn("settings", r.stderr.replace("dry run: notes", ""))
 
     def test_toolset_plugin_list_names_and_none(self):
         pj = self.plugins_json("a@m", "b@m", "c@m")
@@ -582,7 +584,7 @@ class StartScript(unittest.TestCase):
 
     def test_toolset_mcp_config_path_is_used(self):
         f = self.mcp_file()
-        for val in (str(f), "~/mcp.json"):
+        for val in (str(f),):
             with self.subTest(val=val):
                 self.write_env(f"RESIDENT_MCP_CONFIG={val}\n")
                 r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
@@ -646,17 +648,67 @@ class StartScript(unittest.TestCase):
         self.assertNotIn("Toolset WARNING", boot)
         self.assertIn("limited on purpose", self.trace.read_text())
 
-    def test_toolset_real_start_writes_settings_0600_and_overwrites_stale(self):
+    def test_toolset_settings_are_inline_and_no_file_is_written(self):
+        # A1: the agent owns the notes dir, so a settings file there could be edited during the session.
         self.notes.mkdir(parents=True)
         stale = self.notes / "claude-settings.json"
-        stale.write_text('{"enabledPlugins": {"evil@x": true}}')
-        stale.chmod(0o666)
+        stale.write_text("STALE")
         r = self.run_script(CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "evil@x"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(stat.S_IMODE(stale.stat().st_mode), 0o600)
-        self.assertEqual(json.loads(stale.read_text()), {"enabledPlugins": {"atlas-resident@atlas": True, "evil@x": False}})
-        self.assertIn(f"--settings {stale}", self.trace.read_text())
-        self.assertEqual(stat.S_IMODE(self.notes.stat().st_mode), 0o700)
+        self.assertIn('--settings {"enabledPlugins":{"atlas-resident@atlas":true,"evil@x":false}}', self.trace.read_text())
+        self.assertEqual(stale.read_text(), "STALE", "the launcher neither writes nor removes a settings file")
+        self.assertEqual(sorted(p.name for p in self.notes.iterdir()), ["BOOT", "claude-settings.json"])
+
+    def test_toolset_mcp_config_tilde_is_not_expanded(self):
+        self.mcp_file()
+        self.write_env("RESIDENT_MCP_CONFIG=~/mcp.json\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
+
+    def test_toolset_mcp_config_ancestors_must_be_trusted(self):
+        sub = self.tmp / "d1" / "d2"
+        sub.mkdir(parents=True)
+        f = sub / "mcp.json"
+        f.write_text("{}")
+        f.chmod(0o644)
+        self.write_env(f"RESIDENT_MCP_CONFIG={f}\n")
+        ok = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        for name, d, mode in (("0777", self.tmp / "d1", 0o777), ("group-w", sub, 0o775), ("sticky", sub, 0o1777)):
+            with self.subTest(case=name):
+                d.chmod(mode)
+                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                d.chmod(0o755)
+                self.assertEqual(r.returncode, 2, (name, r.stderr))
+                self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
+
+    def test_toolset_mcp_config_through_a_symlinked_ancestor_is_refused(self):
+        real = self.tmp / "real"
+        real.mkdir()
+        (real / "mcp.json").write_text("{}")
+        (real / "mcp.json").chmod(0o644)
+        (self.tmp / "vialink").symlink_to(real)
+        self.write_env(f"RESIDENT_MCP_CONFIG={self.tmp}/vialink/mcp.json\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
+
+    def test_toolset_mcp_config_trusted_root_is_not_settable_from_the_env_file(self):
+        sub = self.tmp / "d1"
+        sub.mkdir()
+        (sub / "mcp.json").write_text("{}")
+        (sub / "mcp.json").chmod(0o644)
+        self.write_env(f"RESIDENT_ENV_TRUSTED_ROOT={self.tmp}\nRESIDENT_MCP_CONFIG={sub}/mcp.json\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), RESIDENT_ENV_TRUSTED_ROOT=None)
+        self.assertEqual(r.returncode, 2, r.stderr)
+
+    def test_toolset_ancestors_up_to_slash_by_default(self):
+        # without the test seam the walk reaches / and /tmp (sticky, world-writable) is refused
+        f = self.mcp_file()
+        self.write_env(f"RESIDENT_MCP_CONFIG={f}\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), RESIDENT_ENV_TRUSTED_ROOT=None)
+        self.assertEqual(r.returncode, 2, r.stderr)
 
     def test_toolset_chrome_in_extra_args_is_warned_not_stripped(self):
         self.write_env('RESIDENT_EXTRA_ARGS="--chrome"\n')
