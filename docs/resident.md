@@ -176,6 +176,52 @@ An upgrade run keeps an existing `resident.env` and prints the values it holds.
 To change them later, edit the two lines as root, then `sudo systemctl restart atlas-resident`. Restarting ends the
 current session: the resident starts fresh with the new model and effort.
 
+## Toolset
+
+The resident starts with the minimum toolset, not with everything the account has. Claude Code loads into every
+session each plugin enabled in the user's `~/.claude/settings.json`, every connector synced from claude.ai (mail,
+drive, calendar, ...) and every user or project MCP server. The resident usually runs in `bypassPermissions` and reads
+untrusted text (logs, mail, web pages), so each extra tool, above all a connector into your mailbox or drive, is blast
+radius for a prompt injection, and it costs startup context for nothing.
+
+The start script restricts only the resident process, with command-line flags built from `/etc/atlas/resident.env`
+(root-owned, so the agent account cannot widen its own tools). Your own interactive sessions are not changed.
+
+- `RESIDENT_PLUGINS` - space-separated plugin ids (`name@marketplace`) that stay enabled. Default
+  `atlas-resident@atlas`. `all` = no plugin restriction; `none` = every installed plugin off. `all` and `none` only as
+  the whole value. At each start the script runs `claude plugin list --json` and writes
+  inline settings JSON (one `--settings` argument, no file the agent could edit) that disables every installed plugin not on the
+  list. An id on the list that is not installed is logged as a warning and left out.
+- `RESIDENT_MCP_CONFIG` - empty (default) = no MCP servers at all: `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`,
+  which also drops claude.ai connectors and project `.mcp.json` files. `all` = no MCP restriction. Or the absolute path
+  of an MCP config file to use instead (no `~`): a regular file, owned by root, not group/other-writable, and every
+  directory above it (up to `/`) owned by root and not group/other-writable, with no symlink in the path (a sticky
+  directory such as `/tmp` does not count). Otherwise the agent could swap the file after the check. Keep it e.g. in
+  `/etc/atlas/`. Its content is read by claude itself, never put on a command line.
+
+```
+RESIDENT_PLUGINS="atlas-resident@atlas"
+RESIDENT_MCP_CONFIG=
+```
+
+An invalid value makes the start script exit 2 and name the key. Each start logs `toolset: plugins ...` and
+`toolset: MCP ...` and writes the same in a `Toolset:` line in `BOOT`; the prompt tells the session that its tools are
+limited on purpose.
+
+How to widen: add the plugin id to `RESIDENT_PLUGINS` (see `claude plugin list`), or point `RESIDENT_MCP_CONFIG` at a
+root-owned config file holding only the servers you want, then `sudo systemctl restart atlas-resident`. `all` for both
+keys restores the old behaviour exactly (no extra flag).
+
+If the plugins cannot be listed, the resident still starts, without the plugin restriction: the log and `BOOT` carry a
+`Toolset WARNING:` line. The MCP restriction always applies.
+
+`--chrome` in `RESIDENT_EXTRA_ARGS` is your explicit choice and is kept, but it loads the claude-in-chrome tools
+whatever the allowlist says; the script logs a warning while the allowlist is active.
+
+Upgrade note (after an upgrade): an existing `resident.env` without these keys gets the minimum on its next start (the installer keeps
+your file; it does not add the keys). If the resident relied on another plugin or a connector, add it to the allowlist,
+or set both keys to `all`.
+
 ## Logins and restarts
 
 A restart must not log the agent out. Every login lives in a file in the agent account's home directory, which a
