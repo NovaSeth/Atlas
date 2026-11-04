@@ -175,6 +175,32 @@ class Once(unittest.TestCase):
         self.assertEqual(len(out2), 1, out2)
         self.assertIn("second thing", out2[0])
 
+    def test_4c_alert_appended_during_settle_is_printed_once_by_the_next_run(self):
+        stub = self.d / "idle-bus"  # a follower that reads nothing: the late alert stays unread at exit
+        stub.write_text("#!/bin/sh\nsleep 300\n")
+        stub.chmod(0o755)
+        bus_file = self.atlas / "events.jsonl"
+        bus_file.write_text("")
+        self.set_alert("standing")
+        p1 = self.start("--once", SENTINEL_BUS_CMD=str(stub), SENTINEL_ONCE_SETTLE="2")
+        for _ in range(100):
+            if self.out(p1):
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.out(p1), "no burst")
+        bus.emit(make_event(sensor="atlas.patrol", what="late thing", fingerprint="t:late"), path=bus_file)
+        p1.wait(timeout=10)
+        self.assertEqual(p1.returncode, 0)
+        self.assertFalse([l for l in self.out(p1) if "late thing" in l])
+        p2 = self.run_to_exit("--once", SENTINEL_BUS_CMD=str(stub))
+        out2 = self.out(p2)
+        self.assertEqual(len(out2), 1, out2)
+        self.assertIn("late thing", out2[0])
+        p3 = self.start("--once", SENTINEL_BUS_CMD=str(stub))
+        time.sleep(3.5)
+        self.assertIsNone(p3.poll(), "a printed alert must not be printed again")
+        self.assertEqual(self.out(p3), [])
+
     def test_5_clear_is_saved_but_never_printed_and_does_not_end_the_run(self):
         self.set_alert("boom")
         self.run_to_exit("--once")
@@ -212,7 +238,8 @@ class Once(unittest.TestCase):
             self.assertEqual(oct((self.state / n).stat().st_mode & 0o777), "0o600", n)
 
     def test_usage_errors(self):
-        for args in (["--bogus"], ["--reset"], ["--once", "x"]):
+        for args in (["--bogus"], ["--reset"], ["--once", "x"], ["--bogus", "--once"], ["--once", "--bogus"],
+                     ["--once", "--reset", "--bogus"], ["--bogus", "--once", "--reset"]):
             r = subprocess.run(["bash", SENSOR, *args], env=self.env(), capture_output=True, text=True, timeout=10)
             self.assertEqual(r.returncode, 2, args)
             self.assertIn("usage", r.stderr)
