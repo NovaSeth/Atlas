@@ -381,15 +381,15 @@ You should see the Claude Code prompt and a line saying Remote Control is active
 
 ```text
 You are the resident of this host, watched by Atlas (code /opt/atlas, state /var/lib/atlas). Follow
-/opt/atlas/AGENTS.md. Now arm your Monitor tool once on this command, with the longest timeout it allows,
-and re-arm it when it expires. Never run a polling loop.
-SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh
+/opt/atlas/AGENTS.md. Now run this command with the Bash tool and run_in_background, so you are woken when it
+exits. After you have handled what it printed, run it again without --reset. Never run a polling loop.
+SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once --reset
 ```
 
-Claude starts the Monitor and replies that it is armed. Claude Code may ask your permission before it uses a tool (for example the Monitor, or reading files under
+Claude starts the command in the background and replies that it is armed. (Only if Claude has no background command: arm the Monitor tool on the same command without `--once` and `--reset` and re-arm it when it expires, every 30 minutes in Claude Code.) Claude Code may ask your permission before it uses a tool (for example Bash, or reading files under
 `/opt/atlas`, outside this directory). Approve at the terminal, or from the phone in the same session. An unanswered
-question stalls Claude, though not the alarm path: Atlas still mails you. Silence from then on is normal: the sensor prints a line only
-when something changes.
+question stalls Claude, though not the alarm path: Atlas still mails you. Silence from then on is normal: the sensor prints something only
+when something happens.
 
 Now detach from tmux without stopping Claude: press `Ctrl+b`, release, then `d`.
 

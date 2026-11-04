@@ -158,9 +158,10 @@ with read-only tools). Step by step, in detail in [docs/resident.md](docs/reside
    `atlas` user). Give it `/opt/atlas/AGENTS.md`, or with Claude Code load the plugin:
    `claude --plugin-dir /opt/atlas/agent/claude-code` for one session, or persistently
    `claude plugin marketplace add /opt/atlas/agent` and `claude plugin install atlas-resident@atlas`.
-2. Arm the watch with the agent's monitor tool (Claude Code: Monitor) on
-   `SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh`: one line per state change, no polling;
-   re-arm it when it expires.
+2. Arm the watch: run `SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once --reset` as a
+   background command that wakes the agent when it exits (Claude Code: Bash with `run_in_background`); after handling
+   what it printed, run it again without `--reset`. No polling. Only if the harness has no such command: the agent's
+   monitor tool (Claude Code: Monitor) on the same command without `--once` and `--reset`, re-armed when it expires.
 3. Set `SENTINEL_RESIDENT_UNIT` and/or `SENTINEL_RESIDENT_SCREEN` in `sentinel.env`, so the router and escalation
    know whether the agent is present (absent agent = critical events go straight to the human).
 4. Optionally start the session from a systemd unit after a reboot (shipped template and start script, see
@@ -221,7 +222,8 @@ logged as `switch-off`). Remove the file to turn it back on. A file anywhere els
 
 `extra_untrusted_tools` are exact tool names, or prefixes when they end in `*`; calling one taints the session.
 `extra_untrusted_paths` are absolute files or directories treated like `/var/log`. `extra_monitor_commands` are exact
-Monitor commands that stay allowed while tainted (the Atlas session sensor always is). An invalid file is ignored
+Monitor commands that stay allowed while tainted (the Atlas session sensor always is; the `--once` background form
+is not yet on the gate's allowlist, a known limit and follow-up, so a tainted session falls back to the Monitor form). An invalid file is ignored
 as a whole and logged once; the config can only add taint sources, never remove a built-in one.
 
 **Known limits:**
@@ -380,7 +382,7 @@ sentinel/
   untrusted.py                 clean/quote untrusted text (printable ASCII, bounded); flags instruction-like input
   router.py                    for critical events: notifies the human when no AI resident is present (once per fingerprint per 6 h)
   escalation.sh                LLM-free path to the human: silent patrol, silent stream, dead resident, unacknowledged alarm
-  session-sensor.sh            prints one line per state change for an AI agent's monitor tool (no polling inside the agent)
+  session-sensor.sh            wakes an AI agent: `--once` prints the first burst and exits (monitor tool: one line per change); no polling inside the agent
   units/*.service, *.timer     systemd templates (@ATLAS_CODE@, @ATLAS_STATE@, @ATLAS_USER@), rendered by install.sh
   units/crontab.example        the two cron lines (patrol, snapshot retention)
   apache/sentinel-sensitive.conf   logs requests for .env, .git, wp-config, dumps ... to a separate log for stream.py
@@ -441,7 +443,7 @@ flowchart LR
     STREAM --> HB
     ROUTER -->|"critical and<br/>resident absent"| HUMAN
 
-    BUS --> SENSOR["session-sensor.sh<br/>(under the agent's monitor tool)"]
+    BUS --> SENSOR["session-sensor.sh<br/>(--once in the background; Monitor is the fallback)"]
     ALERT --> SENSOR
     SENSOR -->|"wakes in seconds"| RES
     RES -->|"bless, fix, ack"| BASE
@@ -513,7 +515,7 @@ flowchart TB
 | `sentinel/untrusted.py` | library (stream, sensors) | `clean()` / `quote()`: untrusted text as printable, bounded ASCII data; `suspicious()`: a documented heuristic that adds an `input.injection-suspect` warning. A signal, not a defense. |
 | `sentinel/router.py` | inside the daemon | For a `critical` event: if the resident is absent (or none is configured), notifies the human at once, at most once per fingerprint per 6 h. |
 | `sentinel/escalation.sh` | `sentinel-escalation.timer`, every 10 min | Mails the human (and calls the notify command) when the patrol is silent > 45 min, the resident is dead, an alarm is unacknowledged > 45 min, or the stream heartbeat is older than 5 min. Same kind at most once per 6 h. |
-| `sentinel/session-sensor.sh` | the agent session's monitor tool | Prints one line per state change (ALERT appeared or cleared, a bus event `alert`+, an escalation, a report to deliver). Silence costs nothing. |
+| `sentinel/session-sensor.sh` | the agent session: `--once --reset` as a background command that wakes the agent when it exits (fallback: the monitor tool, re-armed on expiry) | Prints the first burst (ALERT appeared, a bus event `alert`+, an escalation, a report to deliver) and exits; as a monitor, one line per change. Silence costs nothing. |
 
 ---
 
@@ -539,7 +541,7 @@ sequenceDiagram
     alt resident present
         R-->>R: nothing to do, the resident will see it
         B-->>M: bus.py follow prints the line
-        M-->>AI: monitor notification within seconds
+        M-->>AI: background command exits, wakes the agent within seconds
         AI->>AI: investigate (who, from where, what next)
         AI->>H: verdict, not a raw alarm
     else resident absent, not configured, or RESIDENT-OFF
@@ -682,7 +684,7 @@ unconfigured.
 1. **No LLM on the alarm path.** Detection and escalation are stdlib Python and bash. The AI is a reader and a fixer, never a link in the chain that calls the human.
 2. **Silence is not health.** Every layer writes a heartbeat; another layer watches it. A sensor that cannot measure says UNKNOWN.
 3. **The baseline changes only by a deliberate `bless`,** after the change is understood.
-4. **Events wake the AI; it never polls.** A polling loop inside an AI session once cost about 100 M tokens in a day; the session sensor costs nothing while nothing happens.
+4. **Events wake the AI; it never polls.** A polling loop inside an AI session once cost about 100 M tokens in a day; the session sensor costs nothing while nothing happens. The wake is one turn per event and zero on a quiet day, because the `--once` command simply runs until something happens. A Monitor re-armed every 30 minutes is not "no polling": each expiry is a full-context turn with nothing to report, which is why it is only the fallback.
 5. **One alarm, one recipient, no spam.** Dedup per fingerprint (1 h for the resident, 6 h for the human); mail at most once per 6 h per kind.
 6. **Testable alarm branches.** Every path that would mail a human runs in a test with stubs; a branch nobody ever ran is a hope, not a safeguard.
 
