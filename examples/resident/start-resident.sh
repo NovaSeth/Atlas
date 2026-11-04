@@ -55,7 +55,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     key="${BASH_REMATCH[1]}"
     val="${BASH_REMATCH[2]}"
     case "$key" in
-    RESIDENT_DIR | RESIDENT_SESSION | RESIDENT_NAME | RESIDENT_PERMISSION_MODE | RESIDENT_CLAUDE | SENTINEL_ATLAS | ATLAS_CODE | RESIDENT_EXTRA_ARGS | RESIDENT_AUTH_CHECKS | RESIDENT_MODEL | RESIDENT_EFFORT | RESIDENT_NOTES_DIR) ;;
+    RESIDENT_DIR | RESIDENT_SESSION | RESIDENT_NAME | RESIDENT_PERMISSION_MODE | RESIDENT_CLAUDE | SENTINEL_ATLAS | ATLAS_CODE | RESIDENT_EXTRA_ARGS | RESIDENT_AUTH_CHECKS | RESIDENT_MODEL | RESIDENT_EFFORT | RESIDENT_NOTES_DIR | RESIDENT_PLUGINS | RESIDENT_MCP_CONFIG) ;;
     *) env_bad "$lineno" "unknown key $key" ;;
     esac
     if [[ $val =~ ^\"([^\"\$\`\\]*)\"$ ]]; then
@@ -63,7 +63,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     elif [[ ! $val =~ ^[^[:space:]\$\`\\\;\|\&\<\>\(\)\"\']*$ ]]; then
         env_bad "$lineno" "value of $key is not a bare word or a plain double-quoted string (quote values with spaces: $key=\"a b\"; no \$, backtick, backslash, ; | & < > ( ) or inner quotes)"
     fi
-    case "$key" in RESIDENT_DIR | RESIDENT_CLAUDE | RESIDENT_NOTES_DIR) [[ $val == \~/* ]] && val="$HOME/${val#\~/}" ;; esac
+    case "$key" in RESIDENT_DIR | RESIDENT_CLAUDE | RESIDENT_NOTES_DIR | RESIDENT_MCP_CONFIG) [[ $val == \~/* ]] && val="$HOME/${val#\~/}" ;; esac
     printf -v "$key" '%s' "$val"
 done <"$ENV_FILE"
 [ -n "$unit_atlas" ] && SENTINEL_ATLAS="$unit_atlas"
@@ -164,6 +164,40 @@ case "$RESIDENT_EXTRA_ARGS" in
     exit 2
     ;;
 esac
+# Toolset (A36; D-KR-25: minimum by default, also for an env file that predates the keys). Both keys come from the
+# root-owned env file or from a root-owned file it names, so the agent account cannot widen its own tools.
+RESIDENT_PLUGINS="${RESIDENT_PLUGINS:-atlas-resident@atlas}"
+RESIDENT_MCP_CONFIG="${RESIDENT_MCP_CONFIG:-}"
+plugin_re='^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*$'
+allow=()
+case "$RESIDENT_PLUGINS" in
+all | none) ;;
+*)
+    set -f
+    read -r -a allow <<<"$RESIDENT_PLUGINS"
+    set +f
+    [ "${#allow[@]}" -gt 0 ] || allow=("!")
+    for id in "${allow[@]}"; do
+        if [[ ! $id =~ $plugin_re ]]; then
+            log "RESIDENT_PLUGINS '$RESIDENT_PLUGINS' is invalid: use 'all', 'none', or space-separated plugin ids like name@marketplace (see docs/resident.md)"
+            exit 2
+        fi
+    done
+    ;;
+esac
+mcp_bad() {
+    log "RESIDENT_MCP_CONFIG '$RESIDENT_MCP_CONFIG' $1: use 'all', empty, or an absolute path to a regular file (not a symlink) owned by the trusted uid and not group/other-writable"
+    exit 2
+}
+case "$RESIDENT_MCP_CONFIG" in
+'' | all) ;;
+/*)
+    { [ -f "$RESIDENT_MCP_CONFIG" ] && [ ! -L "$RESIDENT_MCP_CONFIG" ]; } || mcp_bad "is not a regular file"
+    read -r mcp_uid mcp_mode < <(stat -c '%u %a' "$RESIDENT_MCP_CONFIG")
+    { [ "$mcp_uid" = "${RESIDENT_ENV_TRUSTED_UID:-0}" ] && [ $((8#$mcp_mode & 8#022)) -eq 0 ]; } || mcp_bad "has the wrong owner or is group/other-writable"
+    ;;
+*) mcp_bad "is not an absolute path" ;;
+esac
 if [ -z "${RESIDENT_DIR:-}" ] || [ ! -d "$RESIDENT_DIR" ]; then
     log "RESIDENT_DIR '${RESIDENT_DIR:-}' is not set or not a directory"
     exit 2
@@ -225,21 +259,109 @@ else
         log "RESIDENT_NOTES_DIR $NOTES cannot be created or protected (0700)"
         exit 2
     fi
+fi
+
+# f2. Toolset (A36). MCP: restricted unless the operator said "all" (D-KR-25); never fails open (D-KR-26).
+toolset=()
+mcp_word="all"
+case "$RESIDENT_MCP_CONFIG" in
+all) ;;
+'')
+    mcp_word="none"
+    toolset+=(--strict-mcp-config --mcp-config '{"mcpServers":{}}')
+    ;;
+*)
+    mcp_word="$RESIDENT_MCP_CONFIG"
+    toolset+=(--strict-mcp-config --mcp-config "$RESIDENT_MCP_CONFIG")
+    ;;
+esac
+# Plugins: the CLI --settings layer overrides the user's enabledPlugins both ways, so every installed plugin
+# not on the allowlist is switched off. The file is regenerated on every start and passed by path.
+plugins_word="$RESIDENT_PLUGINS"
+toolset_warn=""
+settings_file="$NOTES/claude-settings.json"
+if [ "$RESIDENT_PLUGINS" != all ]; then
+    # The JSON is built by python from argv/stdin, never by string concatenation. A failure to list plugins fails
+    # OPEN for plugins only (D-KR-26): the resident is the alarm responder and must come up, loudly.
+    py_settings='import json, sys
+data = json.load(sys.stdin)
+if not isinstance(data, list):
+    sys.exit(1)
+ids = []
+for item in data:
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+        sys.exit(1)
+    if item["id"] not in ids:
+        ids.append(item["id"])
+allow = sys.argv[1:]
+print(json.dumps({"enabledPlugins": {i: i in allow for i in ids}}, separators=(",", ":")))
+for a in allow:
+    if a not in ids:
+        print(a)'
+    if ! command -v python3 >/dev/null 2>&1; then
+        toolset_warn="python3 not found"
+    elif plist_out=$(if command -v timeout >/dev/null 2>&1; then timeout 60 "$RESIDENT_CLAUDE" plugin list --json 2>/dev/null; else "$RESIDENT_CLAUDE" plugin list --json 2>/dev/null; fi); then
+        if settings_out=$(python3 -I -c "$py_settings" "${allow[@]}" <<<"$plist_out" 2>/dev/null); then
+            settings_json="${settings_out%%$'\n'*}"
+            rest=""
+            [ "$settings_out" != "$settings_json" ] && rest="${settings_out#*$'\n'}"
+            while IFS= read -r missing; do
+                [ -n "$missing" ] && log "warning: plugin $missing is on RESIDENT_PLUGINS but not installed: left out"
+            done <<<"$rest"
+        else
+            toolset_warn="the plugin list was not a JSON array of plugins"
+        fi
+    else
+        toolset_warn="listing plugins failed"
+    fi
+    if [ -z "$toolset_warn" ]; then
+        if [ "$DRY" = 1 ]; then
+            log "dry run: would write $settings_file"
+            log "dry run: settings $settings_json"
+        else
+            # Fresh on every start: whatever the agent left there is replaced. 0600.
+            rm -f -- "$settings_file"
+            if (umask 077 && printf '%s\n' "$settings_json" >"$settings_file") && chmod 0600 "$settings_file"; then
+                :
+            else
+                toolset_warn="could not write $settings_file"
+            fi
+        fi
+    fi
+    if [ -n "$toolset_warn" ]; then
+        log "Toolset WARNING: the plugin allowlist was NOT applied ($toolset_warn); the resident starts with the account's plugins. Fix it and restart; the MCP setting still applies."
+    else
+        toolset+=(--settings "$settings_file")
+    fi
+fi
+log "toolset: plugins $plugins_word"
+log "toolset: MCP $mcp_word"
+case " $RESIDENT_EXTRA_ARGS " in
+*" --chrome "*) [ "$RESIDENT_PLUGINS" != all ] && log "warning: --chrome in RESIDENT_EXTRA_ARGS loads the claude-in-chrome tools whatever the plugin allowlist says (kept: your explicit choice, D-KR-27)" ;;
+esac
+
+if [ "$DRY" != 1 ]; then
     {
         date -u +%Y-%m-%dT%H:%M:%SZ
         echo "Machine came up after a restart. Uptime when the resident started: $(uptime -p 2>/dev/null || cut -d' ' -f1 /proc/uptime)"
         echo "Kernel: $(uname -r)"
+        echo "Toolset: plugins $plugins_word; MCP $mcp_word"
+        if [ -n "$toolset_warn" ]; then echo "Toolset WARNING: the plugin allowlist was NOT applied ($toolset_warn); this session has the account's plugins."; fi
     } >"$NOTES/BOOT" || log "could not write BOOT (continuing)"
 fi
 
 # g. Fresh session (no --continue): cheap and predictable; context comes from the note files.
 legacy=""
+tool_line=""
+# Only when something is restricted: with plugins and MCP both "all" the prompt stays byte-identical to before A36.
+[ "${#toolset[@]}" -gt 0 ] && tool_line="Your plugins and MCP servers are limited on purpose to what $NOTES/BOOT lists; widening them is the human's change in the env file, not yours.
+"
 [ -r "$SENTINEL_ATLAS/AFTER-REBOOT.md" ] && legacy=" A legacy note also exists at $SENTINEL_ATLAS/AFTER-REBOOT.md (read it; you cannot delete it)."
 PROMPT="The machine (re)started and I was started automatically by atlas-resident.service. Follow $ATLAS_CODE/AGENTS.md.
 Read $NOTES/BOOT and, if it exists, $NOTES/AFTER-REBOOT.md (a note the previous session left) and carry it out.$legacy
 Check Atlas: the stream is active, the heartbeat is fresh, and \`python3 $ATLAS_CODE/atlas/atlas.py check\` is clean.
 Arm your monitor tool (persistent) on exactly: SENTINEL_ATLAS=$SENTINEL_ATLAS $ATLAS_CODE/sentinel/session-sensor.sh
-Report a short result to the human. Never start a polling loop."
+${tool_line}Report a short result to the human. Never start a polling loop."
 
 # Extra claude flags: split on whitespace only (no eval, no globbing).
 set -f
@@ -250,7 +372,7 @@ chosen=()
 [ -n "$RESIDENT_MODEL" ] && chosen+=(--model "$RESIDENT_MODEL")
 [ -n "$RESIDENT_EFFORT" ] && chosen+=(--effort "$RESIDENT_EFFORT")
 cmd=(screen -DmS "$RESIDENT_SESSION" "$RESIDENT_CLAUDE" --remote-control "$RESIDENT_NAME" -n "$RESIDENT_NAME"
-    --permission-mode "$RESIDENT_PERMISSION_MODE" "${chosen[@]}" "${extra[@]}" "$PROMPT")
+    --permission-mode "$RESIDENT_PERMISSION_MODE" "${chosen[@]}" "${toolset[@]}" "${extra[@]}" "$PROMPT")
 
 if [ "$DRY" = 1 ]; then
     log "dry run: would exec:"

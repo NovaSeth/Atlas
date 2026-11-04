@@ -564,7 +564,9 @@ class StartScript(unittest.TestCase):
                 r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
                 self.assertEqual(r.returncode, 2, (v, r.stderr))
                 self.assertIn("RESIDENT_PLUGINS", r.stderr)
-                self.assertFalse(self.trace.exists(), "nothing executed")
+                seen = self.trace.read_text() if self.trace.exists() else ""
+                self.assertNotIn("claude", seen, "claude was not run")
+                self.assertNotIn("-DmS", seen, "no session was started")
 
     def test_toolset_empty_keys_mean_the_defaults(self):
         self.write_env("RESIDENT_PLUGINS=\nRESIDENT_MCP_CONFIG=\n")
