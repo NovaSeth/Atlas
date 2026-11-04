@@ -37,6 +37,9 @@ if [ "$env_uid" != "${RESIDENT_ENV_TRUSTED_UID:-0}" ] || [ $((8#$env_mode & 8#02
 fi
 # A SENTINEL_ATLAS from the unit wins over the one in the env file.
 unit_atlas="${SENTINEL_ATLAS:-}"
+# The process environment must not decide anything the env file decides (B1): clear every accepted key before parsing,
+# so only the root-owned file or the script defaults count. (A harness-only RESIDENT_ENV_TRUSTED_* is read elsewhere.)
+unset RESIDENT_DIR RESIDENT_SESSION RESIDENT_NAME RESIDENT_PERMISSION_MODE RESIDENT_CLAUDE SENTINEL_ATLAS ATLAS_CODE RESIDENT_EXTRA_ARGS RESIDENT_AUTH_CHECKS RESIDENT_MODEL RESIDENT_EFFORT RESIDENT_NOTES_DIR RESIDENT_PLUGINS RESIDENT_MCP_CONFIG
 # The env file is PARSED, never executed: one KEY=VALUE per line, a known key, and a value that is either a bare
 # word or a "double-quoted string" without $, backtick, backslash or inner quote. Anything else is refused.
 env_bad() {
@@ -342,9 +345,18 @@ for a in allow:
 fi
 log "toolset: plugins $plugins_word"
 log "toolset: MCP $mcp_word"
-case " $RESIDENT_EXTRA_ARGS " in
-*" --chrome "*) [ "$RESIDENT_PLUGINS" != all ] && log "warning: --chrome in RESIDENT_EXTRA_ARGS loads the claude-in-chrome tools whatever the plugin allowlist says (kept: your explicit choice, D-KR-27)" ;;
-esac
+# B2: look at the parsed words (tabs and repeated spaces split too), not at a space-delimited string.
+if [ "$RESIDENT_PLUGINS" != all ]; then
+    set -f
+    read -r -a chrome_words <<<"$RESIDENT_EXTRA_ARGS"
+    set +f
+    for w in "${chrome_words[@]}"; do
+        if [ "$w" = "--chrome" ]; then
+            log "warning: --chrome in RESIDENT_EXTRA_ARGS loads the claude-in-chrome tools whatever the plugin allowlist says (kept: your explicit choice, D-KR-27)"
+            break
+        fi
+    done
+fi
 
 if [ "$DRY" != 1 ]; then
     {
