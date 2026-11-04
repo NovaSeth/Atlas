@@ -2,6 +2,7 @@
 """The resident start script and its unit (A28): the agent session comes back after a reboot, and refuses
 loudly when a login is gone. No root, no real claude or screen: stub executables on PATH."""
 
+import json
 import os
 import re
 import shutil
@@ -36,7 +37,10 @@ class StartScript(unittest.TestCase):
         stub(self.bin / "curl")
         stub(
             self.bin / "claude",
-            f'echo "claude $*" >> {self.trace}\n[ "$1" = auth ] && exit ${{CLAUDE_AUTH_RC:-0}}\nexit 0',
+            f'echo "claude $*" >> {self.trace}\n[ "$1" = auth ] && exit ${{CLAUDE_AUTH_RC:-0}}\n'
+            # `claude plugin list --json`: a JSON array from the file CLAUDE_PLUGINS_JSON; CLAUDE_PLUGINS_RC makes it fail
+            '[ "$1" = plugin ] && { [ -n "$CLAUDE_PLUGINS_RC" ] && { echo STUB-PLUGIN-STDOUT; exit $CLAUDE_PLUGINS_RC; }; '
+            '[ -n "$CLAUDE_PLUGINS_JSON" ] && cat "$CLAUDE_PLUGINS_JSON"; exit 0; }\nexit 0',
         )
         stub(self.bin / "screen", f'echo "screen $*" >> {self.trace}\n[ "$1" = -ls ] && exit 1\nexit 0')
         stub(self.bin / "codex", "echo SECRET-ACCOUNT-DATA; exit 1")
@@ -477,6 +481,206 @@ class StartScript(unittest.TestCase):
         text = ENVTPL.read_text()
         self.assertRegex(text, r"(?m)^RESIDENT_NOTES_DIR=\s*$")
         self.assertIn("atlas-resident", text)
+
+    # ---- A36 toolset: minimum by default (D-KR-25, D-KR-26, D-KR-27) ----
+    MCP_EMPTY = r"\{\"mcpServers\":\{\}\}"  # printf %q of {"mcpServers":{}}
+
+    def plugins_json(self, *ids, enabled=True):
+        f = self.tmp / "plugins.json"
+        f.write_text(json.dumps([{"id": i, "enabled": enabled, "scope": "user"} for i in ids]))
+        return str(f)
+
+    def settings_logged(self, r):
+        m = re.search(r"dry run: settings (\{.*\})", r.stderr)
+        self.assertIsNotNone(m, r.stderr)
+        return json.loads(m.group(1))
+
+    def test_toolset_defaults_restrict_plugins_and_mcp(self):
+        pj = self.plugins_json("atlas-resident@atlas", "gmail@x", "foo@bar")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = r.stdout
+        self.assertIn("--strict-mcp-config --mcp-config " + self.MCP_EMPTY + " ", out)
+        self.assertIn(f"--settings {self.notes}/claude-settings.json ", out)
+        self.assertEqual(
+            self.settings_logged(r), {"enabledPlugins": {"atlas-resident@atlas": True, "gmail@x": False, "foo@bar": False}}
+        )
+        self.assertIn(f"dry run: would write {self.notes}/claude-settings.json", r.stderr)
+        self.assertFalse((self.notes / "claude-settings.json").exists(), "a dry run writes nothing")
+        order = [out.index(x) for x in ("--permission-mode", "--strict-mcp-config", "--settings", "machine")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("start-resident: toolset: plugins atlas-resident@atlas", r.stderr)
+        self.assertIn("start-resident: toolset: MCP none", r.stderr)
+
+    def test_toolset_flags_sit_right_before_extra_args(self):
+        self.write_env('RESIDENT_MODEL=opus\nRESIDENT_EXTRA_ARGS="--verbose"\n')
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        out = r.stdout
+        order = [out.index(x) for x in ("--model", "--strict-mcp-config", "--settings", "--verbose")]
+        self.assertEqual(order, sorted(order))
+
+    def test_toolset_all_all_is_todays_command_line(self):
+        self.write_env("RESIDENT_PLUGINS=all\nRESIDENT_MCP_CONFIG=all\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        prompt = (
+            "The machine (re)started and I was started automatically by atlas-resident.service. Follow /opt/atlas/AGENTS.md.\n"
+            f"Read {self.notes}/BOOT and, if it exists, {self.notes}/AFTER-REBOOT.md (a note the previous session left) and carry it out.\n"
+            "Check Atlas: the stream is active, the heartbeat is fresh, and `python3 /opt/atlas/atlas/atlas.py check` is clean.\n"
+            f"Arm your monitor tool (persistent) on exactly: SENTINEL_ATLAS={self.state} /opt/atlas/sentinel/session-sensor.sh\n"
+            "Report a short result to the human. Never start a polling loop."
+        )
+        argv = ["screen", "-DmS", "claude", f"{self.bin}/claude", "--remote-control", "atlas-server", "-n", "atlas-server",
+                "--permission-mode", "default", prompt]
+        expected = subprocess.run(
+            ["bash", "-c", "printf '%q ' \"$@\"; echo", "x", *argv], capture_output=True, text=True
+        ).stdout
+        self.assertTrue(r.stdout.endswith(expected), (r.stdout, expected))
+        for flag in ("--settings", "--strict-mcp-config", "--mcp-config"):
+            self.assertNotIn(flag, r.stdout)
+        self.assertNotIn("claude-settings", r.stderr)
+
+    def test_toolset_plugin_list_names_and_none(self):
+        pj = self.plugins_json("a@m", "b@m", "c@m")
+        self.write_env('RESIDENT_PLUGINS="a@m b@m"\n')
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"a@m": True, "b@m": True, "c@m": False}})
+        self.write_env("RESIDENT_PLUGINS=none\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
+        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"a@m": False, "b@m": False, "c@m": False}})
+
+    def test_toolset_not_installed_id_is_warned_and_left_out(self):
+        self.write_env('RESIDENT_PLUGINS="a@m ghost@m"\n')
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m", "b@m"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"a@m": True, "b@m": False}})
+        self.assertRegex(r.stderr, r"start-resident: .*ghost@m.*not installed")
+
+    def test_toolset_bad_plugin_values_exit_two_and_execute_nothing(self):
+        for v in ("foo", "a@b;c", "all a@m", "a@m none", "@m", "a@", "none all"):
+            with self.subTest(v=v):
+                self.write_env(f'RESIDENT_PLUGINS="{v}"\n' if ";" not in v else f"RESIDENT_PLUGINS={v}\n")
+                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                self.assertEqual(r.returncode, 2, (v, r.stderr))
+                self.assertIn("RESIDENT_PLUGINS", r.stderr)
+                self.assertFalse(self.trace.exists(), "nothing executed")
+
+    def test_toolset_empty_keys_mean_the_defaults(self):
+        self.write_env("RESIDENT_PLUGINS=\nRESIDENT_MCP_CONFIG=\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "x@y"))
+        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"atlas-resident@atlas": True, "x@y": False}})
+        self.assertIn("--strict-mcp-config", r.stdout)
+
+    def mcp_file(self, mode=0o644, name="mcp.json"):
+        f = self.tmp / name
+        f.write_text('{"mcpServers":{}}')
+        f.chmod(mode)
+        return f
+
+    def test_toolset_mcp_config_path_is_used(self):
+        f = self.mcp_file()
+        for val in (str(f), "~/mcp.json"):
+            with self.subTest(val=val):
+                self.write_env(f"RESIDENT_MCP_CONFIG={val}\n")
+                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"--strict-mcp-config --mcp-config {f} ", r.stdout)
+                self.assertNotIn(self.MCP_EMPTY, r.stdout)
+                self.assertIn(f"toolset: MCP {f}", r.stderr)
+
+    def test_toolset_mcp_config_bad_files_exit_two(self):
+        f = self.mcp_file()
+        link = self.tmp / "link.json"
+        link.symlink_to(f)
+        loose = {"g": self.mcp_file(0o664, "g.json"), "o": self.mcp_file(0o646, "o.json")}
+        cases = {"symlink": str(link), "missing": str(self.tmp / "nope.json"), "dir": str(self.tmp), "relative": "mcp.json",
+                 "group-writable": str(loose["g"]), "other-writable": str(loose["o"])}
+        for name, val in cases.items():
+            with self.subTest(case=name):
+                self.write_env(f"RESIDENT_MCP_CONFIG={val}\n")
+                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                self.assertEqual(r.returncode, 2, (name, r.stderr))
+                self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root to create a file owned by someone else")
+    def test_toolset_mcp_config_of_another_owner_is_refused(self):
+        f = self.mcp_file()
+        os.chown(f, 12345, 12345)
+        self.write_env(f"RESIDENT_MCP_CONFIG={f}\n")
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
+
+    def test_toolset_listing_failure_fails_open_for_plugins_only(self):
+        bad = self.tmp / "bad.json"
+        bad.write_text('{"id": "x@y", "token": "STUB-SECRET"}')
+        for label, env in (("rc", {"CLAUDE_PLUGINS_RC": "1"}), ("not-array", {"CLAUDE_PLUGINS_JSON": str(bad)})):
+            with self.subTest(label=label):
+                r = self.run_script("--dry-run", **env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertNotIn("--settings", r.stdout)
+                self.assertIn("--strict-mcp-config --mcp-config " + self.MCP_EMPTY, r.stdout)
+                self.assertIn("Toolset WARNING:", r.stderr)
+                self.assertIn("NOT applied", r.stderr)
+                self.assertNotIn("STUB-PLUGIN-STDOUT", r.stdout + r.stderr)
+                self.assertNotIn("STUB-SECRET", r.stdout + r.stderr)
+
+    def test_toolset_listing_failure_is_in_boot_on_a_real_start(self):
+        r = self.run_script(CLAUDE_PLUGINS_RC="3")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        boot = (self.notes / "BOOT").read_text()
+        self.assertRegex(boot, r"(?m)^Toolset WARNING: .*NOT applied")
+        self.assertRegex(boot, r"(?m)^Toolset: plugins .*; MCP none$")
+        self.assertNotIn("STUB-PLUGIN-STDOUT", boot)
+        self.assertNotIn("--settings", self.trace.read_text())
+        self.assertFalse((self.notes / "claude-settings.json").exists())
+
+    def test_toolset_boot_line_and_prompt_sentence(self):
+        r = self.run_script(CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "x@y"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        boot = (self.notes / "BOOT").read_text()
+        self.assertIn("Toolset: plugins atlas-resident@atlas; MCP none\n", boot)
+        self.assertNotIn("Toolset WARNING", boot)
+        self.assertIn("limited on purpose", self.trace.read_text())
+
+    def test_toolset_real_start_writes_settings_0600_and_overwrites_stale(self):
+        self.notes.mkdir(parents=True)
+        stale = self.notes / "claude-settings.json"
+        stale.write_text('{"enabledPlugins": {"evil@x": true}}')
+        stale.chmod(0o666)
+        r = self.run_script(CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "evil@x"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stat.S_IMODE(stale.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(stale.read_text()), {"enabledPlugins": {"atlas-resident@atlas": True, "evil@x": False}})
+        self.assertIn(f"--settings {stale}", self.trace.read_text())
+        self.assertEqual(stat.S_IMODE(self.notes.stat().st_mode), 0o700)
+
+    def test_toolset_chrome_in_extra_args_is_warned_not_stripped(self):
+        self.write_env('RESIDENT_EXTRA_ARGS="--chrome"\n')
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--chrome", r.stdout)
+        self.assertIn("start-resident: warning: --chrome", r.stderr)
+        self.write_env('RESIDENT_EXTRA_ARGS="--chrome"\nRESIDENT_PLUGINS=all\n')
+        r = self.run_script("--dry-run")
+        self.assertNotIn("warning: --chrome", r.stderr)
+
+    def test_toolset_template_documents_both_keys(self):
+        text = ENVTPL.read_text()
+        self.assertRegex(text, r'(?m)^RESIDENT_PLUGINS="atlas-resident@atlas"$')
+        self.assertRegex(text, r"(?m)^RESIDENT_MCP_CONFIG=$")
+        self.write_env('RESIDENT_PLUGINS="atlas-resident@atlas"\nRESIDENT_MCP_CONFIG=\n')
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_toolset_doc_section(self):
+        t = (ROOT / "docs" / "resident.md").read_text()
+        self.assertIn("## Toolset", t)
+        sec = t.split("## Toolset", 1)[1].split("\n## ", 1)[0]
+        for needle in ("RESIDENT_PLUGINS", "RESIDENT_MCP_CONFIG", "bypassPermissions", "connector", "--chrome", "all",
+                       "atlas-resident@atlas", "upgrade"):
+            self.assertIn(needle, sec)
 
 
 class Templates(unittest.TestCase):
