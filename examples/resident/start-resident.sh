@@ -63,7 +63,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     elif [[ ! $val =~ ^[^[:space:]\$\`\\\;\|\&\<\>\(\)\"\']*$ ]]; then
         env_bad "$lineno" "value of $key is not a bare word or a plain double-quoted string (quote values with spaces: $key=\"a b\"; no \$, backtick, backslash, ; | & < > ( ) or inner quotes)"
     fi
-    case "$key" in RESIDENT_DIR | RESIDENT_CLAUDE | RESIDENT_NOTES_DIR | RESIDENT_MCP_CONFIG) [[ $val == \~/* ]] && val="$HOME/${val#\~/}" ;; esac
+    case "$key" in RESIDENT_DIR | RESIDENT_CLAUDE | RESIDENT_NOTES_DIR) [[ $val == \~/* ]] && val="$HOME/${val#\~/}" ;; esac
     printf -v "$key" '%s' "$val"
 done <"$ENV_FILE"
 [ -n "$unit_atlas" ] && SENTINEL_ATLAS="$unit_atlas"
@@ -186,15 +186,34 @@ all | none) ;;
     ;;
 esac
 mcp_bad() {
-    log "RESIDENT_MCP_CONFIG '$RESIDENT_MCP_CONFIG' $1: use 'all', empty, or an absolute path to a regular file (not a symlink) owned by the trusted uid and not group/other-writable"
+    log "RESIDENT_MCP_CONFIG '$RESIDENT_MCP_CONFIG' $1: use 'all', empty, or an absolute path (no ~) to a regular file; the file and every directory above it must be owned by the trusted uid and not group/other-writable, with no symlink in the path"
     exit 2
+}
+# The launcher runs as the agent uid: an agent-owned or agent-writable ancestor would let it swap the file after this
+# check. So the file AND every ancestor directory up to / (a sticky directory such as /tmp is refused too) must be
+# trusted. The file's CONTENT is not inlined: an MCP config can hold tokens and argv is world-readable.
+# RESIDENT_ENV_TRUSTED_ROOT (test harness only, read from this script's own environment, never from the env file)
+# stops the walk at that directory, because a test tmp dir sits below root-owned directories.
+mcp_trusted() { # path
+    local u m
+    read -r u m < <(stat -c '%u %a' "$1") || return 1
+    [ "$u" = "${RESIDENT_ENV_TRUSTED_UID:-0}" ] && [ $((8#$m & 8#1022)) -eq 0 ]
 }
 case "$RESIDENT_MCP_CONFIG" in
 '' | all) ;;
 /*)
-    { [ -f "$RESIDENT_MCP_CONFIG" ] && [ ! -L "$RESIDENT_MCP_CONFIG" ]; } || mcp_bad "is not a regular file"
-    read -r mcp_uid mcp_mode < <(stat -c '%u %a' "$RESIDENT_MCP_CONFIG")
-    { [ "$mcp_uid" = "${RESIDENT_ENV_TRUSTED_UID:-0}" ] && [ $((8#$mcp_mode & 8#022)) -eq 0 ]; } || mcp_bad "has the wrong owner or is group/other-writable"
+    command -v realpath >/dev/null 2>&1 || mcp_bad "cannot be checked (realpath not found)"
+    mcp_real=$(realpath -e -- "$RESIDENT_MCP_CONFIG" 2>/dev/null) || mcp_bad "does not exist"
+    [ "$mcp_real" = "$RESIDENT_MCP_CONFIG" ] || mcp_bad "goes through a symlink or a non-canonical path (resolves to $mcp_real)"
+    [ -f "$RESIDENT_MCP_CONFIG" ] || mcp_bad "is not a regular file"
+    mcp_trusted "$RESIDENT_MCP_CONFIG" || mcp_bad "has the wrong owner or is group/other-writable"
+    mcp_dir="$RESIDENT_MCP_CONFIG"
+    while :; do
+        mcp_dir="${mcp_dir%/*}"
+        [ -n "$mcp_dir" ] || mcp_dir="/"
+        mcp_trusted "$mcp_dir" || mcp_bad "has an ancestor directory ($mcp_dir) with the wrong owner or group/other-writable (or sticky-world-writable)"
+        { [ "$mcp_dir" = "/" ] || [ "$mcp_dir" = "${RESIDENT_ENV_TRUSTED_ROOT:-/}" ]; } && break
+    done
     ;;
 *) mcp_bad "is not an absolute path" ;;
 esac
@@ -279,7 +298,6 @@ esac
 # not on the allowlist is switched off. The file is regenerated on every start and passed by path.
 plugins_word="$RESIDENT_PLUGINS"
 toolset_warn=""
-settings_file="$NOTES/claude-settings.json"
 if [ "$RESIDENT_PLUGINS" != all ]; then
     # The JSON is built by python from argv/stdin, never by string concatenation. A failure to list plugins fails
     # OPEN for plugins only (D-KR-26): the resident is the alarm responder and must come up, loudly.
@@ -314,24 +332,12 @@ for a in allow:
     else
         toolset_warn="listing plugins failed"
     fi
-    if [ -z "$toolset_warn" ]; then
-        if [ "$DRY" = 1 ]; then
-            log "dry run: would write $settings_file"
-            log "dry run: settings $settings_json"
-        else
-            # Fresh on every start: whatever the agent left there is replaced. 0600.
-            rm -f -- "$settings_file"
-            if (umask 077 && printf '%s\n' "$settings_json" >"$settings_file") && chmod 0600 "$settings_file"; then
-                :
-            else
-                toolset_warn="could not write $settings_file"
-            fi
-        fi
-    fi
     if [ -n "$toolset_warn" ]; then
         log "Toolset WARNING: the plugin allowlist was NOT applied ($toolset_warn); the resident starts with the account's plugins. Fix it and restart; the MCP setting still applies."
     else
-        toolset+=(--settings "$settings_file")
+        # Inline (A1): a settings file in the agent-owned notes dir could be edited by the agent during the session.
+        [ "$DRY" = 1 ] && log "dry run: settings $settings_json"
+        toolset+=(--settings "$settings_json")
     fi
 fi
 log "toolset: plugins $plugins_word"
