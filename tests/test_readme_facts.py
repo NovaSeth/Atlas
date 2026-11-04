@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""README.md states facts that are cheap to check against the repository."""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+README = (ROOT / "README.md").read_text()
+
+NAMED_FILES = (
+    "examples/resident/resident.env",
+    "examples/resident/start-resident.sh",
+    "examples/systemd/atlas-resident.service",
+    "examples/sudoers.d/atlas-resident",
+    "sentinel/units/verify-hardening.sh",
+    "sentinel/notify.py",
+    "sentinel/mailfmt.py",
+    "sentinel/digest.py",
+    "docs/quickstart.md",
+    "docs/compatibility.md",
+)
+
+
+def files_block():
+    return README.split("### Files, one line each", 1)[1].split("```text", 1)[1].split("```", 1)[0]
+
+
+class ReadmeFacts(unittest.TestCase):
+    def test_named_files_exist_and_are_listed(self):
+        for rel in NAMED_FILES:
+            self.assertTrue((ROOT / rel).exists(), rel)
+            self.assertIn(rel.rsplit("/", 1)[-1], README, rel)
+
+    def test_files_table_modules_exist(self):
+        block = files_block()
+        for name in ("notify.py", "mailfmt.py", "digest.py", "verify-hardening.sh", "resident.env", "start-resident.sh"):
+            self.assertIn(name, block, name)
+
+    def test_atlas_py_rows_name_every_command(self):
+        src = (ROOT / "atlas" / "atlas.py").read_text()
+        table = re.search(r"COMMANDS = \{(.*?)\n\}", src, re.S).group(1)
+        self.assertIn('"ack"', table)
+        row = next(ln for ln in README.splitlines() if ln.startswith("| `atlas/atlas.py`"))
+        self.assertIn("(`ack`)", row)
+        line = next(ln for ln in files_block().splitlines() if ln.strip().startswith("atlas.py"))
+        self.assertIn("ack", line)
+
+    def test_config_keys_documented_in_readme(self):
+        conf = (ROOT / "docs" / "configuration.md").read_text()
+        for key in ("SENTINEL_WEB_LOG", "HTTP_SITES_DIR", "SENTINEL_MAIL_CMD"):
+            self.assertIn(key, conf, key)
+            self.assertIn(key, README, key)
+
+    def test_test_count_wording(self):
+        self.assertNotIn("about 1,100 tests", README)
+        self.assertIn("about 1,300 tests", README)
+        self.assertIn("SENTINEL_*", README.split("## Tests", 1)[1])
+
+    def test_more_links(self):
+        more = README.split("More: [docs/architecture.md]", 1)[1]
+        self.assertIn("docs/quickstart.md", more)
+        self.assertIn("docs/compatibility.md", more)
+
+    def test_toolset_and_resident_env(self):
+        self.assertIn("RESIDENT_PLUGINS", README)
+        self.assertIn("RESIDENT_MCP_CONFIG", README)
+        self.assertIn("/etc/atlas/resident.env", README)
+        self.assertIn("RESIDENT_NOTES_DIR", README)
+
+
+if __name__ == "__main__":
+    unittest.main()
