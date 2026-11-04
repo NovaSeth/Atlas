@@ -378,7 +378,7 @@ tool_line=""
 PROMPT="The machine (re)started and I was started automatically by atlas-resident.service. Follow $ATLAS_CODE/AGENTS.md.
 Read $NOTES/BOOT and, if it exists, $NOTES/AFTER-REBOOT.md (a note the previous session left) and carry it out.$legacy
 Check Atlas: the stream is active, the heartbeat is fresh, and \`python3 $ATLAS_CODE/atlas/atlas.py check\` is clean.
-Arm your monitor tool (persistent) on exactly: SENTINEL_ATLAS=$SENTINEL_ATLAS $ATLAS_CODE/sentinel/session-sensor.sh
+Arm the session sensor: if your harness can run a command in the background and wake you when it exits (Claude Code: Bash with run_in_background), run exactly: SENTINEL_ATLAS=$SENTINEL_ATLAS $ATLAS_CODE/sentinel/session-sensor.sh --once --reset ; after you have handled what it printed, run it again without --reset. Otherwise arm your monitor tool on the same command without --once and --reset, and re-arm it when it expires.
 ${tool_line}Report a short result to the human. Never start a polling loop."
 
 # Extra claude flags: split on whitespace only (no eval, no globbing).

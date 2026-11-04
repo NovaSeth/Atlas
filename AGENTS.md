@@ -29,14 +29,22 @@ Never acknowledge with a bare `touch`: `atlas.py ack` ties the acknowledgement t
 
 ## How you wake up
 
-Arm your monitor tool once per session with the session sensor as the monitored command:
+Run the session sensor as a background command that wakes you when it exits (Claude Code: Bash with
+`run_in_background`). The first time in a session add `--reset`; after you have handled what it printed, run it again
+without `--reset`:
 
 ```bash
-SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh
+SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once --reset
+SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once
 ```
 
-It prints one line per **change** (an `ATLAS ALERT: ...` excerpt, a bus event of severity alert or critical, a
-waiting report, an escalation problem, or `clear`). Silence costs nothing. When the monitor expires, re-arm it.
+`--once` prints the first burst (an `ATLAS ALERT: ...` excerpt, a bus event of severity alert or critical, a waiting
+report, an escalation problem) and exits: one turn per real event, zero on a quiet day. It remembers what it
+printed (key, bus position and seen events in the wake directory, `sensor-key`, `sensor-bus-mark`, `sensor-seen`),
+so a re-arm does not repeat a standing alert and misses nothing in between; `clear` is saved, never printed.
+If your harness has no run-until-exit background command, arm your monitor tool on the same command without `--once`
+and `--reset` (one line per **change**, including `clear`) and re-arm it when it expires (Claude Code: after 30
+minutes). Silence costs nothing either way.
 Never run a periodic "check the server" loop inside your session: every tick re-reads your whole context.
 
 ## After a restart
@@ -46,7 +54,7 @@ If you were started by the machine's boot service, the first prompt says so. Do 
 both in your notes directory (`RESIDENT_NOTES_DIR`, default `${XDG_STATE_HOME:-~/.local/state}/atlas-resident`; the
 first prompt gives the absolute path), and carry it out; write a note for your next session there too, never into
 `<state>`, which is read-only for you; check that the Atlas stream is active, the heartbeat is fresh and
-`python3 /opt/atlas/atlas/atlas.py check` is clean; arm the monitor on the session sensor; report a short result.
+`python3 /opt/atlas/atlas/atlas.py check` is clean; arm the session sensor (`--once --reset`, see "How you wake up"); report a short result.
 Do not restart the previous conversation and do not start a polling loop. If a login is missing you will not be
 started at all: the human is told by Atlas.
 

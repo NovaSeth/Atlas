@@ -53,7 +53,6 @@ class Once(unittest.TestCase):
             SENTINEL_INTERVAL="1",
             SENTINEL_ONCE_SETTLE=str(SETTLE),
             SENTINEL_FOLLOW_RETRY="1",
-            SENTINEL_BUS_FILE=str(self.d / "events.jsonl"),
             SENTINEL_STATE_DIR=str(self.d / "wake"),
             SENTINEL_SENSOR_STATE_DIR=str(self.state),
             SENTINEL_WAKE_MAX_PER_HOUR="0",
@@ -144,9 +143,9 @@ class Once(unittest.TestCase):
         self.assertIn("second", self.out(p3)[0])
 
     def test_4_gap_event_is_printed_once_by_the_next_run(self):
-        e1 = make_event(what="first thing", fingerprint="t:one")
-        e2 = make_event(what="second thing", fingerprint="t:two")
-        bus_file = self.d / "events.jsonl"
+        e1 = make_event(sensor="atlas.patrol", what="first thing", fingerprint="t:one")
+        e2 = make_event(sensor="atlas.patrol", what="second thing", fingerprint="t:two")
+        bus_file = self.atlas / "events.jsonl"
         bus_file.write_text("")
         p1 = self.start("--once")
         time.sleep(3)
@@ -163,15 +162,15 @@ class Once(unittest.TestCase):
         self.assertIn("second thing", out2[0])
 
     def test_4b_stale_mark_does_not_reprint_what_the_first_run_printed(self):
-        bus_file = self.d / "events.jsonl"
+        bus_file = self.atlas / "events.jsonl"
         bus_file.write_text("")
         p1 = self.start("--once")
         time.sleep(3)
-        bus.emit(make_event(what="first thing", fingerprint="t:one"), path=bus_file)
+        bus.emit(make_event(sensor="atlas.patrol", what="first thing", fingerprint="t:one"), path=bus_file)
         p1.wait(timeout=15)
         # a SIGKILLed run leaves the mark of its follower start: the replay must dedupe through the seen file
         (self.state / "sensor-bus-mark").write_text("0 %d\n" % bus_file.stat().st_ino)
-        bus.emit(make_event(what="second thing", fingerprint="t:two"), path=bus_file)
+        bus.emit(make_event(sensor="atlas.patrol", what="second thing", fingerprint="t:two"), path=bus_file)
         out2 = self.out(self.run_to_exit("--once"))
         self.assertEqual(len(out2), 1, out2)
         self.assertIn("second thing", out2[0])
