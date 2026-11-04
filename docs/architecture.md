@@ -68,7 +68,7 @@ C4Container
         Container(patrol, "patrol.sh", "cron, 30 min", "Sensors and ALERT")
         Container(alert, "ALERT", "file", "Current findings, ack, episode")
         Container(esc, "escalation.sh", "systemd timer, 10 min", "Heartbeat checks, mail, drain outbox, digest")
-        Container(sensor, "session-sensor.sh", "monitor of the agent", "One redacted line per change")
+        Container(sensor, "session-sensor.sh", "background command of the agent", "One redacted line per change")
     }
     Boundary(agentz, "AI agent session (optional)") {
         Container(agent, "Agent", "LLM session", "Investigates, reports; taint gate guards it")
@@ -165,8 +165,11 @@ Every sensor obeys all of this; code that does not is a script that sometimes sa
   stream heartbeat is older than 5 minutes. One mail per kind per 6 hours; a marker lives only while its kind is a
   problem. With no recipient configured (neither a mail address nor a notify command) it exits 2 and says so in its
   log: never "ok".
-- `session-sensor.sh` runs under the AI agent's monitor tool and prints one line per **change** (see
-  [resident.md](resident.md)).
+- `session-sensor.sh --once` runs as a background command of the AI agent (Claude Code: Bash with
+  `run_in_background`; `--reset` on the first arm of a session) and prints the first burst, then exits, which wakes
+  the agent: one turn per event, zero on a quiet day. It remembers what it printed, so a re-arm without `--reset`
+  repeats nothing. Only without such a command does the agent's monitor tool run it without `--once` (one line per
+  **change**) and re-arm it on expiry (see [resident.md](resident.md)).
 
 ## Event format (the bus)
 

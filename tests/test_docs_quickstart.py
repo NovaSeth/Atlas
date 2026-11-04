@@ -95,6 +95,12 @@ class QuickstartGuide(unittest.TestCase):
         self.assertIn(cmd, (ROOT / "AGENTS.md").read_text())
         self.assertIn(cmd, guide())
 
+    def test_once_background_form(self):
+        text = guide()
+        self.assertIn("session-sensor.sh --once --reset", text)
+        self.assertIn("run_in_background", text)
+        self.assertLess(text.index("--once --reset"), text.index("Monitor"))
+
     def test_claude_code_facts(self):
         text = guide()
         for needle in (
