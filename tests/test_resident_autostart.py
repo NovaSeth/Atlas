@@ -492,7 +492,7 @@ class StartScript(unittest.TestCase):
         return str(f)
 
     def q(self, s):
-        return subprocess.run(["bash", "-c", "printf %q \"$1\"", "x", s], capture_output=True, text=True).stdout
+        return subprocess.run(["bash", "-c", 'printf %q "$1"', "x", s], capture_output=True, text=True).stdout
 
     def settings_logged(self, r):
         m = re.search(r"dry run: settings (\{.*\})", r.stderr)
@@ -532,8 +532,19 @@ class StartScript(unittest.TestCase):
             f"Arm your monitor tool (persistent) on exactly: SENTINEL_ATLAS={self.state} /opt/atlas/sentinel/session-sensor.sh\n"
             "Report a short result to the human. Never start a polling loop."
         )
-        argv = ["screen", "-DmS", "claude", f"{self.bin}/claude", "--remote-control", "atlas-server", "-n", "atlas-server",
-                "--permission-mode", "default", prompt]
+        argv = [
+            "screen",
+            "-DmS",
+            "claude",
+            f"{self.bin}/claude",
+            "--remote-control",
+            "atlas-server",
+            "-n",
+            "atlas-server",
+            "--permission-mode",
+            "default",
+            prompt,
+        ]
         expected = subprocess.run(
             ["bash", "-c", "printf '%q ' \"$@\"; echo", "x", *argv], capture_output=True, text=True
         ).stdout
@@ -598,8 +609,14 @@ class StartScript(unittest.TestCase):
         link = self.tmp / "link.json"
         link.symlink_to(f)
         loose = {"g": self.mcp_file(0o664, "g.json"), "o": self.mcp_file(0o646, "o.json")}
-        cases = {"symlink": str(link), "missing": str(self.tmp / "nope.json"), "dir": str(self.tmp), "relative": "mcp.json",
-                 "group-writable": str(loose["g"]), "other-writable": str(loose["o"])}
+        cases = {
+            "symlink": str(link),
+            "missing": str(self.tmp / "nope.json"),
+            "dir": str(self.tmp),
+            "relative": "mcp.json",
+            "group-writable": str(loose["g"]),
+            "other-writable": str(loose["o"]),
+        }
         for name, val in cases.items():
             with self.subTest(case=name):
                 self.write_env(f"RESIDENT_MCP_CONFIG={val}\n")
@@ -655,7 +672,9 @@ class StartScript(unittest.TestCase):
         stale.write_text("STALE")
         r = self.run_script(CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "evil@x"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn('--settings {"enabledPlugins":{"atlas-resident@atlas":true,"evil@x":false}}', self.trace.read_text())
+        self.assertIn(
+            '--settings {"enabledPlugins":{"atlas-resident@atlas":true,"evil@x":false}}', self.trace.read_text()
+        )
         self.assertEqual(stale.read_text(), "STALE", "the launcher neither writes nor removes a settings file")
         self.assertEqual(sorted(p.name for p in self.notes.iterdir()), ["BOOT", "claude-settings.json"])
 
@@ -732,8 +751,16 @@ class StartScript(unittest.TestCase):
         t = (ROOT / "docs" / "resident.md").read_text()
         self.assertIn("## Toolset", t)
         sec = t.split("## Toolset", 1)[1].split("\n## ", 1)[0]
-        for needle in ("RESIDENT_PLUGINS", "RESIDENT_MCP_CONFIG", "bypassPermissions", "connector", "--chrome", "all",
-                       "atlas-resident@atlas", "upgrade"):
+        for needle in (
+            "RESIDENT_PLUGINS",
+            "RESIDENT_MCP_CONFIG",
+            "bypassPermissions",
+            "connector",
+            "--chrome",
+            "all",
+            "atlas-resident@atlas",
+            "upgrade",
+        ):
             self.assertIn(needle, sec)
 
 
