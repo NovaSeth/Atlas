@@ -529,7 +529,7 @@ class StartScript(unittest.TestCase):
             "The machine (re)started and I was started automatically by atlas-resident.service. Follow /opt/atlas/AGENTS.md.\n"
             f"Read {self.notes}/BOOT and, if it exists, {self.notes}/AFTER-REBOOT.md (a note the previous session left) and carry it out.\n"
             "Check Atlas: the stream is active, the heartbeat is fresh, and `python3 /opt/atlas/atlas/atlas.py check` is clean.\n"
-            f"Arm your monitor tool (persistent) on exactly: SENTINEL_ATLAS={self.state} /opt/atlas/sentinel/session-sensor.sh\n"
+            f"Arm the session sensor: if your harness can run a command in the background and wake you when it exits (Claude Code: Bash with run_in_background), run exactly: SENTINEL_ATLAS={self.state} /opt/atlas/sentinel/session-sensor.sh --once --reset ; after you have handled what it printed, run it again without --reset. Otherwise arm your monitor tool on the same command without --once and --reset, and re-arm it when it expires.\n"
             "Report a short result to the human. Never start a polling loop."
         )
         argv = [
