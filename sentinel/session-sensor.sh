@@ -19,10 +19,10 @@ for arg in "$@"; do
     case "$arg" in
         --once) ONCE=1 ;;
         --reset) RESET=1 ;;
-        *) ONCE=2 ;;
+        *) echo "usage: session-sensor.sh [--once [--reset]]" >&2; exit 2 ;;
     esac
 done
-if [ "$ONCE" = 2 ] || { [ "$RESET" = 1 ] && [ "$ONCE" != 1 ]; }; then
+if [ "$RESET" = 1 ] && [ "$ONCE" != 1 ]; then
     echo "usage: session-sensor.sh [--once [--reset]]" >&2
     exit 2
 fi
@@ -52,13 +52,6 @@ BUS_FILE=${SENTINEL_BUS_FILE:-$ATLAS/events.jsonl}
 STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/session-sensor.XXXXXX")
 FIRED="$STATE_DIR/fired"   # --once: exists as soon as any line was printed (the burst has started)
 ONCE_DIR=""; KEYF=""; MARKF=""; once_notice_done=0
-# Writes the bus mark (size and inode of the bus file now): the next --once run replays the gap from it.
-save_mark() {
-    [ -n "$MARKF" ] || return 0
-    printf '%s %s\n' "$(stat -c %s "$BUS_FILE" 2>/dev/null || echo 0)" "$(stat -c %i "$BUS_FILE" 2>/dev/null || echo 0)" \
-        > "$MARKF" 2>/dev/null
-    return 0
-}
 if [ "$ONCE" = 1 ]; then
     umask 077
     # D-KR-30: state lives in the resident wake dir (bus.py wake-dir = wake_state_dir()), never the Atlas state
@@ -89,7 +82,8 @@ if [ "$ONCE" = 1 ]; then
     }
     once_cleanup() {
         trap - EXIT TERM INT
-        save_mark
+        # D-KR-30: the mark is never moved at exit: it stays the position recorded when the follower started, so
+        # an alert appended just before exit and not yet read is replayed (and deduped via the seen file) next run.
         local pids p
         pids=$(descendants "$$")
         # shellcheck disable=SC2086
@@ -133,7 +127,7 @@ if [ -n "${SENTINEL_BUS_CMD:-}" ] || [ -f "$REPO_ROOT/sentinel/bus.py" ]; then
         # appended since (`bus.py replay`, with the same redaction). The first start has nothing to replay.
         start_off=""; start_ino=""
         # --once: the gap since the previous run is replayed first (mark = size and inode of the bus file
-        # when its follower started, refreshed when the run exited); --reset keeps the mark, only the key goes.
+        # when its follower started, never moved at exit); --reset keeps the mark, only the key goes.
         if [ -n "$MARKF" ] && [ -r "$MARKF" ]; then read -r start_off start_ino < "$MARKF" || true; fi
         case "$start_off$start_ino" in *[!0-9]*) start_off=""; start_ino="" ;; esac
         [ -n "$start_ino" ] || start_off=""

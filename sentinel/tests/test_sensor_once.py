@@ -166,11 +166,17 @@ class Once(unittest.TestCase):
         bus_file.write_text("")
         p1 = self.start("--once")
         time.sleep(3)
-        bus.emit(make_event(sensor="atlas.patrol", what="first thing", fingerprint="t:one"), path=bus_file)
+        bus.emit(
+            make_event(sensor="atlas.patrol", what="first thing", fingerprint="t:one"),
+            path=bus_file,
+        )
         p1.wait(timeout=15)
         # a SIGKILLed run leaves the mark of its follower start: the replay must dedupe through the seen file
         (self.state / "sensor-bus-mark").write_text("0 %d\n" % bus_file.stat().st_ino)
-        bus.emit(make_event(sensor="atlas.patrol", what="second thing", fingerprint="t:two"), path=bus_file)
+        bus.emit(
+            make_event(sensor="atlas.patrol", what="second thing", fingerprint="t:two"),
+            path=bus_file,
+        )
         out2 = self.out(self.run_to_exit("--once"))
         self.assertEqual(len(out2), 1, out2)
         self.assertIn("second thing", out2[0])
@@ -188,10 +194,13 @@ class Once(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertTrue(self.out(p1), "no burst")
-        bus.emit(make_event(sensor="atlas.patrol", what="late thing", fingerprint="t:late"), path=bus_file)
+        bus.emit(
+            make_event(sensor="atlas.patrol", what="late thing", fingerprint="t:late"),
+            path=bus_file,
+        )
         p1.wait(timeout=10)
         self.assertEqual(p1.returncode, 0)
-        self.assertFalse([l for l in self.out(p1) if "late thing" in l])
+        self.assertFalse([x for x in self.out(p1) if "late thing" in x])
         p2 = self.run_to_exit("--once", SENTINEL_BUS_CMD=str(stub))
         out2 = self.out(p2)
         self.assertEqual(len(out2), 1, out2)
@@ -238,9 +247,22 @@ class Once(unittest.TestCase):
             self.assertEqual(oct((self.state / n).stat().st_mode & 0o777), "0o600", n)
 
     def test_usage_errors(self):
-        for args in (["--bogus"], ["--reset"], ["--once", "x"], ["--bogus", "--once"], ["--once", "--bogus"],
-                     ["--once", "--reset", "--bogus"], ["--bogus", "--once", "--reset"]):
-            r = subprocess.run(["bash", SENSOR, *args], env=self.env(), capture_output=True, text=True, timeout=10)
+        for args in (
+            ["--bogus"],
+            ["--reset"],
+            ["--once", "x"],
+            ["--bogus", "--once"],
+            ["--once", "--bogus"],
+            ["--once", "--reset", "--bogus"],
+            ["--bogus", "--once", "--reset"],
+        ):
+            r = subprocess.run(
+                ["bash", SENSOR, *args],
+                env=self.env(),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
             self.assertEqual(r.returncode, 2, args)
             self.assertIn("usage", r.stderr)
             self.assertEqual(r.stdout, "")
