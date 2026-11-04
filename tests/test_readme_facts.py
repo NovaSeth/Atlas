@@ -34,7 +34,14 @@ class ReadmeFacts(unittest.TestCase):
 
     def test_files_table_modules_exist(self):
         block = files_block()
-        for name in ("notify.py", "mailfmt.py", "digest.py", "verify-hardening.sh", "resident.env", "start-resident.sh"):
+        for name in (
+            "notify.py",
+            "mailfmt.py",
+            "digest.py",
+            "verify-hardening.sh",
+            "resident.env",
+            "start-resident.sh",
+        ):
             self.assertIn(name, block, name)
 
     def test_atlas_py_rows_name_every_command(self):
