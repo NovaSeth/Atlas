@@ -729,6 +729,48 @@ class StartScript(unittest.TestCase):
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), RESIDENT_ENV_TRUSTED_ROOT=None)
         self.assertEqual(r.returncode, 2, r.stderr)
 
+    def test_toolset_inherited_environment_cannot_disable_the_restrictions(self):
+        # B1: only the root-owned env file (or the script defaults) decides, never the process environment.
+        inherited = {
+            "RESIDENT_PLUGINS": "all",
+            "RESIDENT_MCP_CONFIG": "all",
+            "RESIDENT_EXTRA_ARGS": "--inherited-extra",
+            "RESIDENT_MODEL": "inherited-model",
+        }
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), **inherited)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--strict-mcp-config", r.stdout)
+        self.assertIn("--settings", r.stdout)
+        self.assertNotIn("--inherited-extra", r.stdout)
+        self.assertNotIn("inherited-model", r.stdout)
+
+    def test_inherited_permission_mode_does_not_replace_the_env_file(self):
+        self.write_env()
+        self.env_file.write_text(self.env_file.read_text().replace("RESIDENT_PERMISSION_MODE=default\n", ""))
+        r = self.run_script("--dry-run", RESIDENT_PERMISSION_MODE="bypassPermissions")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("choose a permission mode", r.stderr)
+
+    def test_unit_sentinel_atlas_still_wins_over_the_env_file(self):
+        other = self.tmp / "other2"
+        other.mkdir()
+        (other / "RESIDENT-OFF").write_text("")
+        self.write_env(f"SENTINEL_ATLAS={self.state}\n")
+        r = self.run_script("--dry-run", SENTINEL_ATLAS=str(other))
+        self.assertIn("off switch present", r.stderr)
+
+    def test_toolset_chrome_warning_sees_tabs_and_repeated_spaces(self):
+        # B2: the check is on the parsed words, not on a space-delimited string.
+        for sep in ("\t", "  ", " \t "):
+            with self.subTest(sep=repr(sep)):
+                self.write_env(f'RESIDENT_EXTRA_ARGS="--verbose{sep}--chrome"\n')
+                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("warning: --chrome", r.stderr)
+        self.write_env('RESIDENT_EXTRA_ARGS="--chromed --not--chrome"\n')
+        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+        self.assertNotIn("warning: --chrome", r.stderr)
+
     def test_toolset_chrome_in_extra_args_is_warned_not_stripped(self):
         self.write_env('RESIDENT_EXTRA_ARGS="--chrome"\n')
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
