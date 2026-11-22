@@ -120,6 +120,38 @@ class PresenceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SENTINEL_RESIDENT_SCREEN": "", "SENTINEL_RESIDENT_UNIT": ""}):
             self.assertFalse(router.resident_present(atlas_dir=atlas, screen_out="\t9.agent\t(Attached)\n"))
 
+    def test_8_unresponsive_flag_means_absent_even_with_active_unit(self):
+        """T-KR-39 criterion 8 (D-KR-34)."""
+        atlas = self.d / "atlas"
+        atlas.mkdir(exist_ok=True)
+        state = self.d / "state"
+        state.mkdir(exist_ok=True)
+        kw = dict(atlas_dir=atlas, unit_active=True, screen_name="", unit="agent.service")
+        with mock.patch.dict(os.environ, {"SENTINEL_STATE_DIR": str(state)}):
+            self.assertTrue(router.resident_present(**kw))
+            (state / "resident-unresponsive").touch()
+            self.assertFalse(router.resident_present(**kw))
+            self.assertFalse(
+                router.resident_present(atlas_dir=atlas, screen_out="\t1.agent\t(Detached)\n", screen_name="agent")
+            )
+            (state / "resident-unresponsive").unlink()
+            self.assertTrue(router.resident_present(**kw))
+
+    def test_8_critical_event_reaches_the_human_while_flagged(self):
+        state = self.d / "state"
+        state.mkdir()
+        (state / "resident-unresponsive").touch()
+        kw = dict(atlas_dir=self.d, unit_active=True, screen_name="", unit="agent.service")
+        with mock.patch.dict(os.environ, {"SENTINEL_STATE_DIR": str(state)}):
+            sent = router.route(
+                make_event(severity="critical"),
+                state_path=self.d / "router-sent.json",
+                notify=str(stub_notify(self.d)),
+                presence=lambda: router.resident_present(**kw),
+            )
+        self.assertTrue(sent)
+        self.assertEqual(len(notify_calls(self.d)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

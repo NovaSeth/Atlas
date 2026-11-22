@@ -64,11 +64,15 @@ def _run(cmd_env, default, args):
 def resident_present(atlas_dir=None, screen_out=None, unit_active=None, screen_name=None, unit=None):
     """Two independent signs (one may lie): a live screen session or an active systemd unit, as
     configured. A session reported as (Dead ???) is a corpse. RESIDENT-OFF (the human's switch) or
-    no resident configured = absent."""
+    no resident configured = absent. D-KR-34: while escalation keeps the `resident-unresponsive` flag in the
+    runtime directory (the agent is alive but its session sensor is gone), the resident is absent too, so a
+    critical event reaches the human instead of a session that cannot act."""
     atlas_dir = Path(atlas_dir) if atlas_dir else _atlas()
     screen_name = os.environ.get("SENTINEL_RESIDENT_SCREEN", "") if screen_name is None else screen_name
     unit = os.environ.get("SENTINEL_RESIDENT_UNIT", "") if unit is None else unit
     if (atlas_dir / "RESIDENT-OFF").exists():
+        return False
+    if (bus.runtime_dir() / "resident-unresponsive").exists():
         return False
     if not screen_name and not unit:
         return False

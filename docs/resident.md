@@ -89,6 +89,21 @@ Either sign alive = present. A screen session listed as `(Dead ???)` does not co
 alive, switched off, or not configured), the router sends every `critical` event straight to the human and
 escalation reports the resident dead.
 
+### Alive but not responding
+
+An agent can keep its process, and so its unit, while it cannot act any more: an expired login, an exhausted usage
+limit, a full context, a hung harness. Escalation therefore also looks for a `session-sensor.sh` process inside the
+resident unit's cgroup (read-only; the sensor runs there as a background command or a monitor). When there is none
+for longer than `SENTINEL_RESIDENT_SENSOR_MAX_AGE` minutes (default `60`), escalation mails `resident-unresponsive` (at
+most every 6 hours, like every kind) and keeps the flag file `runtime/resident-unresponsive`; while it exists the router
+treats the resident as absent, so `critical` events go to the human. The flag and the absent-since marker
+(`runtime/resident-sensor-absent-since`) disappear as soon as the sensor runs again. Nothing is reported for a
+screen-only resident, a stopped unit (that is `resident-dead`), `RESIDENT-OFF`, or a cgroup that cannot be read (the
+escalation log says `resident sensor: not measurable`).
+
+**A resident that is woken by something other than `session-sensor.sh` must set `SENTINEL_RESIDENT_SENSOR_MAX_AGE=0`**,
+or it gets a false mail every 6 hours.
+
 ### The agent account is not a trusted account
 
 Do not put the agent account in `SENTINEL_TRUSTED_SUDO_USERS`: that list means "this person's sudo is routine and

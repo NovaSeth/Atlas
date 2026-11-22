@@ -13,6 +13,8 @@ Wake-up: run `SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.s
 command that wakes you when it exits (Claude Code: Bash with `run_in_background`); after you have handled what it
 printed, run it again without `--reset` (one turn per event, zero on a quiet day). Without such a tool, arm your
 monitor on the same command without `--once` and `--reset` and re-arm it when it expires. Never poll in a loop.
+Re-arm after every handled event, also after long work: Atlas reports a resident whose sensor has been gone longer than
+`SENTINEL_RESIDENT_SENSOR_MAX_AGE` (default 60 minutes) as not responding and routes critical events to the human meanwhile.
 
 <!-- alert-procedure:start -->
 Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib/atlas` (`<state>`).

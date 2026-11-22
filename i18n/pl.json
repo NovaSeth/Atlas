@@ -54,6 +54,7 @@
   "esc.patrol_silent": "PATROL MILCZY od {age} min (próg {limit}). Ostatni wpis:\n{last}\n",
   "esc.patrol_missing": "BRAK PLIKU heartbeat.log — patrol nigdy nie wystartował albo ktoś go skasował.\n",
   "esc.resident_dead": "RESIDENT DEAD: {signs}.\nMaszyna działa, ale nikt nie analizuje alarmów.{revive}\n",
+  "esc.resident_unresponsive": "RESIDENT NIE ODPOWIADA: {unit} działa, ale jego czujka sesji nie działa od {age} min (limit {limit}).\nAgent żyje, ale nie może działać - zwykle wygasło logowanie, wyczerpał się limit użycia, kontekst jest pełny albo zawiesiła się powłoka agenta. Dopóki to nie zostanie naprawione, zdarzenia krytyczne trafiają bezpośrednio do ciebie.\nSprawdź sesję agenta (podłącz się do niej albo przeczytaj dziennik jednostki) i w razie potrzeby zaloguj go ponownie.\n",
   "esc.sign_screen": "brak sesji screen '{screen}'",
   "esc.sign_unit": "{unit} nieaktywny",
   "esc.sign_and": " i ",

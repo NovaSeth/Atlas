@@ -45,6 +45,9 @@ so a re-arm does not repeat a standing alert and misses nothing in between; `cle
 If your harness has no run-until-exit background command, arm your monitor tool on the same command without `--once`
 and `--reset` (one line per **change**, including `clear`) and re-arm it when it expires (Claude Code: after 30
 minutes). Silence costs nothing either way.
+Re-arm after every handled event, also after long work: Atlas reports a resident whose sensor has been gone longer than
+`SENTINEL_RESIDENT_SENSOR_MAX_AGE` (default 60 minutes) as not responding, and routes critical events to the human
+meanwhile.
 Never run a periodic "check the server" loop inside your session: every tick re-reads your whole context.
 
 ## After a restart
@@ -55,8 +58,9 @@ both in your notes directory (`RESIDENT_NOTES_DIR`, default `${XDG_STATE_HOME:-~
 first prompt gives the absolute path), and carry it out; write a note for your next session there too, never into
 `<state>`, which is read-only for you; check that the Atlas stream is active, the heartbeat is fresh and
 `python3 /opt/atlas/atlas/atlas.py check` is clean; arm the session sensor (`--once --reset`, see "How you wake up"); report a short result.
-Do not restart the previous conversation and do not start a polling loop. If a login is missing you will not be
-started at all: the human is told by Atlas.
+Do not restart the previous conversation and do not start a polling loop. If a login is missing at start you will
+not be started at all and the human is told by Atlas; a login or limit that fails later, while you run, is reported
+by Atlas as a resident that is not responding.
 
 ## Alert procedure
 
