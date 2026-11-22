@@ -14,7 +14,7 @@ class RouterTests(unittest.TestCase):
         self.state = self.d / "router-sent.json"
 
     def route(self, ev, present, now=1000.0):
-        return router.route(ev, state_path=self.state, notify=str(self.notify), presence=lambda: present, now=now)
+        return router.route(ev, state_path=self.d / "router-sent.json", notify=str(self.notify), presence=lambda: present, now=now)
 
     def test_critical_resident_absent_notifies_once_per_6h(self):
         ev = make_event(severity="critical", message="Login from an unknown IP", fingerprint="s:1")
@@ -53,7 +53,7 @@ class RouterTests(unittest.TestCase):
         bad.write_text("#!/bin/sh\nexit 3\n")
         bad.chmod(0o755)
         ev = make_event(severity="critical")
-        self.assertFalse(router.route(ev, state_path=self.state, notify=str(bad), presence=lambda: False, now=1.0))
+        self.assertFalse(router.route(ev, state_path=self.d / "router-sent.json", notify=str(bad), presence=lambda: False, now=1.0))
         self.assertTrue(self.route(ev, False, 2.0))
 
     def test_default_channel_is_notify_cmd_then_mail(self):
@@ -143,8 +143,8 @@ class PresenceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SENTINEL_STATE_DIR": str(state)}):
             sent = router.route(
                 make_event(severity="critical"),
-                state_path=self.state,
-                notify=str(self.notify),
+                state_path=self.d / "router-sent.json",
+                notify=str(stub_notify(self.d)),
                 presence=lambda: router.resident_present(**kw),
             )
         self.assertTrue(sent)

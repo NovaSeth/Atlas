@@ -54,6 +54,7 @@
   "esc.patrol_silent": "PATROL SILENT for {age} min (threshold {limit}). Last entry:\n{last}\n",
   "esc.patrol_missing": "heartbeat.log MISSING — the patrol never started or someone deleted it.\n",
   "esc.resident_dead": "RESIDENT DEAD: {signs}.\nThe machine runs, but nobody analyses the alerts.{revive}\n",
+  "esc.resident_unresponsive": "RESIDENT NOT RESPONDING: {unit} is running, but its session sensor has not run for {age} min (limit {limit}).\nThe agent is alive but cannot act - typically an expired login, an exhausted usage limit, a full context or a hung harness. Until it is fixed, critical events come to you directly.\nCheck the agent's session (attach to it or read its unit journal) and log it in again if needed.\n",
   "esc.sign_screen": "no screen session '{screen}'",
   "esc.sign_unit": "{unit} inactive",
   "esc.sign_and": " and ",

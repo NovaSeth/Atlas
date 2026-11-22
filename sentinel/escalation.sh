@@ -16,7 +16,9 @@
 #                           (both empty = "no recipient configured", exit 2 (UNKNOWN), never ok)
 #   SENTINEL_RESIDENT_UNIT  systemd unit of the AI resident (empty = no resident: check skipped)
 #   SENTINEL_RESIDENT_SCREEN  screen session name of the AI resident (empty = not checked)
-#   SENTINEL_LANG           language of the mail texts (en default, pl available)
+#   SENTINEL_RESIDENT_SENSOR_MAX_AGE  minutes the resident unit may run without its session sensor before it is
+#                           reported as not responding (default 60, 0 = check off)
+#   SENTINEL_LANG          language of the mail texts (en default, pl available)
 # State: $SENTINEL_ATLAS/runtime (SENTINEL_STATE overrides, for tests), SENTINEL_STREAM_HEARTBEAT.
 set -uo pipefail
 
@@ -31,6 +33,7 @@ HUMAN=${SENTINEL_EMAIL:-}
 NOTIFY_CMD=${SENTINEL_NOTIFY_CMD:-}
 RES_UNIT=${SENTINEL_RESIDENT_UNIT:-}
 RES_SCREEN=${SENTINEL_RESIDENT_SCREEN:-}
+unit_up=no
 STATE=${SENTINEL_STATE:-$ATLAS/runtime}
 LOG=$STATE/escalation.log
 DIGEST_HOUR=${SENTINEL_DIGEST_HOUR-7}
@@ -147,6 +150,7 @@ else
     fi
     if [ -n "$RES_UNIT" ] && systemctl is-active --quiet "$RES_UNIT"; then
         alive=yes
+        unit_up=yes
     fi
     if [ "$alive" = "no" ]; then
         # The human's off switch is not a failure.
@@ -160,6 +164,92 @@ else
             add_problem resident-dead "$(t esc.resident_dead signs="$signs" revive="$revive")"
         fi
     fi
+fi
+
+# --- 2b. Is the resident WORKING, not only alive ---
+# D-KR-32: an agent whose login expired, whose usage limit ran out or whose context is full keeps its process
+# (and so its unit) alive but never acts again. A working agent keeps the session sensor running (a background
+# command or a monitor, re-armed after every event), so "responsive" = a process running `session-sensor.sh`
+# inside the resident unit's cgroup (read-only, needs no permission beyond a default host). The sensor is a
+# shell's script or a directly executed script: a word that merely ends in the name (grep, vim) is not it.
+# D-KR-33: absent for longer than SENTINEL_RESIDENT_SENSOR_MAX_AGE minutes (default 60, 0 = off) is a problem;
+# the first observation is the mtime of the marker. A screen-only resident, an unmeasurable cgroup or a unit
+# that is not active is never reported here (an unmeasured state must not page the human).
+# D-KR-34: the flag file below exists exactly while the kind is reported; the router reads it.
+SENSOR_ABSENT_MARKER="$STATE/resident-sensor-absent-since"
+SENSOR_FLAG="$STATE/resident-unresponsive"
+CGROOT=${SENTINEL_CGROUP_ROOT:-/sys/fs/cgroup}
+PROCROOT=${SENTINEL_PROC_ROOT:-/proc}
+SENSOR_MAX_AGE=60
+if [ -n "${SENTINEL_RESIDENT_SENSOR_MAX_AGE+x}" ]; then
+    if [[ "$SENTINEL_RESIDENT_SENSOR_MAX_AGE" =~ ^[0-9]{1,6}$ ]]; then
+        SENSOR_MAX_AGE=$((10#$SENTINEL_RESIDENT_SENSOR_MAX_AGE))
+    else
+        heartbeat "SENTINEL_RESIDENT_SENSOR_MAX_AGE is not a number of minutes, using 60"
+    fi
+fi
+
+# Prints found, absent or unmeasurable:<reason>.
+resident_sensor_state() {
+    local cg procs pids pid w base readable=0 i
+    local -a argv
+    cg=$(systemctl show -p ControlGroup --value "$RES_UNIT" 2>/dev/null | head -n 1)
+    [ -n "$cg" ] || { echo "unmeasurable:no control group for the unit"; return 0; }
+    case "$cg" in /*) ;; *) echo "unmeasurable:unexpected control group path"; return 0 ;; esac
+    case "$cg/" in */../* | */./*) echo "unmeasurable:unexpected control group path"; return 0 ;; esac
+    procs="$CGROOT$cg/cgroup.procs"
+    pids=$(cat "$procs" 2>/dev/null) || { echo "unmeasurable:cgroup.procs unreadable"; return 0; }
+    for pid in $pids; do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        # A process may exit between the listing and the read: that one is skipped, not an error.
+        mapfile -d '' -t argv < "$PROCROOT/$pid/cmdline" 2>/dev/null || continue
+        [ "${#argv[@]}" -gt 0 ] || continue
+        readable=$((readable + 1))
+        base=${argv[0]##*/}
+        if [ "$base" = session-sensor.sh ]; then echo found; return 0; fi
+        case "$base" in
+            sh | bash | dash | ash | ksh | zsh)
+                for ((i = 1; i < ${#argv[@]}; i++)); do
+                    w=${argv[i]}
+                    [[ "$w" == -* ]] && continue
+                    # the first word that is not an option is the script the shell runs
+                    [ "${w##*/}" = session-sensor.sh ] && { echo found; return 0; }
+                    break
+                done
+                ;;
+        esac
+    done
+    [ "$readable" -gt 0 ] || { echo "unmeasurable:no process command line readable"; return 0; }
+    echo absent
+}
+
+sensor_check=no
+if [ -n "$RES_UNIT" ] && [ "$unit_up" = yes ] && [ ! -f "$ATLAS/RESIDENT-OFF" ] && [ "$SENSOR_MAX_AGE" -gt 0 ]; then
+    sensor_check=yes
+fi
+if [ "$sensor_check" = yes ]; then
+    sensor_state=$(resident_sensor_state)
+    case "$sensor_state" in
+        absent)
+            [ -e "$SENSOR_ABSENT_MARKER" ] || touch "$SENSOR_ABSENT_MARKER"
+            sensor_age=$(( (now - $(stat -c %Y "$SENSOR_ABSENT_MARKER" 2>/dev/null || echo "$now")) / 60 ))
+            if [ "$sensor_age" -gt "$SENSOR_MAX_AGE" ]; then
+                touch "$SENSOR_FLAG"
+                add_problem resident-unresponsive "$(t esc.resident_unresponsive unit="$RES_UNIT" age="$sensor_age" limit="$SENSOR_MAX_AGE")"
+            else
+                rm -f "$SENSOR_FLAG"
+            fi
+            ;;
+        unmeasurable:*)
+            heartbeat "resident sensor: not measurable (${sensor_state#unmeasurable:})"
+            rm -f "$SENSOR_ABSENT_MARKER" "$SENSOR_FLAG"
+            ;;
+        *)
+            rm -f "$SENSOR_ABSENT_MARKER" "$SENSOR_FLAG"
+            ;;
+    esac
+else
+    rm -f "$SENSOR_ABSENT_MARKER" "$SENSOR_FLAG"
 fi
 
 # --- 3. An alarm stands and the resident has not acknowledged it ---
