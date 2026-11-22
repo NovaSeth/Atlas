@@ -177,8 +177,10 @@ fi
 # that is not active is never reported here (an unmeasured state must not page the human).
 # D-KR-34: the flag file below exists exactly while the kind is reported; the router reads it from
 # bus.runtime_dir() (SENTINEL_STATE_DIR, else $ATLAS/runtime), so the flag goes there, not to $STATE
-# (SENTINEL_STATE may differ). The directory is never created here; if it is missing the flag cannot be
-# written: one heartbeat line says so and the problem is still reported (the mail goes out).
+# (SENTINEL_STATE may differ). The router's directory is validated (and created 0750 when missing) the
+# way the outbox drain creates it later in the same run. An unsafe directory (symlink, foreign owner,
+# group/other-writable) leaves the flag unwritten, since the router cannot keep its own state there either:
+# one heartbeat line says so and the problem is still reported (the mail goes out).
 SENSOR_ABSENT_MARKER="$STATE/resident-sensor-absent-since"
 FLAG_DIR=${SENTINEL_STATE_DIR:-$ATLAS/runtime}
 SENSOR_FLAG="$FLAG_DIR/resident-unresponsive"
@@ -238,7 +240,12 @@ if [ "$sensor_check" = yes ]; then
             [ -e "$SENSOR_ABSENT_MARKER" ] || touch "$SENSOR_ABSENT_MARKER"
             sensor_age=$(( (now - $(stat -c %Y "$SENSOR_ABSENT_MARKER" 2>/dev/null || echo "$now")) / 60 ))
             if [ "$sensor_age" -gt "$SENSOR_MAX_AGE" ]; then
-                touch "$SENSOR_FLAG" 2>/dev/null || heartbeat "resident sensor: flag not writable ($FLAG_DIR)"
+                flag_problem=
+                if [ "$FLAG_DIR" != "$STATE" ]; then flag_problem=$(state_dir_problem "$FLAG_DIR"); fi
+                if [ -z "$flag_problem" ]; then
+                    touch "$SENSOR_FLAG" 2>/dev/null || flag_problem=cannot-write
+                fi
+                [ -z "$flag_problem" ] || heartbeat "resident sensor: flag not writable ($FLAG_DIR: $flag_problem)"
                 add_problem resident-unresponsive "$(t esc.resident_unresponsive unit="$RES_UNIT" age="$sensor_age" limit="$SENSOR_MAX_AGE")"
             else
                 rm -f "$SENSOR_FLAG"
