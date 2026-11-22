@@ -49,6 +49,7 @@ SEVERITY = {
     "patrol-silent": "critical",
     "patrol-missing": "critical",
     "resident-dead": "critical",
+    "resident-unresponsive": "critical",
     "stream-silent": "critical",
     "unsafe-state": "critical",
     "alert-unacked": "alert",

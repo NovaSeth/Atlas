@@ -28,9 +28,7 @@ class Unresponsive(unittest.TestCase):
         for d in (self.atlas, self.bin, self.cgroot, self.proc):
             d.mkdir()
         self.mails = self.tmp / "mails.txt"
-        (self.bin / "mail").write_text(
-            '#!/bin/bash\necho "MAIL $*" >> %s; cat >> %s\n' % (self.mails, self.mails)
-        )
+        (self.bin / "mail").write_text('#!/bin/bash\necho "MAIL $*" >> %s; cat >> %s\n' % (self.mails, self.mails))
         (self.bin / "systemctl").write_text(
             "#!/bin/bash\n"
             'case "$1" in\n'
@@ -78,9 +76,7 @@ class Unresponsive(unittest.TestCase):
         )
         env.pop("SENTINEL_RESIDENT_SENSOR_MAX_AGE", None)
         env.update(extra)
-        return subprocess.run(
-            ["bash", str(ESC)], env=env, capture_output=True, text=True, timeout=90
-        )
+        return subprocess.run(["bash", str(ESC)], env=env, capture_output=True, text=True, timeout=90)
 
     @property
     def marker(self):
@@ -128,9 +124,7 @@ class Unresponsive(unittest.TestCase):
         self.age_marker(30)
         old = self.marker.stat().st_mtime
         self.assertEqual(self.run_esc().returncode, 0)
-        self.assertEqual(
-            self.marker.stat().st_mtime, old
-        )  # the first observation is kept
+        self.assertEqual(self.marker.stat().st_mtime, old)  # the first observation is kept
 
     # 3
     def test_3_gone_too_long_reports_once(self):
@@ -153,9 +147,7 @@ class Unresponsive(unittest.TestCase):
         self.run_esc()
         self.age_marker(10)
         self.assertEqual(self.run_esc().returncode, 0)
-        self.assertEqual(
-            self.run_esc(SENTINEL_RESIDENT_SENSOR_MAX_AGE="5").returncode, 1
-        )
+        self.assertEqual(self.run_esc(SENTINEL_RESIDENT_SENSOR_MAX_AGE="5").returncode, 1)
 
     def test_3c_polish_text(self):
         self.add_proc(OTHER)
@@ -206,9 +198,7 @@ class Unresponsive(unittest.TestCase):
 
     def test_5_limit_zero_disables(self):
         self._stale_state()
-        self.assertEqual(
-            self.run_esc(SENTINEL_RESIDENT_SENSOR_MAX_AGE="0").returncode, 0
-        )
+        self.assertEqual(self.run_esc(SENTINEL_RESIDENT_SENSOR_MAX_AGE="0").returncode, 0)
         self.assertFalse(self.marker.exists())
         self.assertFalse(self.flag.exists())
 
@@ -268,9 +258,7 @@ class Unresponsive(unittest.TestCase):
                 self.assertNotIn("syntax error", r.stderr)
                 self.assertIn("SENTINEL_RESIDENT_SENSOR_MAX_AGE", self.log())
                 self.age_marker(90)
-                self.assertEqual(
-                    self.run_esc(SENTINEL_RESIDENT_SENSOR_MAX_AGE=bad).returncode, 1
-                )
+                self.assertEqual(self.run_esc(SENTINEL_RESIDENT_SENSOR_MAX_AGE=bad).returncode, 1)
 
     # 7
     def test_7_process_outside_the_cgroup_does_not_count(self):
