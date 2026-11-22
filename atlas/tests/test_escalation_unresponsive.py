@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import sys
 import unittest
 from pathlib import Path
 
@@ -24,6 +25,8 @@ class Unresponsive(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.atlas, self.bin = self.tmp / "atlas", self.tmp / "bin"
         self.state = self.tmp / "state"
+        self.rt = self.tmp / "rt"  # SENTINEL_STATE_DIR: where the router looks (bus.runtime_dir)
+        self.rt.mkdir()
         self.cgroot, self.proc = self.tmp / "cgroup", self.tmp / "proc"
         for d in (self.atlas, self.bin, self.cgroot, self.proc):
             d.mkdir()
@@ -63,6 +66,7 @@ class Unresponsive(unittest.TestCase):
             os.environ,
             SENTINEL_ATLAS=str(self.atlas),
             SENTINEL_STATE=str(self.state),
+            SENTINEL_STATE_DIR=str(self.rt),
             SENTINEL_STREAM_HEARTBEAT=str(self.hb),
             SENTINEL_EMAIL="nobody@example.com",
             SENTINEL_NOTIFY_CMD="",
@@ -84,7 +88,7 @@ class Unresponsive(unittest.TestCase):
 
     @property
     def flag(self):
-        return self.state / "resident-unresponsive"
+        return self.rt / "resident-unresponsive"
 
     def age_marker(self, minutes):
         t = time.time() - minutes * 60
@@ -280,6 +284,82 @@ class Unresponsive(unittest.TestCase):
         self.run_esc()
         self.assertTrue(self.marker.exists())
         self.assertNotIn("not measurable", self.log())
+
+    # F1 (fix round 1, D-KR-34): the flag lives where bus.runtime_dir() points, not in SENTINEL_STATE
+    def _router_present(self, env):
+        for d in (str(ROOT / "sentinel"), str(ROOT)):
+            sys.path.insert(0, d)
+            self.addCleanup(sys.path.remove, d)
+        import router
+
+        old = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+        for k in ("SENTINEL_STATE_DIR", "SENTINEL_ATLAS"):
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        return router.resident_present(atlas_dir=self.atlas, unit_active=True, screen_name="", unit=UNIT)
+
+    def _report(self, **extra):
+        self.add_proc(OTHER)
+        self.run_esc(**extra)
+        self.age_marker(90)
+        r = self.run_esc(**extra)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        return r
+
+    def test_f1_flag_goes_to_state_dir_not_state(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        self._report()
+        self.assertTrue((self.rt / "resident-unresponsive").exists())
+        self.assertFalse((self.state / "resident-unresponsive").exists())
+        self.assertTrue(self.marker.exists())  # the marker stays in SENTINEL_STATE
+        a = str(self.atlas)
+        self.assertFalse(self._router_present({"SENTINEL_STATE_DIR": str(self.rt), "SENTINEL_ATLAS": a}))
+        self.assertTrue(self._router_present({"SENTINEL_STATE_DIR": str(other), "SENTINEL_ATLAS": a}))
+
+    def test_f1_default_dir_is_atlas_runtime(self):
+        self.add_proc(OTHER)
+        self.state = self.atlas / "runtime"
+        self.state.mkdir()
+        for _ in range(2):
+            self.hb.touch()
+            e = dict(
+                os.environ,
+                SENTINEL_ATLAS=str(self.atlas),
+                SENTINEL_STREAM_HEARTBEAT=str(self.hb),
+                SENTINEL_EMAIL="nobody@example.com",
+                SENTINEL_NOTIFY_CMD="",
+                SENTINEL_LANG="en",
+                SENTINEL_RESIDENT_UNIT=UNIT,
+                SENTINEL_RESIDENT_SCREEN="",
+                SENTINEL_CGROUP_ROOT=str(self.cgroot),
+                SENTINEL_PROC_ROOT=str(self.proc),
+                STUB_CGROUP=CG,
+                PATH="%s:%s" % (self.bin, os.environ["PATH"]),
+            )
+            for k in ("SENTINEL_STATE", "SENTINEL_STATE_DIR", "SENTINEL_RESIDENT_SENSOR_MAX_AGE"):
+                e.pop(k, None)
+            r = subprocess.run(["bash", str(ESC)], env=e, capture_output=True, text=True, timeout=90)
+            if self.marker.exists():
+                self.age_marker(90)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue((self.atlas / "runtime" / "resident-unresponsive").exists())
+        self.assertFalse(self._router_present({"SENTINEL_ATLAS": str(self.atlas)}))
+
+    def test_f1_unwritable_flag_dir_is_logged_and_still_mailed(self):
+        shutil.rmtree(self.rt)
+        self._report()
+        self.assertFalse(self.rt.exists())  # never created
+        self.assertIn("resident sensor: flag not writable (%s)" % self.rt, self.log())
+        self.assertEqual(self.mail_count(), 1)
+        self.assertIn("PROBLEM: resident-unresponsive", self.log())
+
+    def test_f1_back_removes_the_flag_in_state_dir(self):
+        self._report()
+        self.add_proc(SENSOR)
+        self.assertEqual(self.run_esc().returncode, 0)
+        self.assertFalse((self.rt / "resident-unresponsive").exists())
 
 
 if __name__ == "__main__":
