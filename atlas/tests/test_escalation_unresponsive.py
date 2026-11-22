@@ -347,17 +347,39 @@ class Unresponsive(unittest.TestCase):
         self.assertTrue((self.atlas / "runtime" / "resident-unresponsive").exists())
         self.assertFalse(self._router_present({"SENTINEL_ATLAS": str(self.atlas)}))
 
-    def test_f1_unwritable_flag_dir_is_logged_and_still_mailed(self):
+    def _unresponsive_ready(self):
         self.add_proc(OTHER)
         self.run_esc()
         self.age_marker(90)
-        shutil.rmtree(self.rt)  # the later steps of escalation may recreate it; the flag step must not
+
+    def test_f1_missing_flag_dir_is_created_and_flag_written(self):
+        self._unresponsive_ready()
+        shutil.rmtree(self.rt)
+        r = self.run_esc()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertTrue(self.flag.exists())
+        self.assertEqual(self.mail_count(), 1)
+        self.assertIn("PROBLEM: resident-unresponsive", self.log())
+
+    def test_f1_group_writable_flag_dir_is_refused_and_still_mailed(self):
+        self._unresponsive_ready()
+        self.rt.chmod(0o770)
         r = self.run_esc()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertFalse(self.flag.exists())
-        self.assertIn("resident sensor: flag not writable (%s)" % self.rt, self.log())
+        self.assertIn("resident sensor: flag not writable (%s: group-or-other-writable)" % self.rt, self.log())
         self.assertEqual(self.mail_count(), 1)
-        self.assertIn("PROBLEM: resident-unresponsive", self.log())
+
+    def test_f1_symlinked_flag_dir_is_refused(self):
+        self._unresponsive_ready()
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        shutil.rmtree(self.rt)
+        self.rt.symlink_to(target)
+        r = self.run_esc()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse((target / "resident-unresponsive").exists())
+        self.assertIn("flag not writable (%s: symlink)" % self.rt, self.log())
 
     def test_f1_back_removes_the_flag_in_state_dir(self):
         self._report()
