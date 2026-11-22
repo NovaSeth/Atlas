@@ -5,9 +5,9 @@ Criteria 1-7 of the brief; temp dirs for the cgroup and proc roots, PATH stubs, 
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
-import sys
 import unittest
 from pathlib import Path
 
@@ -348,9 +348,13 @@ class Unresponsive(unittest.TestCase):
         self.assertFalse(self._router_present({"SENTINEL_ATLAS": str(self.atlas)}))
 
     def test_f1_unwritable_flag_dir_is_logged_and_still_mailed(self):
-        shutil.rmtree(self.rt)
-        self._report()
-        self.assertFalse(self.rt.exists())  # never created
+        self.add_proc(OTHER)
+        self.run_esc()
+        self.age_marker(90)
+        shutil.rmtree(self.rt)  # the later steps of escalation may recreate it; the flag step must not
+        r = self.run_esc()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(self.flag.exists())
         self.assertIn("resident sensor: flag not writable (%s)" % self.rt, self.log())
         self.assertEqual(self.mail_count(), 1)
         self.assertIn("PROBLEM: resident-unresponsive", self.log())

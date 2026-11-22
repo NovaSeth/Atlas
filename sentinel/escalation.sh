@@ -175,9 +175,13 @@ fi
 # D-KR-33: absent for longer than SENTINEL_RESIDENT_SENSOR_MAX_AGE minutes (default 60, 0 = off) is a problem;
 # the first observation is the mtime of the marker. A screen-only resident, an unmeasurable cgroup or a unit
 # that is not active is never reported here (an unmeasured state must not page the human).
-# D-KR-34: the flag file below exists exactly while the kind is reported; the router reads it.
+# D-KR-34: the flag file below exists exactly while the kind is reported; the router reads it from
+# bus.runtime_dir() (SENTINEL_STATE_DIR, else $ATLAS/runtime), so the flag goes there, not to $STATE
+# (SENTINEL_STATE may differ). The directory is never created here; if it is missing the flag cannot be
+# written: one heartbeat line says so and the problem is still reported (the mail goes out).
 SENSOR_ABSENT_MARKER="$STATE/resident-sensor-absent-since"
-SENSOR_FLAG="$STATE/resident-unresponsive"
+FLAG_DIR=${SENTINEL_STATE_DIR:-$ATLAS/runtime}
+SENSOR_FLAG="$FLAG_DIR/resident-unresponsive"
 CGROOT=${SENTINEL_CGROUP_ROOT:-/sys/fs/cgroup}
 PROCROOT=${SENTINEL_PROC_ROOT:-/proc}
 SENSOR_MAX_AGE=60
@@ -234,7 +238,7 @@ if [ "$sensor_check" = yes ]; then
             [ -e "$SENSOR_ABSENT_MARKER" ] || touch "$SENSOR_ABSENT_MARKER"
             sensor_age=$(( (now - $(stat -c %Y "$SENSOR_ABSENT_MARKER" 2>/dev/null || echo "$now")) / 60 ))
             if [ "$sensor_age" -gt "$SENSOR_MAX_AGE" ]; then
-                touch "$SENSOR_FLAG"
+                touch "$SENSOR_FLAG" 2>/dev/null || heartbeat "resident sensor: flag not writable ($FLAG_DIR)"
                 add_problem resident-unresponsive "$(t esc.resident_unresponsive unit="$RES_UNIT" age="$sensor_age" limit="$SENSOR_MAX_AGE")"
             else
                 rm -f "$SENSOR_FLAG"
