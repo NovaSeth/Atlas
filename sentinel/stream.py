@@ -512,13 +512,22 @@ def classify_journal(entry, known_ips_path=None):
 # The quoted content-type field sits before the status; lines in the older format (without it) still parse.
 _WEB_RE = re.compile(r'(?:^|\s)(?:"((?:[^"\\]|\\.){0,200})" )?(\d{3}) (\d+) "([A-Z]+) (\S+)[^"]*"\s*$')
 # Paths whose normal answer is an HTML page: a text/html reply there is no sign of a fallback.
-_HTML_BY_NATURE_RE = re.compile(r"/phpinfo\.php|/server-status", re.IGNORECASE)
+# A directory listing (path ending in `/`) and a `.git` directory are served as HTML when they leak.
+_HTML_BY_NATURE_RE = re.compile(r"/phpinfo\.php|/server-status|/\.git$|/$", re.IGNORECASE)
 # D-AM-5: same-size memory per vhost, in memory only (never a file, never the network).
 SIZE_MEMORY_SECS = 24 * 3600
 SIZE_MEMORY_MAX_SIZES = 64
 SIZE_MEMORY_MAX_VHOSTS = 256
-_SIZE_SEEN = {}  # vhost -> {body size -> [last seen, set of at most 2 distinct paths]}, oldest first
+_SIZE_SEEN = {}  # vhost -> {body size -> [last seen, {path: last seen}, at most 2 paths]}, oldest first
 _SIZE_LOCK = threading.Lock()
+
+
+def _norm_path(path):
+    """Alias-free form for counting distinct paths: repeated `/` collapsed, `/./` dropped; `..` is left alone."""
+    path = re.sub(r"/{2,}", "/", path)
+    while "/./" in path:
+        path = path.replace("/./", "/")
+    return path
 
 
 def _same_size_fallback(vhost, size, path_c, now):
@@ -529,10 +538,16 @@ def _same_size_fallback(vhost, size, path_c, now):
         sizes = _SIZE_SEEN.pop(vhost, {})  # re-inserted below: the dict stays ordered by last use
         for k in [k for k, e in sizes.items() if now - e[0] > SIZE_MEMORY_SECS]:
             del sizes[k]
-        entry = sizes.pop(size, None) or [now, set()]
+        entry = sizes.pop(size, None) or [now, {}]
         entry[0] = now
-        if len(entry[1]) < 2:  # two distinct paths are all the rule needs
-            entry[1].add(path_c)
+        # each path keeps its own last-seen time: a stale path must not count for the 24 h of a fresh one
+        for p in [p for p, t in entry[1].items() if now - t > SIZE_MEMORY_SECS]:
+            del entry[1][p]
+        key = _norm_path(path_c)
+        entry[1].pop(key, None)  # re-inserted: the dict stays ordered by last sighting
+        entry[1][key] = now
+        while len(entry[1]) > 2:  # two distinct paths are all the rule needs
+            del entry[1][next(iter(entry[1]))]
         sizes[size] = entry
         while len(sizes) > SIZE_MEMORY_MAX_SIZES:
             del sizes[next(iter(sizes))]
