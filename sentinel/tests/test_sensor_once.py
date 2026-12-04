@@ -59,6 +59,8 @@ class Once(unittest.TestCase):
         )
         e.update(self.extra)
         e.update(over)
+        for k in [k for k, v in e.items() if v is None]:
+            del e[k]  # None = not set at all (the loader treats an empty value as set)
         return e
 
     def start(self, *args, **over):
@@ -336,6 +338,43 @@ class Once(unittest.TestCase):
         self.assertNotIn("\u200b", line)
         self.assertIn("ESCALATION REPORTS: 2026-01-01T00:00:00 FAIL ab cd", line)
         self.assertEqual(len(line.split("ESCALATION REPORTS: ", 1)[1]), 300)
+
+
+    def test_12_sentinel_env_cannot_name_the_state_directory_or_other_paths(self):
+        evil = self.d / "evil"
+        evil.mkdir()
+        victim_seen, victim_mark = self.d / "victim-seen", self.d / "victim-mark"
+        victim_seen.write_text("operator data one\n")
+        victim_mark.write_text("operator data two\n")
+        (evil / "sensor-seen").symlink_to(victim_seen)
+        (evil / "sensor-bus-mark").symlink_to(victim_mark)
+        (self.atlas / "sentinel.env").write_text(
+            "SENTINEL_SENSOR_STATE_DIR=%s\nSENTINEL_STATE_DIR=%s\nSENTINEL_BUS=%s\nSENTINEL_BUS_LOCK=%s\n"
+            "SENTINEL_BUS_FILE=%s\nSENTINEL_ESCALATION_LOG=%s\n"
+            % (evil, evil, evil / "b", evil / "l", evil / "f", evil / "e")
+        )
+        self.set_alert("standing")
+        p = self.run_to_exit(
+            "--once", SENTINEL_SENSOR_STATE_DIR=None, SENTINEL_STATE_DIR=None, SENTINEL_ESCALATION_LOG=None
+        )
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(victim_seen.read_text(), "operator data one\n")
+        self.assertEqual(victim_mark.read_text(), "operator data two\n")
+        self.assertFalse((evil / "b").exists() or (evil / "l").exists() or (evil / "f").exists())
+
+    def test_13_sentinel_env_bus_file_does_not_change_the_followed_bus(self):
+        (self.atlas / "sentinel.env").write_text("SENTINEL_BUS_FILE=%s\n" % (self.d / "elsewhere.jsonl"))
+        bus_file = self.atlas / "events.jsonl"
+        bus_file.write_text("")
+        p1 = self.start("--once")
+        time.sleep(3)
+        bus.emit(make_event(sensor="atlas.patrol", what="first thing", fingerprint="t:one"), path=bus_file)
+        p1.wait(timeout=15)
+        bus.emit(make_event(sensor="atlas.patrol", what="second thing", fingerprint="t:two"), path=bus_file)
+        p2 = self.run_to_exit("--once")
+        out2 = self.out(p2)
+        self.assertEqual(len(out2), 1, out2)
+        self.assertIn("second thing", out2[0])
 
 
 if __name__ == "__main__":
