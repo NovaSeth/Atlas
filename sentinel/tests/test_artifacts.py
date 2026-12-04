@@ -56,7 +56,8 @@ class ApacheTests(unittest.TestCase):
     def test_customlog_format_and_condition(self):
         self.assertIn(
             "GlobalLog ${APACHE_LOG_DIR}/sentinel-sensitive.log "
-            '"%{%Y-%m-%dT%H:%M:%S}t %v %a %>s %B \\"%r\\"" env=sentinel_sensitive',
+            # D-AM-5: content type logged
+            '"%{%Y-%m-%dT%H:%M:%S}t %v %a \\"%{Content-Type}o\\" %>s %B \\"%r\\"" env=sentinel_sensitive',
             self.text,
         )
 

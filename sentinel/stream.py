@@ -573,36 +573,43 @@ def _web_severity(status, nbytes, ctype, path_raw, vhost, path_c, now):
     return "critical", "2xx", None
 
 
-def web_events(line, now=None):
-    """One sensitive-path log line -> [] or [web.sensitive-hit, plus suspect warnings]. The request
-    path is the attacker's text: quoted in `what`/`message`, cleaned in evidence/fingerprint."""
+def _web_parse(line):
+    """One log line -> the cleaned fields of the hit, or None when the line is not a sensitive-path record."""
     m = _WEB_RE.search(line)
     if not m:
-        return []
-    ctype_raw, status, nbytes = m.group(1) or "-", int(m.group(2)), int(m.group(3))
-    method_raw, path = m.group(4), m.group(5)
-    method = clean(method_raw, METHOD_LIMIT)
+        return None
     prefix = line[: m.start()].split()
     # %v (the configured ServerName) and %a (the peer address) are not client text; cleaned anyway
-    vhost = clean(prefix[1], VHOST_LIMIT) if len(prefix) >= 3 else "-"
-    ip = clean(prefix[2], IP_LIMIT) if len(prefix) >= 3 else "-"
-    path_raw = path.split("?", 1)[0]
-    path_c = clean(path_raw, PATH_LIMIT)
-    # The display is cut at 80 characters; the fingerprint must still tell two different paths apart
-    # (two leaks sharing a prefix must not dedup into one), so it carries a digest of the full path.
-    # Letters only (hex nibble -> a..p): a digit run would look like an epoch to the bus fingerprint sanitizer
-    # and be replaced, which would merge distinct paths again.
-    digest = "".join(
+    path_raw = m.group(5).split("?", 1)[0]
+    return {
+        "ctype": m.group(1) or "-",
+        "status": int(m.group(2)),
+        "nbytes": int(m.group(3)),
+        "method_raw": m.group(4),
+        "method": clean(m.group(4), METHOD_LIMIT),
+        "path": m.group(5),
+        "path_raw": path_raw,
+        "path_c": clean(path_raw, PATH_LIMIT),
+        "vhost": clean(prefix[1], VHOST_LIMIT) if len(prefix) >= 3 else "-",
+        "ip": clean(prefix[2], IP_LIMIT) if len(prefix) >= 3 else "-",
+    }
+
+
+def _web_digest(path_raw):
+    """Digest of the full path for the fingerprint. The display is cut at 80 characters, but two leaks sharing
+    a prefix must not dedup into one. Letters only (hex nibble -> a..p): a digit run would look like an epoch
+    to the bus fingerprint sanitizer and be replaced, which would merge distinct paths again."""
+    return "".join(
         "abcdefghijklmnop"[int(c, 16)]
         for c in hashlib.sha256(path_raw.encode("utf-8", "surrogateescape")).hexdigest()[:PATH_DIGEST_LEN]
     )
-    # grep needs a literal prefix of the logged path, not the "..." of a shortened one
-    grep_key = clean(path_raw, len(path_raw) + 1)[:PATH_LIMIT]
-    sev, klass, fallback = _web_severity(
-        status, nbytes, ctype_raw, path_raw, vhost, path_c, time.time() if now is None else now
-    )
+
+
+def _web_event(f, sev, klass, fallback):
+    """The web.sensitive-hit event and its grep hint for parsed fields `f`."""
+    path_raw, vhost, ip, status, nbytes = f["path_raw"], f["vhost"], f["ip"], f["status"], f["nbytes"]
     what = "%s %s -> %d (%d body bytes) on %s from %s" % (
-        method,
+        f["method"],
         quote(path_raw, PATH_LIMIT),
         status,
         nbytes,
@@ -611,19 +618,34 @@ def web_events(line, now=None):
     )
     if fallback:
         what += " (html page: app fallback?)" if fallback == "html" else " (same size as other paths: app fallback?)"
+    # grep needs a literal prefix of the logged path, not the "..." of a shortened one
+    grep_key = clean(path_raw, len(path_raw) + 1)[:PATH_LIMIT]
     hint = "grep -F %s %s" % (shlex.quote(grep_key), WEB_LOG_DEFAULT)
-    evidence = {"vhost": vhost, "ip": ip, "status": status, "bytes": nbytes, "path": path_c}
+    evidence = {"vhost": vhost, "ip": ip, "status": status, "bytes": nbytes, "path": f["path_c"]}
     if fallback:
         evidence["fallback"] = fallback
-    ev = _ev(
-        "web.sensitive-hit", sev, what, "web.sensitive-hit:%s:%s#%s:%s" % (vhost, path_c, digest, klass), evidence, hint
-    )
+    fp = "web.sensitive-hit:%s:%s#%s:%s" % (vhost, f["path_c"], _web_digest(path_raw), klass)
+    ev = _ev("web.sensitive-hit", sev, what, fp, evidence, hint)
     if sev == "critical":
         ev["message"] = t("stream.web_leak", path=quote(path_raw, PATH_LIMIT), status=status, bytes=nbytes, vhost=vhost)
+    return ev, hint
+
+
+def web_events(line, now=None):
+    """One sensitive-path log line -> [] or [web.sensitive-hit, plus suspect warnings]. The request
+    path is the attacker's text: quoted in `what`/`message`, cleaned in evidence/fingerprint."""
+    f = _web_parse(line)
+    if f is None:
+        return []
+    now = time.time() if now is None else now
+    sev, klass, fallback = _web_severity(
+        f["status"], f["nbytes"], f["ctype"], f["path_raw"], f["vhost"], f["path_c"], now
+    )
+    ev, hint = _web_event(f, sev, klass, fallback)
     # the full request target, query included: an injection can live in the query string too
-    extra = _suspects(ev["sensor"], "path", path, ip, hint)
-    if method_raw not in KNOWN_METHODS:  # an invented method is client text too
-        extra += _suspects(ev["sensor"], "method", method_raw, ip, hint)
+    extra = _suspects(ev["sensor"], "path", f["path"], f["ip"], hint)
+    if f["method_raw"] not in KNOWN_METHODS:  # an invented method is client text too
+        extra += _suspects(ev["sensor"], "method", f["method_raw"], f["ip"], hint)
     return [ev] + extra
 
 
