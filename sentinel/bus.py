@@ -679,6 +679,34 @@ def _write_mark(mark_file, text):
     os.replace(tmp, mark_file)
 
 
+def _first_line_gen(path):
+    """Generation id of a bus file: 16 hex chars of the sha256 of its first complete line; '' when there is none."""
+    try:
+        with open(path, "rb") as f:
+            line = f.readline(65536)
+    except OSError:
+        return ""
+    if not line.endswith(b"\n"):
+        return ""
+    return hashlib.sha256(line).hexdigest()[:16]
+
+
+def _parse_mark(text):
+    """(offset, inode, size, gen) from a mark's text, or None when damaged. Older marks have 2 or 3 fields
+    (size defaults to the offset, gen to '': no first-line check)."""
+    f = text.split()
+    if len(f) not in (2, 3, 4):
+        return None
+    try:
+        n = [int(x) for x in f[:3]]
+    except ValueError:
+        return None
+    gen = f[3] if len(f) == 4 else ""
+    if min(n) < 0 or (gen and not re.fullmatch(r"[0-9a-f]{16}", gen)):
+        return None
+    return (n[0], n[1], n[2] if len(f) >= 3 else n[0], gen)
+
+
 class _SensorState:
     """The follower's files for the `--once` sensor (D-AM-7): `--seen-file` ("<epoch> <display key>" lines) and
     `--mark-file` ("<offset> <inode> <size>" of the bus position handled; 2 fields from an older mark are read). A write that fails is said once on stdout and
@@ -726,14 +754,11 @@ class _SensorState:
             self._fail(e)
 
     def _read_mark(self):
-        """(offset, inode, size) from the mark file, or None when there is none or it is damaged."""
+        """(offset, inode, size, gen) from the mark file, or None when there is none or it is damaged."""
         try:
-            f = [int(x) for x in open(self.mark_file).read().split()]
-        except (OSError, ValueError, TypeError):
+            return _parse_mark(open(self.mark_file).read())
+        except OSError:
             return None
-        if len(f) not in (2, 3) or min(f) < 0:
-            return None
-        return (f[0], f[1], f[2] if len(f) == 3 else f[0])
 
     def start_offset(self, path):
         """Where the follower starts in the live file `path`: the marked offset when the mark names this file (so
@@ -743,12 +768,14 @@ class _SensorState:
         mark = self._read_mark()
         if mark is None:
             return None
-        off, ino, size = mark
+        off, ino, size, gen = mark
         try:
             st = os.stat(path)
         except OSError:
             return None
-        return off if st.st_ino == ino and st.st_size >= max(off, size) else 0
+        if st.st_ino != ino or st.st_size < max(off, size):
+            return 0
+        return 0 if gen and _first_line_gen(path) != gen else off
 
     def backlog(self, path):
         """[(file, offset)] of the rotated generations holding bus lines the mark has not seen (the marked
@@ -768,12 +795,12 @@ class _SensorState:
             return
         off, ino = self.pending
         self.pending, self.saved_at = None, time.monotonic()
-        size = off
+        size, gen = off, ""
         try:
             st = os.stat(self.bus) if self.bus else None
             if st is not None and st.st_ino == ino:
-                size = max(off, st.st_size)
-            _write_mark(self.mark_file, "%d %d %d\n" % (off, ino, size))
+                size, gen = max(off, st.st_size), _first_line_gen(self.bus)
+            _write_mark(self.mark_file, ("%d %d %d %s" % (off, ino, size, gen)).strip() + "\n")
         except OSError as e:
             self._fail(e)
 
@@ -945,6 +972,8 @@ def _replay_event(ev, args, done, limiter):
     now = time.time()
     if now - done.get(key, 0) < 3600:
         return ""
+    if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
+        return ""  # not recorded: a later event of the same key may still be shown
     done[key] = now
     failure = ""
     try:
@@ -952,8 +981,7 @@ def _replay_event(ev, args, done, limiter):
             s.write("%d %s\n" % (now, key))
     except OSError as e:
         failure = type(e).__name__
-    if not limiter or limiter.admit(ev["sensor"], ev["severity"] == "critical"):
-        print(format_line(ev, args.redact_untrusted), flush=True)
+    print(format_line(ev, args.redact_untrusted), flush=True)  # the key is recorded BEFORE the print
     return failure
 
 
