@@ -192,13 +192,36 @@ class TestPatrolSectionProtocol(TmpCase):
         self.probes(with_502=True)
         patrol(self.d, **self.env)
         ev = events(self.log)[-1]["evidence"]
-        self.assertIn("c.example.org: unexpected status 502", ev["findings"])
-        self.assertIn("TLS handshake failed", ev["reasons"])
-        self.assertLessEqual(len(ev["reasons"]), 300)
-        self.assertLessEqual(len(ev["findings"]), 600)
+        self.assertEqual(ev["findings"], ["c.example.org: unexpected status 502"])
+        self.assertTrue(any("TLS handshake failed" in r for r in ev["reasons"]))
+        self.assertTrue(all(len(r) <= 200 for r in ev["reasons"]))
+        self.assertNotIn("findings_more", ev)
         self.assertIn("502", ev["body"])
         self.assertIn("TLS handshake failed", ev["body"])
         self.assertNotRegex(ev["body"], r"stderr:[0-9a-f]{12}")
+
+    def test_long_finding_line_does_not_hide_a_later_one(self):
+        # review r2 F1: findings are a list of cleaned lines, each cut at 200 characters
+        self.stub(
+            "sensors/http_probes.py",
+            "import sys\nprint('TLS error', file=sys.stderr)\nprint('A' * 600)\n"
+            "print('c.example.org: unexpected status 502')\nsys.exit(2)\n",
+        )
+        patrol(self.d, **self.env)
+        ev = events(self.log)[-1]["evidence"]
+        self.assertIn("c.example.org: unexpected status 502", ev["findings"])
+        self.assertEqual(ev["findings"][0], "A" * 200)
+
+    def test_thirty_findings_keep_first_19_and_the_last(self):
+        body = "".join("print('finding %d')\n" % i for i in range(1, 31))
+        self.stub("sensors/http_probes.py", "import sys\nprint('why', file=sys.stderr)\n%ssys.exit(2)\n" % body)
+        patrol(self.d, **self.env)
+        ev = events(self.log)[-1]["evidence"]
+        self.assertEqual(len(ev["findings"]), 20)
+        self.assertEqual(ev["findings_more"], 10)
+        self.assertEqual(ev["findings"][0], "finding 1")
+        self.assertEqual(ev["findings"][18], "finding 19")
+        self.assertEqual(ev["findings"][-1], "finding 30")
 
     def test_changed_reason_text_is_a_new_event_and_same_text_is_not(self):
         self.stub("sensors/http_probes.py", "import sys\nprint('reason A', file=sys.stderr)\nsys.exit(2)\n")
