@@ -51,8 +51,16 @@ class QuickstartGuide(unittest.TestCase):
     def test_alert_channels_and_state_reads(self):
         text = guide()
         self.assertIn("### Make sure alerts reach you", text)
-        self.assertLess(text.index("### Make sure alerts reach you"), text.index("## 4. Install Claude Code"))
-        for needle in ("msmtp", "SENTINEL_NOTIFY_CMD", "/usr/local/bin/atlas-ntfy", "https://ntfy.sh/"):
+        self.assertLess(
+            text.index("### Make sure alerts reach you"),
+            text.index("## 4. Install Claude Code"),
+        )
+        for needle in (
+            "msmtp",
+            "SENTINEL_NOTIFY_CMD",
+            "/usr/local/bin/atlas-ntfy",
+            "https://ntfy.sh/",
+        ):
             self.assertIn(needle, text, needle)
         self.assertNotIn("dpkg-reconfigure postfix", text)
         self.assertNotIn("nothing wrong", text)
@@ -84,7 +92,9 @@ class QuickstartGuide(unittest.TestCase):
         self.assertTrue(used <= known, used - known)
 
     def test_plugin_and_marketplace_names(self):
-        mp = json.loads((ROOT / "agent" / ".claude-plugin" / "marketplace.json").read_text())
+        mp = json.loads(
+            (ROOT / "agent" / ".claude-plugin" / "marketplace.json").read_text()
+        )
         text = guide()
         self.assertIn(f"{mp['plugins'][0]['name']}@{mp['name']}", text)
         self.assertIn("claude plugin marketplace add", text)

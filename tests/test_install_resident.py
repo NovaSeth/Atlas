@@ -19,7 +19,9 @@ class InstallResident(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="atlas-install-res-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.state = self.tmp / "state"
-        self.etc = self.tmp / "etc" / "atlas"  # private config dir: tests never read the real /etc
+        self.etc = (
+            self.tmp / "etc" / "atlas"
+        )  # private config dir: tests never read the real /etc
 
     def run_install(self, *args):
         return subprocess.run(
@@ -45,7 +47,13 @@ class InstallResident(unittest.TestCase):
     def test_resident_user_without_mode_is_refused(self):
         r = self.run_install("--resident-user", "ops-test")
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-        for word in ("--permission-mode", "default", "acceptEdits", "plan", "bypassPermissions"):
+        for word in (
+            "--permission-mode",
+            "default",
+            "acceptEdits",
+            "plan",
+            "bypassPermissions",
+        ):
             self.assertIn(word, r.stderr)
         self.assertNotIn("[dry-run]", r.stdout)
 
@@ -59,17 +67,33 @@ class InstallResident(unittest.TestCase):
         self.assertIn("bypassPermissions", r.stderr)
 
     def test_invalid_resident_name_is_refused(self):
-        r = self.run_install("--resident-user", "ops-test", "--permission-mode", "default", "--resident-name", "a b|c")
+        r = self.run_install(
+            "--resident-user",
+            "ops-test",
+            "--permission-mode",
+            "default",
+            "--resident-name",
+            "a b|c",
+        )
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
     def test_dry_run_renders_both_files(self):
         r = self.run_install(
-            "--resident-user", "ops-test", "--permission-mode", "acceptEdits", "--resident-name", "atlas-box"
+            "--resident-user",
+            "ops-test",
+            "--permission-mode",
+            "acceptEdits",
+            "--resident-name",
+            "atlas-box",
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         out = r.stdout
-        self.assertRegex(out, r"install -m 0644 -o root -g root \S+ \S*/atlas/resident\.env")
-        self.assertRegex(out, r"install -m 0644 \S+ /etc/systemd/system/atlas-resident\.service")
+        self.assertRegex(
+            out, r"install -m 0644 -o root -g root \S+ \S*/atlas/resident\.env"
+        )
+        self.assertRegex(
+            out, r"install -m 0644 \S+ /etc/systemd/system/atlas-resident\.service"
+        )
         self.assertIn('RESIDENT_PERMISSION_MODE="acceptEdits"', out)
         self.assertIn('RESIDENT_NAME="atlas-box"', out)
         self.assertIn('SENTINEL_ATLAS="%s"' % self.state, out)
@@ -90,7 +114,14 @@ class InstallResident(unittest.TestCase):
 
     def test_model_and_effort_are_rendered_and_summarised(self):
         r = self.run_install(
-            "--resident-user", "ops-test", "--permission-mode", "plan", "--model", "claude-opus-5-5", "--effort", "high"
+            "--resident-user",
+            "ops-test",
+            "--permission-mode",
+            "plan",
+            "--model",
+            "claude-opus-5-5",
+            "--effort",
+            "high",
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn('RESIDENT_MODEL="claude-opus-5-5"', r.stdout)
@@ -106,7 +137,9 @@ class InstallResident(unittest.TestCase):
 
     def test_bad_effort_and_model_are_refused(self):
         for flag, bad in (("--effort", "ultra"), ("--model", "Bad Model")):
-            r = self.run_install("--resident-user", "ops-test", "--permission-mode", "plan", flag, bad)
+            r = self.run_install(
+                "--resident-user", "ops-test", "--permission-mode", "plan", flag, bad
+            )
             self.assertEqual(r.returncode, 2, flag)
             self.assertIn(flag, r.stderr)
 
@@ -136,7 +169,9 @@ class InstallResident(unittest.TestCase):
     def test_upgrade_without_resident_user_reports_configured_resident(self):
         self.etc.mkdir(parents=True)
         env = self.etc / "resident.env"
-        env.write_text('RESIDENT_PERMISSION_MODE="plan"\nRESIDENT_MODEL="opus"\nRESIDENT_EFFORT=\n')
+        env.write_text(
+            'RESIDENT_PERMISSION_MODE="plan"\nRESIDENT_MODEL="opus"\nRESIDENT_EFFORT=\n'
+        )
         before = env.read_text()
         r = self.run_install()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -150,15 +185,23 @@ class InstallResident(unittest.TestCase):
     def test_existing_resident_env_is_kept(self):
         self.etc.mkdir(parents=True)
         (self.etc / "resident.env").write_text("RESIDENT_PERMISSION_MODE=plan\n")
-        r = self.run_install("--resident-user", "ops-test", "--permission-mode", "acceptEdits")
+        r = self.run_install(
+            "--resident-user", "ops-test", "--permission-mode", "acceptEdits"
+        )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"keeping existing {self.etc}/resident.env", r.stdout)
-        self.assertNotRegex(r.stdout, r"install -m 0644 -o root -g root \S+ \S*/atlas/resident\.env")
+        self.assertNotRegex(
+            r.stdout, r"install -m 0644 -o root -g root \S+ \S*/atlas/resident\.env"
+        )
 
     def test_bypass_adds_allow_flag_and_warning(self):
-        r = self.run_install("--resident-user", "ops-test", "--permission-mode", "bypassPermissions")
+        r = self.run_install(
+            "--resident-user", "ops-test", "--permission-mode", "bypassPermissions"
+        )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn('RESIDENT_EXTRA_ARGS="--allow-dangerously-skip-permissions"', r.stdout)
+        self.assertIn(
+            'RESIDENT_EXTRA_ARGS="--allow-dangerously-skip-permissions"', r.stdout
+        )
         self.assertIn("WITHOUT asking", r.stdout + r.stderr)
 
     def test_without_resident_user_prints_hint_and_no_files(self):
@@ -166,14 +209,20 @@ class InstallResident(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("AI resident (optional)", r.stdout)
         self.assertIn("quickstart.md", r.stdout)
-        self.assertNotIn("atlas-resident", r.stdout.replace("AI resident (optional)", ""))
+        self.assertNotIn(
+            "atlas-resident", r.stdout.replace("AI resident (optional)", "")
+        )
         self.assertNotIn("resident.env", r.stdout.split("AI resident (optional)")[0])
 
     def broken_tree(self, template_text):
         """A copy of the installer with its examples, and the resident.env template replaced (None = removed)."""
         tree = self.tmp / "tree"
         shutil.copytree(ROOT / "examples", tree / "examples")
-        shutil.copytree(ROOT / "sentinel", tree / "sentinel", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        shutil.copytree(
+            ROOT / "sentinel",
+            tree / "sentinel",
+            ignore=shutil.ignore_patterns("tests", "__pycache__"),
+        )
         shutil.copy(INSTALL, tree / "install.sh")
         env = tree / "examples" / "resident" / "resident.env"
         env.unlink(missing_ok=True)
@@ -221,7 +270,15 @@ class InstallResident(unittest.TestCase):
 
     def test_uninstall_removes_resident_unit_and_env(self):
         r = subprocess.run(
-            ["bash", str(UNINSTALL), "--dry-run", "--state", str(self.state), "--user", "atlas-test-nobody"],
+            [
+                "bash",
+                str(UNINSTALL),
+                "--dry-run",
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+            ],
             capture_output=True,
             text=True,
             timeout=60,

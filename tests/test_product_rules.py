@@ -21,14 +21,26 @@ TRACKED = subprocess.run(
 ).stdout.split()
 DOC_NETS = [
     ipaddress.ip_network(n)
-    for n in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "127.0.0.0/8", "0.0.0.0/32", "1.2.3.4/32")
+    for n in (
+        "192.0.2.0/24",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "127.0.0.0/8",
+        "0.0.0.0/32",
+        "1.2.3.4/32",
+    )
 ]
 FAKE_HOMES = {"tester", "mallory", "ops", "newuser", "alice", "bob", "user"}
 MAIL_OK = re.compile(r"@(example\.(com|org|net)|[a-z0-9-]+\.example)$")
 IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 MAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 HOME = re.compile(r"/home/([A-Za-z0-9_][A-Za-z0-9._-]*)")
-PRODUCT_DIRS = ("atlas/", "sentinel/", "agent/claude-code/hooks/", "agent/claude-code/bin/")
+PRODUCT_DIRS = (
+    "atlas/",
+    "sentinel/",
+    "agent/claude-code/hooks/",
+    "agent/claude-code/bin/",
+)
 NEW_KEYS = (
     "atlas.no_baseline",
     "atlas.bless_subject",
@@ -113,26 +125,39 @@ class StdlibOnly(unittest.TestCase):
                 names = []
                 if isinstance(node, ast.Import):
                     names = [a.name for a in node.names]
-                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                elif (
+                    isinstance(node, ast.ImportFrom) and node.level == 0 and node.module
+                ):
                     names = [node.module]
-                bad += ["%s: %s" % (rel, n) for n in names if n.split(".")[0] not in allowed]
+                bad += [
+                    "%s: %s" % (rel, n) for n in names if n.split(".")[0] not in allowed
+                ]
         self.assertEqual(bad, [])
 
 
 class SharedContract(unittest.TestCase):
     def catalog(self, lang):
-        return json.loads((ROOT / "i18n" / ("%s.json" % lang)).read_text(encoding="utf-8"))
+        return json.loads(
+            (ROOT / "i18n" / ("%s.json" % lang)).read_text(encoding="utf-8")
+        )
 
     def test_new_catalog_keys_exist_in_both_languages(self):
         en, pl = self.catalog("en"), self.catalog("pl")
         for k in NEW_KEYS:
             self.assertIn(k, en, k)
             self.assertIn(k, pl, k)
-        self.assertEqual(en["atlas.no_baseline"], "no baseline yet — review `atlas.py show` and run `bless`")
+        self.assertEqual(
+            en["atlas.no_baseline"],
+            "no baseline yet — review `atlas.py show` and run `bless`",
+        )
 
     def test_new_env_keys_are_documented_in_the_template(self):
         text = (ROOT / "examples" / "sentinel.env").read_text(encoding="utf-8")
-        keys = {ln.split("=", 1)[0] for ln in text.splitlines() if ln and not ln.startswith("#") and "=" in ln}
+        keys = {
+            ln.split("=", 1)[0]
+            for ln in text.splitlines()
+            if ln and not ln.startswith("#") and "=" in ln
+        }
         for k in NEW_ENV:
             self.assertIn(k, keys, k)
         self.assertRegex(text, r"(?m)^SENTINEL_HEARTBEAT_URL=$")
@@ -140,7 +165,9 @@ class SharedContract(unittest.TestCase):
 
     def test_runtime_dir_next_to_the_code_is_ignored(self):
         r = subprocess.run(
-            ["git", "-C", str(ROOT), "check-ignore", "atlas/runtime/escalation.log"], capture_output=True, text=True
+            ["git", "-C", str(ROOT), "check-ignore", "atlas/runtime/escalation.log"],
+            capture_output=True,
+            text=True,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 

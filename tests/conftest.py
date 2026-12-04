@@ -11,7 +11,9 @@ from os.environ; the removed names (never the values) stay in REMOVED_HOST_VARS 
 
 import os
 
-REMOVED_HOST_VARS = tuple(sorted(k for k in os.environ if k.startswith(("SENTINEL_", "ATLAS_", "RESIDENT_"))))
+REMOVED_HOST_VARS = tuple(
+    sorted(k for k in os.environ if k.startswith(("SENTINEL_", "ATLAS_", "RESIDENT_")))
+)
 for _name in REMOVED_HOST_VARS:
     del os.environ[_name]
 

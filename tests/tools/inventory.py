@@ -27,12 +27,16 @@ HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
 def git(root, *args):
     r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
     if r.returncode != 0:
-        raise SystemExit("inventory: git %s failed: %s" % (" ".join(args), r.stderr.strip()))
+        raise SystemExit(
+            "inventory: git %s failed: %s" % (" ".join(args), r.stderr.strip())
+        )
     return r.stdout
 
 
 def is_test_file(path):
-    return path.endswith(".py") and (fnmatch.fnmatch(path, "tests/*.py") or fnmatch.fnmatch(path, "*/tests/*.py"))
+    return path.endswith(".py") and (
+        fnmatch.fnmatch(path, "tests/*.py") or fnmatch.fnmatch(path, "*/tests/*.py")
+    )
 
 
 def definitions(source, path):
@@ -41,15 +45,23 @@ def definitions(source, path):
 
     def walk(body, prefix):
         for node in body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if not isinstance(
+                node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+            ):
                 continue
             qual = prefix + node.name
             first = min([node.lineno] + [d.lineno for d in node.decorator_list])
             if isinstance(node, ast.ClassDef):
                 children = [
-                    c for c in node.body if isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    c
+                    for c in node.body
+                    if isinstance(
+                        c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                    )
                 ]
-                own = ast.dump(ast.Module([c for c in node.body if c not in children], []))
+                own = ast.dump(
+                    ast.Module([c for c in node.body if c not in children], [])
+                )
                 own += ast.dump(ast.Tuple(node.bases + node.decorator_list, ast.Load()))
                 spans, cur = [], first
                 for c in children:
@@ -78,7 +90,10 @@ def removed_lines(root, ref, path):
     for line in git(root, "diff", "-U0", ref, "--", path).splitlines():
         m = HUNK.match(line)
         if m:
-            start, count = int(m.group(1)), int(m.group(2) if m.group(2) is not None else 1)
+            start, count = (
+                int(m.group(1)),
+                int(m.group(2) if m.group(2) is not None else 1),
+            )
             lines.update(range(start, start + count))
     return lines
 
@@ -95,7 +110,11 @@ def allowed(path):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base", required=True, help="git ref to compare with")
-    ap.add_argument("--root", default=str(HERE.parents[1]), help="repository root (default: this checkout)")
+    ap.add_argument(
+        "--root",
+        default=str(HERE.parents[1]),
+        help="repository root (default: this checkout)",
+    )
     ap.add_argument("--allowed", default=str(HERE / "allowed-test-edits.txt"))
     args = ap.parse_args(argv)
     root = Path(args.root)
@@ -106,7 +125,11 @@ def main(argv=None):
             continue
         old = definitions(git(root, "show", "%s:%s" % (args.base, path)), path)
         now_file = root / path
-        new = definitions(now_file.read_text(encoding="utf-8"), path) if now_file.exists() else {}
+        new = (
+            definitions(now_file.read_text(encoding="utf-8"), path)
+            if now_file.exists()
+            else {}
+        )
         removed = None
         for qual, (dump, spans) in sorted(old.items()):
             key = "%s::%s" % (path, qual)

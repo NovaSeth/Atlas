@@ -33,7 +33,11 @@ def loose_files(d):
     """Regular files under d with a group or other write bit."""
     out = []
     for p in Path(d).rglob("*"):
-        if p.is_file() and not p.is_symlink() and stat.S_IMODE(p.stat().st_mode) & 0o022:
+        if (
+            p.is_file()
+            and not p.is_symlink()
+            and stat.S_IMODE(p.stat().st_mode) & 0o022
+        ):
             out.append((str(p.relative_to(d)), oct(stat.S_IMODE(p.stat().st_mode))))
     return sorted(out)
 
@@ -54,7 +58,11 @@ class StateModes(unittest.TestCase):
         code = make_patrol()
         self.addCleanup(shutil.rmtree, code, True)
         env = dict(os.environ, SENTINEL_ATLAS=str(self.state), SENTINEL_BUS_CMD="true")
-        for rc, out in (("1", "ATLAS: 1 change"), ("0", "ATLAS OK"), ("1", "ATLAS: 2 changes")):
+        for rc, out in (
+            ("1", "ATLAS: 1 change"),
+            ("0", "ATLAS OK"),
+            ("1", "ATLAS: 2 changes"),
+        ):
             r = subprocess.run(
                 ["bash", str(code / "patrol.sh")],
                 env=dict(env, STUB_CHECK_RC=rc, STUB_CHECK_OUT=out),
@@ -103,14 +111,28 @@ class StateModes(unittest.TestCase):
 
     def test_s4_installer_plans_to_remove_group_other_write(self):
         r = subprocess.run(
-            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state), "--user", "nobody"],
+            [
+                "bash",
+                str(INSTALL),
+                "--dry-run",
+                "--code",
+                "/opt/atlas",
+                "--state",
+                str(self.state),
+                "--user",
+                "nobody",
+            ],
             capture_output=True,
             text=True,
             timeout=120,
             stdin=subprocess.DEVNULL,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        steps = [ln for ln in r.stdout.splitlines() if ln.startswith("[dry-run]") and "-perm" in ln]
+        steps = [
+            ln
+            for ln in r.stdout.splitlines()
+            if ln.startswith("[dry-run]") and "-perm" in ln
+        ]
         self.assertEqual(len(steps), 1, r.stdout)
         for part in ("find", "-xdev", "-type", "-perm", "go-w"):
             self.assertIn(part, steps[0])

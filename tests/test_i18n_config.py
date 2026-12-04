@@ -30,7 +30,9 @@ PH = re.compile(r"\{([a-z_]+)\}")
 
 def catalog(lang):
     return {
-        k: v for k, v in json.loads((ROOT / "i18n" / ("%s.json" % lang)).read_text()).items() if not k.startswith("_")
+        k: v
+        for k, v in json.loads((ROOT / "i18n" / ("%s.json" % lang)).read_text()).items()
+        if not k.startswith("_")
     }
 
 
@@ -38,7 +40,11 @@ def bash(script, env=None):
     e = dict(os.environ)
     e.update(env or {})
     return subprocess.run(
-        ["bash", "-c", '. "%s/lib.sh"; %s' % (ATLAS, script)], env=e, capture_output=True, text=True, timeout=30
+        ["bash", "-c", '. "%s/lib.sh"; %s' % (ATLAS, script)],
+        env=e,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
 
 
@@ -51,24 +57,41 @@ class Catalogs(unittest.TestCase):
 
     def test_python_fallbacks(self):
         with mock.patch.dict(os.environ, {"SENTINEL_LANG": "xx"}):
-            self.assertEqual(i18n.t("jobs.no_log", name="a", file="b"), "a: log file missing (b)")
+            self.assertEqual(
+                i18n.t("jobs.no_log", name="a", file="b"), "a: log file missing (b)"
+            )
         with mock.patch.dict(os.environ, {"SENTINEL_LANG": "pl"}):
-            self.assertEqual(i18n.t("jobs.no_log", name="a", file="b"), "a: brak pliku logu (b)")
-            self.assertEqual(i18n.t("no.such.key"), "no.such.key")  # a gap is visible, never silent
+            self.assertEqual(
+                i18n.t("jobs.no_log", name="a", file="b"), "a: brak pliku logu (b)"
+            )
+            self.assertEqual(
+                i18n.t("no.such.key"), "no.such.key"
+            )  # a gap is visible, never silent
 
     def test_bash_and_python_fill_the_same_way(self):
         value = "a&b \\ /x/ {other}"
         for lang in ("en", "pl"):
             r = bash(
-                't esc.revive unit="$V"; echo; t jobs.no_log name=n file="$V"', {"SENTINEL_LANG": lang, "V": value}
+                't esc.revive unit="$V"; echo; t jobs.no_log name=n file="$V"',
+                {"SENTINEL_LANG": lang, "V": value},
             )
             with mock.patch.dict(os.environ, {"SENTINEL_LANG": lang}):
-                want = i18n.t("esc.revive", unit=value) + "\n" + i18n.t("jobs.no_log", name="n", file=value)
+                want = (
+                    i18n.t("esc.revive", unit=value)
+                    + "\n"
+                    + i18n.t("jobs.no_log", name="n", file=value)
+                )
             self.assertEqual(r.stdout, want, (lang, r.stderr))
 
     def test_cli(self):
         r = subprocess.run(
-            [sys.executable, str(ATLAS / "i18n.py"), "atlas.disk_alarm", "pct=95", "limit=90"],
+            [
+                sys.executable,
+                str(ATLAS / "i18n.py"),
+                "atlas.disk_alarm",
+                "pct=95",
+                "limit=90",
+            ],
             env=dict(os.environ, SENTINEL_LANG="pl"),
             capture_output=True,
             text=True,
@@ -86,7 +109,9 @@ class EnvFile(unittest.TestCase):
         self.d = Path(tempfile.mkdtemp(prefix="envfile-"))
         self.addCleanup(shutil.rmtree, self.d, True)
         self.canary = self.d / "canary"
-        (self.d / "sentinel.env").write_text(self.TEXT.replace("{canary}", str(self.canary)))
+        (self.d / "sentinel.env").write_text(
+            self.TEXT.replace("{canary}", str(self.canary))
+        )
 
     def test_python_parse_and_precedence(self):
         env = {"SENTINEL_LANG": "en"}
@@ -95,7 +120,9 @@ class EnvFile(unittest.TestCase):
         self.assertEqual(env["SENTINEL_LANG"], "en")  # the environment wins
         self.assertNotIn("SENTINEL_LANG", applied)
         self.assertEqual(env["QUOTED"], "a b")
-        self.assertEqual(env["EVIL"], "$(touch %s)" % self.canary)  # literal text, never run
+        self.assertEqual(
+            env["EVIL"], "$(touch %s)" % self.canary
+        )  # literal text, never run
         self.assertFalse(self.canary.exists())
 
     def test_bash_parse_and_precedence(self):
@@ -104,12 +131,16 @@ class EnvFile(unittest.TestCase):
             % self.d,
             {"SENTINEL_LANG": "en"},
         )
-        self.assertEqual(r.stdout, "ops@example.com|en|a b|$(touch %s)" % self.canary, r.stderr)
+        self.assertEqual(
+            r.stdout, "ops@example.com|en|a b|$(touch %s)" % self.canary, r.stderr
+        )
         self.assertFalse(self.canary.exists())
 
     def test_missing_file_is_fine(self):
         self.assertEqual(envfile.load(self.d / "nowhere", {}), {})
-        self.assertEqual(bash('atlas_load_env "%s/nowhere"; echo ok' % self.d).stdout, "ok\n")
+        self.assertEqual(
+            bash('atlas_load_env "%s/nowhere"; echo ok' % self.d).stdout, "ok\n"
+        )
 
     def test_atlas_thresholds_from_env_file(self):
         def load(env):
@@ -117,13 +148,17 @@ class EnvFile(unittest.TestCase):
                 for k in ("ATLAS_DISK_PCT", "SENTINEL_LANG"):
                     if k not in env:
                         os.environ.pop(k, None)
-                spec = importlib.util.spec_from_file_location("atlas_env_t", str(ATLAS / "atlas.py"))
+                spec = importlib.util.spec_from_file_location(
+                    "atlas_env_t", str(ATLAS / "atlas.py")
+                )
                 m = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(m)
                 return m.THRESHOLD_DISK_PCT, m.THRESHOLD_RAM_MB
 
         self.assertEqual(load({"SENTINEL_ATLAS": str(self.d)}), (50, 250))
-        self.assertEqual(load({"SENTINEL_ATLAS": str(self.d), "ATLAS_DISK_PCT": "70"}), (70, 250))
+        self.assertEqual(
+            load({"SENTINEL_ATLAS": str(self.d), "ATLAS_DISK_PCT": "70"}), (70, 250)
+        )
 
 
 class PatrolLanguage(unittest.TestCase):
@@ -156,7 +191,9 @@ class PatrolLanguage(unittest.TestCase):
         self.assertIn("UNKNOWN: silent-failures — time limit of 1 s exceeded", txt)
 
     def test_language_from_the_state_dirs_env_file(self):
-        (self.d / "sentinel.env").write_text("SENTINEL_LANG=pl\n")  # state = code dir when unset
+        (self.d / "sentinel.env").write_text(
+            "SENTINEL_LANG=pl\n"
+        )  # state = code dir when unset
         env = dict(os.environ)
         env.pop("SENTINEL_LANG", None)
         with mock.patch.dict(os.environ, env, clear=True):
