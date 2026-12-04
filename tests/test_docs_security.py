@@ -31,27 +31,16 @@ class Docs(unittest.TestCase):
 
     def test_c4_diagrams_with_boundaries(self):
         for kind in ("C4Context", "C4Container"):
-            block = re.search(
-                FENCE + r"mermaid\s*\n%s\n(.*?)" % kind + FENCE, ARCH, re.S
-            )
+            block = re.search(FENCE + r"mermaid\s*\n%s\n(.*?)" % kind + FENCE, ARCH, re.S)
             self.assertTrue(block, kind)
             self.assertGreaterEqual(block.group(1).count("Boundary("), 3, kind)
 
     def test_layer_table_names_the_heartbeat(self):
-        self.assertIn(
-            "SENTINEL_HEARTBEAT_URL", ARCH.split("## When a layer dies", 1)[1]
-        )
+        self.assertIn("SENTINEL_HEARTBEAT_URL", ARCH.split("## When a layer dies", 1)[1])
 
     def test_compatibility_matrix(self):
         text = (ROOT / "docs" / "compatibility.md").read_text()
-        for word in (
-            "2.1.306",
-            "agent_id",
-            "promptSource",
-            "queued_command",
-            "transcript-format-unknown",
-            "_EXE",
-        ):
+        for word in ("2.1.306", "agent_id", "promptSource", "queued_command", "transcript-format-unknown", "_EXE"):
             self.assertIn(word, text, word)
 
 
@@ -65,15 +54,11 @@ class DocsSweepA27(unittest.TestCase):
     def _all(self):
         docs = [self._doc("README.md"), self._doc("AGENTS.md")]
         docs += [p.read_text() for p in sorted((ROOT / "docs").glob("*.md"))]
-        docs.append(
-            self._doc("agent", "claude-code", "skills", "atlas-resident", "SKILL.md")
-        )
+        docs.append(self._doc("agent", "claude-code", "skills", "atlas-resident", "SKILL.md"))
         return docs
 
     def test_user_manager_filter_is_documented(self):
-        text = self._doc("docs", "configuration.md") + self._doc(
-            "docs", "architecture.md"
-        )
+        text = self._doc("docs", "configuration.md") + self._doc("docs", "architecture.md")
         self.assertIn("user@<uid>.service", text)
         self.assertIn("4294967294", text)
 
@@ -92,14 +77,10 @@ class DocsSweepA27(unittest.TestCase):
     def test_origin_rule_is_consistent(self):
         self.assertIn("explicit null", self._doc("docs", "compatibility.md"))
         readme = self._doc("README.md")
-        self.assertIn(
-            "`origin`", readme.split("Only a **verified human message**", 1)[1][:700]
-        )
+        self.assertIn("`origin`", readme.split("Only a **verified human message**", 1)[1][:700])
 
     def test_origin_shapes_match_the_code(self):
-        readme = self._doc("README.md").split("Only a **verified human message**", 1)[
-            1
-        ][:900]
+        readme = self._doc("README.md").split("Only a **verified human message**", 1)[1][:900]
         compat = self._doc("docs", "compatibility.md")
         for text in (readme, compat):
             self.assertIn('"human"', text)

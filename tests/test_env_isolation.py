@@ -21,11 +21,7 @@ def snapshot(d: Path) -> dict:
 
 class TestEnvIsolation(unittest.TestCase):
     def test_no_host_variables_in_process(self):
-        leaked = sorted(
-            k
-            for k in os.environ
-            if k.startswith(PREFIXES) and k != "SENTINEL_SENDMAIL_CMD"
-        )
+        leaked = sorted(k for k in os.environ if k.startswith(PREFIXES) and k != "SENTINEL_SENDMAIL_CMD")
         self.assertEqual(leaked, [])
 
     def test_inherited_live_state_is_never_touched(self):
@@ -42,9 +38,7 @@ class TestEnvIsolation(unittest.TestCase):
             env["RESIDENT_ENV"] = str(live / "r.env")
             cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
             cmd += ["atlas/tests/test_iteration1.py", "-k", "TestStableAlert"]
-            r = subprocess.run(
-                cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300
-            )
+            r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=300)
             self.assertEqual(r.returncode, 0, r.stdout[-1500:] + r.stderr[-500:])
             self.assertEqual(snapshot(live), before)
 

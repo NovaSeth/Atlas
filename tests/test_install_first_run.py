@@ -31,19 +31,9 @@ class FirstRun(unittest.TestCase):
         shutil.rmtree(self.sites, True)
         if sites:
             self.sites.mkdir()
-            (self.sites / "a.conf").write_text(
-                "<VirtualHost *:443>\n ServerName www.example.org\n</VirtualHost>\n"
-            )
+            (self.sites / "a.conf").write_text("<VirtualHost *:443>\n ServerName www.example.org\n</VirtualHost>\n")
         r = subprocess.run(
-            [
-                "bash",
-                str(INSTALL),
-                "--dry-run",
-                "--code",
-                "/opt/atlas",
-                "--state",
-                str(self.state),
-            ]
+            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state)]
             + ["--user", "atlas-test-nobody", *args],
             capture_output=True,
             text=True,
@@ -65,22 +55,15 @@ class FirstRun(unittest.TestCase):
         self.assertNotRegex(out[:snap], r"enable --now .*sentinel-escalation\.timer")
 
     def test_resident_unit_is_not_written_but_explained(self):
-        out = self.run_install(
-            "--resident-user", "ops-test", "--permission-mode", "plan"
-        ).stdout
+        out = self.run_install("--resident-user", "ops-test", "--permission-mode", "plan").stdout
         self.assertNotRegex(out, r"\[dry-run\].*sed.*SENTINEL_RESIDENT_UNIT")
         self.assertRegex(
-            out,
-            r"(?s)systemctl enable --now atlas-resident.*SENTINEL_RESIDENT_UNIT=atlas-resident\.service",
+            out, r"(?s)systemctl enable --now atlas-resident.*SENTINEL_RESIDENT_UNIT=atlas-resident\.service"
         )
 
     def test_ssh_address_added_with_yes(self):
         out = self.run_install("--yes", ssh="198.51.100.7 51234 203.0.113.1 22").stdout
-        planned = [
-            ln
-            for ln in out.splitlines()
-            if ln.startswith("[dry-run] sudo") and "known-ips.txt" in ln
-        ]
+        planned = [ln for ln in out.splitlines() if ln.startswith("[dry-run] sudo") and "known-ips.txt" in ln]
         self.assertTrue(any("198.51.100.7" in ln for ln in planned), out)
         self.assertRegex(out, r"operator\\? address\\? added\\? by\\? the\\? installer")
 
@@ -105,8 +88,7 @@ class FirstRun(unittest.TestCase):
             r = self.run_install("--yes", ssh="%s 1 203.0.113.2 22" % bad)
             self.assertNotRegex(
                 r.stdout,
-                r"\[dry-run\] (?!install -m).*known-ips\.txt|\[dry-run\] sudo.* sh .*%s"
-                % re.escape(bad or "-"),
+                r"\[dry-run\] (?!install -m).*known-ips\.txt|\[dry-run\] sudo.* sh .*%s" % re.escape(bad or "-"),
                 bad,
             )
             self.assertIn("not a valid IP address", r.stderr, bad)
@@ -118,11 +100,7 @@ class FirstRun(unittest.TestCase):
             ("::ffff:192.0.2.1", "::ffff:192.0.2.1"),
         ):
             out = self.run_install("--yes", ssh="%s 1 203.0.113.2 22" % given).stdout
-            self.assertRegex(
-                out,
-                r"\[dry-run\] sudo.* %s /\S*known-ips\.txt" % re.escape(written),
-                given,
-            )
+            self.assertRegex(out, r"\[dry-run\] sudo.* %s /\S*known-ips\.txt" % re.escape(written), given)
 
     def test_without_ssh_it_prints_how_to_add(self):
         out = self.run_install("--yes").stdout
@@ -131,17 +109,11 @@ class FirstRun(unittest.TestCase):
 
     def test_http_expectations_learned_on_fresh_state_with_vhosts(self):
         out = self.run_install("--yes", "--with-apache").stdout
-        learn = [
-            ln
-            for ln in out.splitlines()
-            if ln.startswith("[dry-run] sudo") and "http-expected.json" in ln
-        ]
+        learn = [ln for ln in out.splitlines() if ln.startswith("[dry-run] sudo") and "http-expected.json" in ln]
         self.assertEqual(len(learn), 1, out)
         self.assertIn("python3", learn[0])
         snap = out.index("atlas.py snap")
-        self.assertLess(
-            out.index("http-expected.json", snap), out.index("atlas/patrol.sh", snap)
-        )
+        self.assertLess(out.index("http-expected.json", snap), out.index("atlas/patrol.sh", snap))
 
     def test_no_learning_without_apache_or_vhosts(self):
         for args, sites in ((("--yes",), True), (("--yes", "--with-apache"), False)):
@@ -152,9 +124,7 @@ class FirstRun(unittest.TestCase):
         self.state.mkdir()
         (self.state / "known-ips.txt").write_text("203.0.113.9\n")
         (self.state / "http-expected.json").write_text('{"my.host": [200]}\n')
-        out = self.run_install(
-            "--yes", "--with-apache", ssh="198.51.100.7 1 203.0.113.2 22"
-        ).stdout
+        out = self.run_install("--yes", "--with-apache", ssh="198.51.100.7 1 203.0.113.2 22").stdout
         self.assertNotRegex(out, r"\[dry-run\] (?!install -m).*known-ips\.txt")
         self.assertNotRegex(out, r"\[dry-run\].*python3 -I.*http-expected")
         self.assertEqual((self.state / "known-ips.txt").read_text(), "203.0.113.9\n")
@@ -179,12 +149,7 @@ class LearnSnippet(unittest.TestCase):
         fetch.chmod(0o755)
         out = tmp / "http-expected.json"
         out.write_text("{}")
-        env = {
-            **os.environ,
-            "HTTP_SITES_DIR": str(sites),
-            "HTTP_FETCH_CMD": str(fetch),
-            "SENTINEL_ATLAS": str(tmp),
-        }
+        env = {**os.environ, "HTTP_SITES_DIR": str(sites), "HTTP_FETCH_CMD": str(fetch), "SENTINEL_ATLAS": str(tmp)}
         r = subprocess.run(
             ["python3", "-I", "-c", self.snippet(), str(ROOT), str(out)],
             capture_output=True,
