@@ -83,6 +83,22 @@ heartbeat() {
 #    fingerprint carries a digest of the reasons and of the findings, so a changed reason or a new
 #    finding is a new bus event (the 300 characters of stderr shown in ALERT are only an excerpt).
 digest() { printf '%s' "$1" | sha256sum | cut -c1-12; }
+# clean_lines <max-lines> <chars>: stdin as a list of cleaned lines for the bus evidence. First line of the
+# output is "MORE=<n>" (non-blank lines left out), then the kept lines: the first max-1 and ALWAYS the last one
+# (the newest finding is the one that changed the fingerprint). Each line goes through atlas_clean.
+clean_lines() {
+    local max="$1" lim="$2" all=() n i
+    mapfile -t all < <(grep -v '^[[:space:]]*$')
+    n=${#all[@]}
+    if [ "$n" -le "$max" ]; then
+        echo "MORE=0"
+        for ((i = 0; i < n; i++)); do printf '%s' "${all[$i]}" | atlas_clean "$lim"; echo; done
+    else
+        echo "MORE=$((n - max))"
+        for ((i = 0; i < max - 1; i++)); do printf '%s' "${all[$i]}" | atlas_clean "$lim"; echo; done
+        printf '%s' "${all[$((n - 1))]}" | atlas_clean "$lim"; echo
+    fi
+}
 # $1 name  $2 limit-s  $3 section-header  rest: command
 run_sensor() {
     local name="$1" t="$2" header="$3" out err rc errfull errt body fp section reasons="" found=""
@@ -99,14 +115,14 @@ run_sensor() {
                SEC_NAMES+=("$header"); SEC_BODIES+=("$out"); SEC_REASONS+=(""); SEC_FINDINGS+=(""); return
            fi
            body=$(t patrol.empty_body stderr="$(printf '%s' "$errfull" | atlas_clean 300)")
-           section=$(t patrol.unknown_empty name="$name" body="$body"); fp=$body; reasons=$body ;;
+           section=$(t patrol.unknown_empty name="$name" body="$body"); fp=$body; reasons=$(printf '%s\n' "$body" | clean_lines 10 200) ;;
         124) body="timeout ${t} s"
-             section=$(t patrol.unknown_timeout name="$name" limit="$t"); fp=$body; reasons=$body ;;
-        *) section=$(t patrol.unknown_code name="$name" rc="$rc" stderr="$errt"); fp="code $rc"; reasons=$(printf '%s' "$errfull" | atlas_clean 300)
+             section=$(t patrol.unknown_timeout name="$name" limit="$t"); fp=$body; reasons=$(printf '%s\n' "$body" | clean_lines 10 200) ;;
+        *) section=$(t patrol.unknown_code name="$name" rc="$rc" stderr="$errt"); fp="code $rc"; reasons=$(printf '%s\n' "$errfull" | clean_lines 10 200)
            [ -n "$errfull" ] && fp+=" stderr:$(digest "$errfull")"
            if [ -n "$out" ]; then
                section+=$'\n'"$out"; fp+=" findings:$(digest "$out")"
-               found=$(printf '%s' "$out" | atlas_clean 600)
+               found=$(printf '%s\n' "$out" | clean_lines 20 200)
            fi ;;
     esac
     UNKNOWN+="${UNKNOWN:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}$section"
@@ -165,10 +181,20 @@ section_json() {   # $1=name $2=fingerprint $3=body $4=confidence $5=message $6=
 import json, sys
 name, fp, body, conf, msg, reasons, found = sys.argv[1:8]
 ev = {"section": name, "body": body[:500]}
+def lines(text, cap):
+    # first row "MORE=<n>", then the cleaned lines (clean_lines in patrol.sh)
+    rows = text.split("\n") if text else []
+    more = int(rows[0][5:]) if rows and rows[0].startswith("MORE=") else 0
+    return [r[:200] for r in rows[1:] if r][:cap], more
 if reasons or found:
-    reasons, found = reasons[:300], found[:600]
-    ev = {"section": name, "reasons": reasons, "findings": found,
-          "body": (reasons + (" " if reasons and found else "") + found)[:900]}
+    rl, rmore = lines(reasons, 10)
+    fl, fmore = lines(found, 20)
+    ev = {"section": name, "reasons": rl, "findings": fl,
+          "body": (" ".join(rl) + (" " if rl and fl else "") + " ".join(fl))[:600]}
+    if rmore:
+        ev["reasons_more"] = rmore
+    if fmore:
+        ev["findings_more"] = fmore
 print(json.dumps({"sensor": "atlas.patrol", "severity": "alert", "confidence": conf,
                   "what": "ALERT section: " + name, "message": msg, "evidence": ev,
                   "command": "bash atlas/patrol.sh", "fingerprint": fp}))' "$1" "$2" "$3" "$4" "$5" "$6" "$7"
