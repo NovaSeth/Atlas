@@ -13,7 +13,18 @@ from pathlib import Path
 from helpers import SENTINEL
 
 UNITS = SENTINEL / "units"
-BASE_KEYS = {"Type", "User", "Environment", "EnvironmentFile", "ExecStart", "TimeoutStartSec", "MemoryMax", "Nice"}
+# D-AM-1: SuccessExitStatus is a base key, not hardening (exit 1 = problem reported)
+BASE_KEYS = {
+    "Type",
+    "User",
+    "Environment",
+    "EnvironmentFile",
+    "ExecStart",
+    "SuccessExitStatus",
+    "TimeoutStartSec",
+    "MemoryMax",
+    "Nice",
+}
 ESC_HARDENING = {
     "ProtectSystem=full",
     "ProtectHome=read-only",

@@ -71,7 +71,8 @@ class TestRunner(RunnerCase):
         r = self.run_jobs()
         self.assertEqual(r.returncode, 1)
         self.assertIn("missing: log file missing", r.stdout)
-        self.assertIn("old: log has not changed for 30h (limit 26h)", r.stdout)
+        # D-AM-2: the age is not in the body, only the limit
+        self.assertIn("old: log has not changed for more than 26h", r.stdout)
         self.assertIn("fresh: log is fresh but has no success confirmation", r.stdout)
         fresh.write_text("backup: OK\n")
         old.unlink()
