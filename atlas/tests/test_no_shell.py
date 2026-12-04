@@ -56,7 +56,7 @@ class NoShell(unittest.TestCase):
 
         def fake(cmd, timeout=25):
             seen.append(self.a.argv_of(cmd))
-            if cmd == "sudo ls /etc/sudoers.d":
+            if cmd == "sudo ls -1 /etc/sudoers.d":  # D-AM-10: one name per line
                 return 0, "evil name;rm -rf ~", ""
             return 0, "0123456789abcdef  x", ""
 

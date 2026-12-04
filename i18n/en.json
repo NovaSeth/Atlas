@@ -12,6 +12,12 @@
 
   "patrol.unknown_timeout": "UNKNOWN: {name} — time limit of {limit} s exceeded",
   "patrol.unknown_code": "UNKNOWN: {name} — exit code {rc} {stderr}",
+  "patrol.unknown_empty": "UNKNOWN: {name} — {body}",
+  "patrol.empty_body": "sensor exited 1 without output; stderr: {stderr}",
+  "patrol.mktemp_failed": "unknown (cannot create a temporary file: mktemp failed)",
+  "atlas.unknown_crash": "{sensor}: crashed: {error}",
+  "atlas.passwd_malformed": "cannot parse {path} line {line}",
+  "atlas.passwd_unreadable": "cannot read {path}: {error}",
   "patrol.report_header": "NEW REPORT ({bridge}) - to be sent to the human:",
   "patrol.section_message": "Patrol: new or changed alert section: {section}",
 
@@ -39,11 +45,13 @@
   "atlas.show_not_present": "not present (skipped, fine): {tools}",
 
   "ssh.no_known_list": "cannot judge: known-IP list {path} is missing: {error}",
+  "ssh.window_invalid": "cannot judge: SSH_WINDOW_H must be a positive number, got: {value}",
   "ssh.journal_error": "cannot judge: journalctl: {error}",
   "ssh.journal_rc": "cannot judge: journalctl returned {rc}: {stderr}",
   "ssh.login_line": "  successful SSH login from unknown IP {ip} as {user} ({method}), {when}",
 
   "http.config_unreadable": "cannot read configuration: {error}",
+  "http.expected_not_list": "{host}: the expected status codes in http-expected.json must be a list",
   "http.no_server_name": "no ServerName found in {dir}",
   "http.no_named_vhost": "HTTP probes: no vhost with a ServerName in {dir}, nothing to probe (named vhosts not present)",
   "http.unknown_expectation": "{host}: unknown expectation (got {code})",
