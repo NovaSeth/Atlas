@@ -97,7 +97,8 @@ class TestRunner(RunnerCase):
         r = self.run_jobs()
         self.assertEqual(r.returncode, 2)
         self.assertIn("10-broken.sh", r.stderr)
-        self.assertIn("still evaluated", r.stderr)
+        # D-AM-10: problems found next to an UNKNOWN go to stdout (reasons stay on stderr)
+        self.assertIn("still evaluated", r.stdout)
 
     def test_unknown_helper(self):
         self.contract("10-x.sh", 'unknown "cannot reach the job host"\n')
