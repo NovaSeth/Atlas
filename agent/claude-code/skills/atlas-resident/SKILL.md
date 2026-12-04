@@ -15,6 +15,7 @@ printed, run it again without `--reset` (one turn per event, zero on a quiet day
 monitor on the same command without `--once` and `--reset` and re-arm it when it expires. Never poll in a loop.
 Re-arm after every handled event, also after long work: Atlas reports a resident whose sensor has been gone longer than
 `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (default 60 minutes) as not responding and routes critical events to the human meanwhile.
+The taint gate lets a session that read untrusted data run exactly the two `--once` forms (also behind `bash`), so re-arming never waits for a human message.
 
 <!-- alert-procedure:start -->
 Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib/atlas` (`<state>`).

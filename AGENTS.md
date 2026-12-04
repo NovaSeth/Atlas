@@ -48,6 +48,7 @@ minutes). Silence costs nothing either way.
 Re-arm after every handled event, also after long work: Atlas reports a resident whose sensor has been gone longer than
 `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (default 60 minutes) as not responding, and routes critical events to the human
 meanwhile.
+The taint gate lets a session that read untrusted data run exactly the two `--once` forms (also behind `bash`), so re-arming never waits for a human message.
 Never run a periodic "check the server" loop inside your session: every tick re-reads your whole context.
 
 ## After a restart
