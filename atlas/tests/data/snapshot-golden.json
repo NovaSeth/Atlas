@@ -143,7 +143,7 @@
    "ufw"
   ],
   "silent_failures": {
-   "certbot.service": "last run ENDED WITH AN ERROR (2026-10-28T03:00:00+0000); failures in 7 days: 2"
+   "certbot.service": "last run ENDED WITH AN ERROR; failed again within 7 days"
   },
   "silent_unknown": {},
   "uptime": "up 3 days, 2 hours"
