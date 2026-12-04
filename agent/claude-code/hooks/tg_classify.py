@@ -1240,5 +1240,8 @@ def tainted_allows(tool, ti):
         cmd = ti.get("command")
         return isinstance(cmd, str) and cmd.strip() in tg_state.monitor_commands()
     if tool == "Bash":
-        return bash_allowed(ti.get("command"))
+        cmd = ti.get("command")
+        if isinstance(cmd, str) and cmd.strip() in tg_core.SENSOR_ONCE_COMMANDS:
+            return True  # D-AM-11: re-arming the sensor must work while tainted
+        return bash_allowed(cmd)
     return False

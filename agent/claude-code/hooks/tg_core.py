@@ -131,7 +131,16 @@ QUARANTINE_DIR = os.path.normpath(os.environ.get("QUARANTINE_ROOT") or os.path.j
 ATLAS_STATE = os.path.normpath(os.environ.get("SENTINEL_ATLAS") or os.path.join(HOME, "atlas-state"))
 
 
-ATLAS_CODE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+def _atlas_code():
+    """D-AM-11: the hook's environment names the code dir first; under `claude plugin install` the file
+    location is the plugin cache, not the code dir, so it is only the fallback."""
+    env = os.environ.get("ATLAS_CODE") or ""
+    if env.startswith("/"):
+        return os.path.normpath(env)
+    return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+
+ATLAS_CODE = _atlas_code()
 
 
 LOCAL_ADMIN_LOGS = Lazy(r"^/var/log/(dpkg\.log(\.\d+)?|apt/history\.log(\.\d+)?)$")
@@ -141,6 +150,19 @@ _SENSOR = ATLAS_CODE + "/sentinel/session-sensor.sh"
 
 
 MONITOR_COMMANDS = frozenset({"SENTINEL_ATLAS=%s %s" % (ATLAS_STATE, _SENSOR), _SENSOR})
+
+
+def _once_commands():
+    """D-AM-11: exactly the re-arm forms a tainted resident may run in Bash; nothing wider."""
+    out = set()
+    for env in ("", "SENTINEL_ATLAS=%s " % ATLAS_STATE):
+        for runner in ("", "bash "):
+            for flags in ("--once", "--once --reset"):
+                out.add("%s%s%s %s" % (env, runner, _SENSOR, flags))
+    return frozenset(out)
+
+
+SENSOR_ONCE_COMMANDS = _once_commands()
 
 
 TRANSCRIPT_ROOT = os.path.join(HOME, ".claude", "projects") + "/"
