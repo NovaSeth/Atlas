@@ -369,13 +369,15 @@ class WakeLimiter:
             self.summary_sent = False
         return now
 
-    def admit(self, sensor):
+    def admit(self, sensor, critical=False):
         now = self._close_if_over()
         if self.start is None:
             self.start = now
         if self.admitted < self.max:
             self.admitted += 1
             return True
+        if critical:
+            return True  # D-AM-7: the budget never hides a critical event; it is not a suppressed one either
         if not self.suppressed:
             self.first = sensor
         self.suppressed += 1
@@ -595,8 +597,8 @@ class SharedWakeBudget:
         except (OSError, ValueError, TypeError, IndexError, OverflowError):
             self.deadline = 0
 
-    def admit(self, sensor):
-        return self._run(lambda lim: lim.admit(sensor))
+    def admit(self, sensor, critical=False):
+        return self._run(lambda lim: lim.admit(sensor, critical))
 
     def roll(self):
         """The closed-window summary (count, first sensor) when one is due, else None; each window's summary
@@ -646,7 +648,7 @@ def cmd_follow(args):
         last[fp] = now
         if len(last) > 5000:  # bounded memory: drop expired entries
             last = {k: v for k, v in last.items() if now - v < args.dedup_seconds}
-        if limiter and not limiter.admit(ev["sensor"]):
+        if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
             on_idle()  # a state problem found by this admit is said at once
             continue
         on_idle()
@@ -719,7 +721,7 @@ def cmd_replay(args):
                 s.write("%d %s\n" % (now, key))
         except OSError as e:
             state_failure = state_failure or type(e).__name__
-        if limiter and not limiter.admit(ev["sensor"]):
+        if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
             continue
         print(format_line(ev, args.redact_untrusted), flush=True)
     state_failure = _replay_summary(limiter, limit, state_failure)
