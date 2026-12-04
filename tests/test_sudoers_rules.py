@@ -88,26 +88,27 @@ class ResidentExample(unittest.TestCase):
 
     def documented_atlas_commands(self):
         text = (ROOT / "AGENTS.md").read_text()
-        cmds = re.findall(r"`sudo -u atlas env (SENTINEL_ATLAS=\S+ python3 \S+atlas\.py (?:bless|ack))`", text)
+        cmds = re.findall(r"`sudo -u atlas env (SENTINEL_ATLAS=\S+ /usr/bin/python3 \S+atlas\.py (?:bless|ack))`", text)
         self.assertEqual(len(cmds), 2, cmds)
         return cmds
 
     def test_documented_bless_and_ack_lines_match_the_rule(self):
-        # D-AM-11 (A43): sudo matches arguments literally; the documented `python3` must be accepted.
+        # D-AM-13 (A43, supersedes D-AM-11): only `/usr/bin/python3` is accepted and documented.
         rx = self.atlas_rule_regex()
         for cmd in self.documented_atlas_commands():
             self.assertIsNotNone(re.fullmatch(rx, cmd), cmd)
-            self.assertIsNotNone(re.fullmatch(rx, cmd.replace(" python3 ", " /usr/bin/python3 ")), cmd)
+            self.assertIsNone(re.fullmatch(rx, cmd.replace(" /usr/bin/python3 ", " python3 ")), cmd)
 
     def test_rule_refuses_extra_arguments_and_other_interpreters(self):
         rx = self.atlas_rule_regex()
-        base = "SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py"
+        base = "SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py"
         for bad in (
             base + " bless --force",
             base + " ack extra",
             base + " bless ",
-            base.replace("python3", "/tmp/python3") + " bless",
-            base.replace("python3", "python3.12") + " bless",
+            base.replace("/usr/bin/python3", "python3") + " bless",  # D-AM-13: env would search PATH
+            base.replace("/usr/bin/python3", "/tmp/python3") + " bless",
+            base.replace("/usr/bin/python3", "/usr/bin/python3.12") + " bless",
             base.replace("/var/lib/atlas", "/tmp/x") + " bless",
         ):
             self.assertIsNone(re.fullmatch(rx, bad), bad)

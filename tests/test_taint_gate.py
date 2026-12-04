@@ -251,6 +251,29 @@ SOURCES = [
     ("Bash", {"command": "tar --files-from=list.txt -cf a.tar"}),
     ("Bash", {"command": "uptime | xargs journalctl -n 5"}),
     ("Bash", {"command": "nice -n 5 ionice -c3 wget https://example.com"}),
+    # D-AM-12 (A43, supersedes D-AM-6): every word is scanned; wrappers with flags never hide the program
+    ("Bash", {"command": "sudo -n curl http://x"}),
+    ("Bash", {"command": "sudo -E -n journalctl -n 5"}),
+    ("Bash", {"command": "time -p curl x"}),
+    ("Bash", {"command": "command -p curl x"}),
+    ("Bash", {"command": "exec -a x curl x"}),
+    ("Bash", {"command": "proxychains curl x"}),
+    ("Bash", {"command": "torsocks curl x"}),
+    ("Bash", {"command": "fakeroot journalctl -n 1"}),
+    ("Bash", {"command": "unbuffer tail -f /var/log/syslog"}),
+    ("Bash", {"command": "flock /tmp/l curl x"}),
+    ("Bash", {"command": "systemd-run --wait curl x"}),
+    ("Bash", {"command": "find . -exec curl {} \\;"}),
+    ("Bash", {"command": "ssh host journalctl -n 5"}),
+    ("Bash", {"command": "setarch x86_64 curl x"}),
+    ("Bash", {"command": "chrt 1 curl x"}),
+    ("Bash", {"command": "taskset 1 curl x"}),
+    ("Bash", {"command": "script -qc 'curl x' /dev/null"}),
+    # C-F1: -c as the last letter of a short option cluster, or after -o <opt>
+    ("Bash", {"command": "bash -lc journalctl"}),
+    ("Bash", {"command": "sh -ec 'curl x'"}),
+    ("Bash", {"command": "bash -xc 'journalctl -n 1'"}),
+    ("Bash", {"command": "bash -o pipefail -c 'journalctl -n 1'"}),
 ]
 
 
@@ -337,6 +360,16 @@ NOT_SOURCES = [
     ("Bash", {"command": "apt list --installed wget"}),
     ("Bash", {"command": "grep -rn journalctl docs"}),
     ("Bash", {"command": "grep --file=p.txt n.txt"}),
+    # D-AM-12: name-argument programs take names, never programs to run
+    ("Bash", {"command": "dpkg-query -W curl"}),
+    ("Bash", {"command": "apt-cache policy curl"}),
+    ("Bash", {"command": "type journalctl"}),
+    ("Bash", {"command": "man curl"}),
+    ("Bash", {"command": "rg curl src"}),
+    ("Bash", {"command": "systemctl status curl-fetch.service --lines=0"}),
+    ("Bash", {"command": "sha256sum /usr/bin/curl"}),
+    ("Bash", {"command": "sudo -n dpkg -s curl"}),
+    ("Bash", {"command": "bash -c 'echo hi'"}),
     ("Edit", {"file_path": "/home/tester/project/x", "old_string": "a", "new_string": "b"}),
 ]
 
