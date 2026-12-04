@@ -82,6 +82,8 @@ RESIDENT_EFFORT="${RESIDENT_EFFORT:-}"
 RESIDENT_NOTES_DIR="${RESIDENT_NOTES_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/atlas-resident}"
 SENTINEL_ATLAS="${SENTINEL_ATLAS:-/var/lib/atlas}"
 ATLAS_CODE="${ATLAS_CODE:-/opt/atlas}"
+# D-AM-11: harness and sensor need both; the unset above dropped the export attribute.
+export SENTINEL_ATLAS ATLAS_CODE
 
 # a. Off switch for the human.
 if [ -e "$SENTINEL_ATLAS/RESIDENT-OFF" ]; then
