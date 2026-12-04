@@ -2606,3 +2606,86 @@ def test_name_arg_exemption_is_off_when_code_can_run(hook_mod, cmd):
 )
 def test_plain_name_arguments_stay_exempt(hook_mod, cmd):
     assert hook_mod.bash_source(cmd, "/home/tester/project") is None, cmd
+
+
+# ---------------------------------------------------------------- fix round 3 (C-F1, D-AM-14)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg --pre-invoke curl --configure -a",
+        "sudo dpkg --post-invoke curl -i x.deb",
+        "apt-get -o DPkg::Pre-Invoke::=curl install x",
+        "apt -o APT::Update::Pre-Invoke::=curl update",
+        "apt-get install -y curl",  # D-AM-14: apt-get is no longer exempt (taints as on main)
+        "dpkg --configure -a curl",
+        # the =form and a command line with arguments: the option value is run by `sh -c`
+        "dpkg '--pre-invoke=curl http://x' --configure -a",
+        "dpkg --status-logger 'journalctl -n 1' -i x.deb",
+        "apt-get -o 'DPkg::Post-Invoke::=journalctl -n 1' install x",
+        "apt-get --option=APT::Update::Pre-Invoke::=wget update",
+        "apt -oDPkg::Pre-Invoke::=curl list",
+        # exact-word forms of a non-data subcommand or option (D-AM-14: no exemption, every word scanned)
+        "dpkg -i /tmp/curl",
+        "systemctl --no-block status journalctl --lines=0",
+        "apt-mark hold curl",
+        "dpkg -s --pre-invoke curl x",
+        "apt list -o x=y curl",
+        "apt install curl",
+        "apt-cache --config-file=x policy curl",
+        "which --read-functions curl",
+        "whereis -x curl",
+        "systemctl -H host status curl --lines=0",
+    ],
+)
+def test_name_arg_exemption_needs_data_only_options(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is not None, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg -i curl_1.deb",
+        "dpkg --configure -a curl",
+        "systemctl start curl.service",
+        "systemctl --no-block restart journalctl-x",
+        "apt-get install -y curl",
+        "dpkg --pre-invoke curl --configure -a",
+        "apt -o APT::Update::Pre-Invoke::=curl update",
+        "dpkg -sZ curl",
+        "dpkg -n0 curl",
+    ],
+)
+def test_non_data_invocations_are_not_exempt(hook_mod, cmd):
+    """D-AM-14: these are never exempt. Some of them (`curl_1.deb`, `curl.service`, `journalctl-x`) still
+    classify as None, as on main, because no word IS a source program; the exemption must not apply."""
+    words = cmd.split()
+    assert hook_mod.tg_classify.name_arg_exempt(words[0], words[1:]) is False, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg -s curl",
+        "dpkg -l 'curl*'",
+        "dpkg-query -W -f '${Version}' curl",
+        "apt list --installed wget",
+        "apt policy curl",
+        "apt-cache policy curl",
+        "which -a curl",
+        "type -a journalctl",
+        "grep -rn journalctl docs",
+        "grep -f pats.txt notes.txt",
+        "systemctl status curl-fetch.service --lines=0",
+        "systemctl show -p ActiveState journalctl-x.service",
+        "sha256sum /usr/bin/curl",
+        "ls -la /usr/bin/curl",
+        "sudo -n dpkg -sl curl",
+        "apt-cache -n search curl",
+        "whatis -l curl",
+        "grep -e curl -- notes.txt",
+    ],
+)
+def test_data_only_name_arguments_stay_exempt(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None, cmd
