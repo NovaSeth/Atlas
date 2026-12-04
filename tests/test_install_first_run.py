@@ -122,6 +122,8 @@ class FirstRun(unittest.TestCase):
 
     def test_upgrade_keeps_existing_files(self):
         self.state.mkdir()
+        # D-AM-9: an upgrade target always has sentinel.env (the installer writes it); it marks a foreign-owned dir
+        (self.state / "sentinel.env").write_text("SENTINEL_EMAIL=ops@example.com\n")
         (self.state / "known-ips.txt").write_text("203.0.113.9\n")
         (self.state / "http-expected.json").write_text('{"my.host": [200]}\n')
         out = self.run_install("--yes", "--with-apache", ssh="198.51.100.7 1 203.0.113.2 22").stdout

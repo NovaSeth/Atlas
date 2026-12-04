@@ -185,6 +185,18 @@ class InstallUpgrade(unittest.TestCase):
         self.assertTrue(any(ln.startswith(pre + "install -m 0640") and "pauses/README.md" in ln for ln in lines))
         self.assertTrue(any(ln.startswith(pre + "find") and "chmod" in ln for ln in lines))
 
+    def test_top_level_state_files_are_installed_as_the_atlas_user(self):
+        """Fix round 2 F1: sentinel.env, known-ips.txt, http-expected.json: no root install -o through $STATE."""
+        r = self.dry(user=ME)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pre = "[dry-run] runuser -u %s -- install -m 0640 " % ME
+        for f in ("sentinel.env", "known-ips.txt", "http-expected.json"):
+            ln = [x for x in r.stdout.splitlines() if x.endswith("%s/%s" % (self.state, f))]
+            self.assertEqual(len(ln), 1, r.stdout)
+            self.assertTrue(ln[0].startswith(pre), ln[0])
+            self.assertNotIn(" -o ", ln[0])
+            self.assertNotIn(" -g ", ln[0])
+
     def test_legacy_move_runs_as_the_atlas_user(self):
         legacy = self.tmp / "legacy"
         legacy.mkdir()
