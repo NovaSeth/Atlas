@@ -434,3 +434,32 @@ class SummaryTiming(unittest.TestCase):
         with mock.patch.object(bus.SharedWakeBudget, "_run", side_effect=AssertionError("locked run")):
             for _ in range(5):
                 self.assertIsNone(fresh.roll())
+
+
+class CriticalNeverDropped(unittest.TestCase):
+    """T-AM-3 criterion 5 (D-AM-7): the wake budget hides alerts, never a critical event; it still counts."""
+
+    def events(self):
+        out = [make_event(sensor="web.sensitive-hit", fingerprint="web.sensitive-hit:p%d" % i) for i in range(3)]
+        out.append(make_event(sensor="auth.ssh.accepted-login", severity="critical", fingerprint="auth:new-source"))
+        return out
+
+    def test_follow_prints_the_critical_event_over_the_limit(self):
+        d = tmpdir(self)
+        state = d / "state"
+        lines = run_follow(d, "events.jsonl", self.events(), state, "--max-per-hour", "2")
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(any("CRITICAL" in ln for ln in lines), lines)
+        self.assertEqual(json.loads((state / "wake-budget.json").read_text())["suppressed"], 1)
+
+    def test_replay_prints_the_critical_event_over_the_limit(self):
+        d = tmpdir(self)
+        path = d / "events.jsonl"
+        for e in self.events():
+            bus.emit(e, path=path)
+        seen = d / "seen"
+        seen.write_text("")
+        r = run_replay(d, path, seen, d / "state", limit="2")
+        self.assertEqual(len(r.stdout.splitlines()), 3, r.stdout)
+        self.assertIn("CRITICAL", r.stdout)
+        self.assertEqual(json.loads((d / "state" / "wake-budget.json").read_text())["suppressed"], 1)
