@@ -135,6 +135,15 @@ class TestSilentFailures(unittest.TestCase):
         with mock.patch.object(atlas, "run_checked", side_effect=self.fake(0, j)):
             self.assertEqual(atlas.silent_failures_checked(), ({}, {}))
 
+    def test_r3_deactivated_successfully_clears_a_failure(self):
+        # D-AM-10: simple/exec units log "Deactivated successfully." (no "Finished"/"Succeeded")
+        j = (
+            "2026-10-19T03:00:00+0200 h systemd[1]: certbot.service: Failed with result 'exit-code'.\n"
+            "2026-10-20T03:00:01+0200 h systemd[1]: certbot.service: Deactivated successfully.\n"
+        )
+        with mock.patch.object(atlas, "run_checked", side_effect=self.fake(0, j)):
+            self.assertEqual(atlas.silent_failures_checked(), ({}, {}))
+
     def test_r3_timers_listing_failure_is_unknown(self):
         with mock.patch.object(atlas, "run_checked", side_effect=self.fake(0, "", timers_rc=1)):
             res, unknown = atlas.silent_failures_checked()
