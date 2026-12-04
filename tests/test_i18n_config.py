@@ -73,7 +73,7 @@ class Catalogs(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r.stdout, "dysk /: 95% zajete (prog 90%)")
+        self.assertEqual(r.stdout, "dysk /: ponad 90% zajete")  # D-AM-2: no live value in the body
 
 
 class EnvFile(unittest.TestCase):
