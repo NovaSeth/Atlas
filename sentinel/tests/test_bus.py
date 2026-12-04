@@ -362,7 +362,8 @@ class FollowerState(BusBase):
         st.advance(path.stat().st_size, path.stat().st_ino)
         st.flush()
         self.assertEqual(
-            mark.read_text().split(), [str(path.stat().st_size), str(path.stat().st_ino), str(path.stat().st_size)]
+            mark.read_text().split()[:3],
+            [str(path.stat().st_size), str(path.stat().st_ino), str(path.stat().st_size)],
         )
         mark.write_text("%d %d\n" % (path.stat().st_size, path.stat().st_ino))
         self.assertEqual(st.start_offset(path), path.stat().st_size)

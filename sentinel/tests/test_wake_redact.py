@@ -198,7 +198,9 @@ class ReplayBudget(unittest.TestCase):
         self.assertEqual(len(out), 3, out)  # the summary waits for the window to close (A21)
         age_window(d / "state")
         later = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env).stdout.splitlines()
-        self.assertEqual(len(later), 1, later)
+        # C-F1 (round 2): the 7 dropped events were never recorded, so the new window shows 3 of them
+        # (the 3 recorded ones are deduped) and the summary of the closed window comes last
+        self.assertEqual(len(later), 4, later)
         self.assertIn("7", later[-1])
         self.assertIn("events.jsonl", later[-1])
         self.assertNotIn(PAYLOAD, "\n".join(out))
@@ -287,8 +289,9 @@ class SharedBudget(unittest.TestCase):
         self.assertEqual(out, [], out)  # in-window: the summary waits for the window to close (A21)
         age_window(state)
         out = run_replay(d, path, seen, state).stdout.splitlines()
-        self.assertEqual(len(out), 1, out)
-        self.assertIn("events.jsonl", out[0])
+        # C-F1 (round 2): the 5 dropped events were not recorded: 3 of them show in the new window, then the summary
+        self.assertEqual(len(out), 4, out)
+        self.assertIn("events.jsonl", out[-1])
 
     def test_corrupt_state_counts_as_used_up_and_says_so_once(self):
         d = tmpdir(self)

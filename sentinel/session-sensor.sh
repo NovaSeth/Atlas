@@ -64,8 +64,12 @@ if [ "$ONCE" = 1 ]; then
         once_notice_done=1
         echo "ATLAS SENSOR: once state not usable ($1); running in memory, a re-arm may repeat a standing alert"
     }
+    # a state file that is a symlink is never written through: the whole once state is unusable then
+    safe_write_target() { [ ! -L "$1" ]; }
     cand=${SENTINEL_SENSOR_STATE_DIR:-$(python3 -I "$SDIR/bus.py" wake-dir "$BUS_FILE" 2>/dev/null)}
     if [ -n "$cand" ] && { [ -d "$cand" ] || mkdir -m 700 "$cand" 2>/dev/null; } && [ -d "$cand" ] \
+        && safe_write_target "$cand/sensor-seen" && safe_write_target "$cand/sensor-key" \
+        && safe_write_target "$cand/sensor-bus-mark" \
         && ( : >> "$cand/sensor-seen" ) 2>/dev/null && ( : >> "$cand/sensor-key" ) 2>/dev/null; then
         ONCE_DIR=$cand
         KEYF="$ONCE_DIR/sensor-key"; MARKF="$ONCE_DIR/sensor-bus-mark"
@@ -74,7 +78,9 @@ if [ "$ONCE" = 1 ]; then
         awk -v c="$(( $(date +%s) - 3600 ))" '$1 >= c' "$ONCE_DIR/sensor-seen" > "$STATE_DIR/seen.new" 2>/dev/null \
             && cat "$STATE_DIR/seen.new" > "$ONCE_DIR/sensor-seen" 2>/dev/null
     else
-        once_unusable "${cand:-no state directory}"
+        if [ -n "$cand" ] && [ -d "$cand" ] && { [ -L "$cand/sensor-seen" ] || [ -L "$cand/sensor-key" ] \
+            || [ -L "$cand/sensor-bus-mark" ]; }; then once_unusable "symlink in $cand"; else
+            once_unusable "${cand:-no state directory}"; fi
     fi
     # Stops everything this run started, however it ends (normal, SIGTERM, SIGINT); SIGKILL is covered by
     # the orphan guard below.
