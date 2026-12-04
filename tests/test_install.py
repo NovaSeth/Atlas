@@ -597,18 +597,24 @@ class InstallHardening(unittest.TestCase):
     def test_git_checkout_that_cannot_be_read_as_its_owner_is_refused(self):
         """Fix round 2 F3: no runuser/setpriv in a git checkout: die, never fall back to the working tree."""
         co = self.checkout(git=True)
-        bindir = Path(tempfile.mkdtemp(dir=self.tmp))
-        for tool in ("bash", "env", "git", "stat", "id", "realpath", "dirname", "ls", "sed", "tr", "cat", "mktemp",
-                     "rm", "head", "find", "tar", "install", "readlink", "mkdir", "cmp", "grep", "sort", "date",
-                     "uname", "tee", "wc", "basename", "cut", "awk", "hostname", "sleep", "touch", "cp", "mv"):
-            real = shutil.which(tool)
-            if real:
-                (bindir / tool).symlink_to(real)
-        env = dict(os.environ, ATLAS_INSTALL_FAKE_ROOT="1", PATH=str(bindir))
+        # the installer appends /usr/sbin to PATH, so the dry run hides runuser and setpriv by a test hook
+        env = dict(os.environ, ATLAS_INSTALL_FAKE_ROOT="1", ATLAS_INSTALL_HIDE_PRIVDROP="1")
         r = subprocess.run(
-            ["bash", str(co / "install.sh"), "--dry-run", "--code", str(self.tmp / "code"), "--state",
-             str(self.state), "--user", "atlas-test-nobody"],
-            capture_output=True, text=True, timeout=120, env=env,
+            [
+                "bash",
+                str(co / "install.sh"),
+                "--dry-run",
+                "--code",
+                str(self.tmp / "code"),
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
         )
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("util-linux", r.stderr)
