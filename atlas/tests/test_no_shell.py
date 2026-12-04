@@ -62,8 +62,9 @@ class NoShell(unittest.TestCase):
 
         with mock.patch.object(self.a, "run_checked", side_effect=fake):
             self.a.sudoers()
-        self.assertIn(["sudo", "sha256sum", "/etc/sudoers.d/name;rm"], seen)
-        self.assertTrue(all(len(a) == 3 for a in seen), seen)
+        # D-AM-10: the listing is split per line, so a name with a space is ONE argument
+        self.assertIn(["sudo", "sha256sum", "/etc/sudoers.d/evil name;rm -rf ~"], seen)
+        self.assertTrue(all(len(a) == 3 for a in seen if a[1] != "ls"), seen)  # D-AM-10: `ls -1` has one more word
 
     def test_run_returns_none_on_failure(self):
         with mock.patch.object(self.a.subprocess, "run", side_effect=OSError("boom")):

@@ -101,7 +101,6 @@ def table():
     t["sudo test -s /home/ops/.ssh/authorized_keys"] = (1, "", "")
     ok("sudo ssh-keygen -lf /root/.ssh/authorized_keys", "256 SHA256:abc root@box (ED25519)\n")
     ok("sudo sha256sum /etc/sudoers", H)
-    ok("sudo ls -1 /etc/sudoers.d", "README ops\n")  # D-AM-10: one name per line
     for f in ("README", "ops"):
         ok("sudo sha256sum /etc/sudoers.d/" + f, H)
     ok("sudo cat /etc/apache2/conf-enabled/alias.conf", "Alias /acme /var/www/acme\n")
@@ -136,7 +135,8 @@ def table():
         if f not in ABSENT:
             ok("sudo sha256sum " + f, H)
     for d in DIRS:
-        ok("sudo ls -1 " + d, "one\ntwo\n")
+        # D-AM-10: sudoers() lists /etc/sudoers.d with the same `ls -1` as sensitive_files, so one answer serves both
+        ok("sudo ls -1 " + d, "README\nops\n" if d == "/etc/sudoers.d" else "one\ntwo\n")
     for kf in ("/etc/ssh/ssh_host_ed25519_key.pub", "/etc/ssh/ssh_host_rsa_key.pub"):
         ok("sudo test -e " + kf)
         ok("sudo ssh-keygen -lf " + kf, "256 SHA256:hostkey%s host (X)\n" % kf[-12:-4])
