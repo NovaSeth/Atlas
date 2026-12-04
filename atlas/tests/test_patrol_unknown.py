@@ -88,7 +88,7 @@ class TestEntrypointsNeverCrashIntoFindings(TmpCase):
     def test_accounts_skips_malformed_lines_and_records_an_error(self):
         a = load_atlas()
         passwd = self.tmp / "passwd"
-        passwd.write_text("\nshort:x:1\nok:x:1000:1000::/home/ok:/bin/bash\nroot:x:0:0:root:/root:/bin/nologin\n")
+        passwd.write_text("\nshort:x:1\nok:x:1000:1000::/home/alice:/bin/bash\nroot:x:0:0:root:/root:/bin/nologin\n")
         errors = {}
         with mock.patch.object(a, "PASSWD", str(passwd)), mock.patch.object(a, "key_fingerprints", return_value=[]):
             res = a.accounts(errors)
