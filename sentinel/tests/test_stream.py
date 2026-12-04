@@ -27,6 +27,7 @@ SSH_TRAP = {
 
 class ClassifyTests(unittest.TestCase):
     def setUp(self):
+        stream._SIZE_SEEN.clear()  # D-AM-5: the same-size memory is module state
         names = {"0": "root", "1001": "ops", "1002": "mallory", "998": "atlas"}
         p = mock.patch.object(stream, "_uid_name", side_effect=names.get)
         p.start()
@@ -200,6 +201,7 @@ class UntrustedFieldTests(unittest.TestCase):
     """Spec R5: internet- or user-controlled text enters the bus quoted, printable ASCII, bounded."""
 
     def setUp(self):
+        stream._SIZE_SEEN.clear()  # D-AM-5: the same-size memory is module state
         self.d = tmpdir(self)
         self.known = self.d / "known-ips.txt"
         self.known.write_text("198.51.100.9\n")
@@ -340,6 +342,9 @@ class UntrustedFieldTests(unittest.TestCase):
 class FingerprintTests(unittest.TestCase):
     """Review round 2: the fingerprint must not merge distinct leaks that share an 80-character prefix."""
 
+    def setUp(self):
+        stream._SIZE_SEEN.clear()  # D-AM-5: the same-size memory is module state
+
     LINE = '2026-10-22T10:00:00 www.example.com 198.51.100.50 200 512 "GET %s HTTP/1.1"'
 
     def test_long_paths_with_one_prefix_get_distinct_fingerprints(self):
@@ -371,6 +376,7 @@ class MethodTests(unittest.TestCase):
     LINE = '2026-10-22T10:00:00 www.example.com 198.51.100.50 200 512 "%s /wp-config.php HTTP/1.1"'
 
     def setUp(self):
+        stream._SIZE_SEEN.clear()  # D-AM-5: the same-size memory is module state
         self.d = tmpdir(self)
         p = mock.patch.dict(os.environ)
         p.start()
@@ -403,6 +409,7 @@ class SuspectLimiterTests(unittest.TestCase):
     """Review round 2: an attacker must not be able to flood the bus with suspect warnings."""
 
     def setUp(self):
+        stream._SIZE_SEEN.clear()  # D-AM-5: the same-size memory is module state
         self.now = [1000.0]
         self.lim = stream.SuspectLimiter(per_fp_secs=600, max_per_hour=30, clock=lambda: self.now[0])
 

@@ -508,17 +508,64 @@ def classify_journal(entry, known_ips_path=None):
     return evs[0] if evs else None
 
 
-# status, bytes, then the request: works with or without the leading "ts vhost ip" fields.
-_WEB_RE = re.compile(r'(?:^|\s)(\d{3}) (\d+) "([A-Z]+) (\S+)[^"]*"\s*$')
+# [content type,] status, bytes, then the request: works with or without the leading "ts vhost ip" fields.
+# The quoted content-type field sits before the status; lines in the older format (without it) still parse.
+_WEB_RE = re.compile(r'(?:^|\s)(?:"((?:[^"\\]|\\.){0,200})" )?(\d{3}) (\d+) "([A-Z]+) (\S+)[^"]*"\s*$')
+# Paths whose normal answer is an HTML page: a text/html reply there is no sign of a fallback.
+_HTML_BY_NATURE_RE = re.compile(r"/phpinfo\.php|/server-status", re.IGNORECASE)
+# D-AM-5: same-size memory per vhost, in memory only (never a file, never the network).
+SIZE_MEMORY_SECS = 24 * 3600
+SIZE_MEMORY_MAX_SIZES = 64
+SIZE_MEMORY_MAX_VHOSTS = 256
+_SIZE_SEEN = {}  # vhost -> {body size -> [last seen, set of at most 2 distinct paths]}, oldest first
+_SIZE_LOCK = threading.Lock()
 
 
-def web_events(line):
+def _same_size_fallback(vhost, size, path_c, now):
+    """Record one 2xx body size for the vhost; True when this size was seen for 2+ distinct paths (D-AM-5)."""
+    with _SIZE_LOCK:
+        for v in [v for v, sizes in _SIZE_SEEN.items() if all(now - e[0] > SIZE_MEMORY_SECS for e in sizes.values())]:
+            del _SIZE_SEEN[v]
+        sizes = _SIZE_SEEN.pop(vhost, {})  # re-inserted below: the dict stays ordered by last use
+        for k in [k for k, e in sizes.items() if now - e[0] > SIZE_MEMORY_SECS]:
+            del sizes[k]
+        entry = sizes.pop(size, None) or [now, set()]
+        entry[0] = now
+        if len(entry[1]) < 2:  # two distinct paths are all the rule needs
+            entry[1].add(path_c)
+        sizes[size] = entry
+        while len(sizes) > SIZE_MEMORY_MAX_SIZES:
+            del sizes[next(iter(sizes))]
+        _SIZE_SEEN[vhost] = sizes
+        while len(_SIZE_SEEN) > SIZE_MEMORY_MAX_VHOSTS:
+            del _SIZE_SEEN[next(iter(_SIZE_SEEN))]
+        return len(entry[1]) >= 2
+
+
+def _web_severity(status, nbytes, ctype, path_raw, vhost, path_c, now):
+    """(severity, class, fallback) of one hit. A 2xx body is a leak unless it looks like an app fallback page."""
+    if not 200 <= status < 300:
+        return "info", "other", None
+    if nbytes <= 0:  # %B counts the body only: an empty 2xx is a placeholder page
+        return "warning", "2xx", None
+    # the size is recorded for every 2xx body, whatever the verdict, so a later hit can match it
+    same_size = _same_size_fallback(vhost, nbytes, path_c, now)
+    # D-AM-5: an HTML reply on a non-HTML path
+    if ctype.lower().startswith("text/html") and not _HTML_BY_NATURE_RE.search(path_raw):
+        return "warning", "2xx-fallback", "html"
+    if same_size:  # D-AM-5: one size for many different paths
+        return "warning", "2xx-fallback", "same-size"
+    return "critical", "2xx", None
+
+
+def web_events(line, now=None):
     """One sensitive-path log line -> [] or [web.sensitive-hit, plus suspect warnings]. The request
     path is the attacker's text: quoted in `what`/`message`, cleaned in evidence/fingerprint."""
     m = _WEB_RE.search(line)
     if not m:
         return []
-    status, nbytes, method_raw, path = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
+    ctype_raw, status, nbytes = m.group(1) or "-", int(m.group(2)), int(m.group(3))
+    method_raw, path = m.group(4), m.group(5)
     method = clean(method_raw, METHOD_LIMIT)
     prefix = line[: m.start()].split()
     # %v (the configured ServerName) and %a (the peer address) are not client text; cleaned anyway
@@ -536,20 +583,25 @@ def web_events(line):
     )
     # grep needs a literal prefix of the logged path, not the "..." of a shortened one
     grep_key = clean(path_raw, len(path_raw) + 1)[:PATH_LIMIT]
-    if 200 <= status < 300:
-        # %B counts the body only. An empty 2xx is a placeholder page, a non-empty one is a leak.
-        sev = "critical" if nbytes > 0 else "warning"
-        klass = "2xx"
-    else:
-        sev, klass = "info", "other"
+    sev, klass, fallback = _web_severity(
+        status, nbytes, ctype_raw, path_raw, vhost, path_c, time.time() if now is None else now
+    )
+    what = "%s %s -> %d (%d body bytes) on %s from %s" % (
+        method,
+        quote(path_raw, PATH_LIMIT),
+        status,
+        nbytes,
+        vhost,
+        ip,
+    )
+    if fallback:
+        what += " (html page: app fallback?)" if fallback == "html" else " (same size as other paths: app fallback?)"
     hint = "grep -F %s %s" % (shlex.quote(grep_key), WEB_LOG_DEFAULT)
+    evidence = {"vhost": vhost, "ip": ip, "status": status, "bytes": nbytes, "path": path_c}
+    if fallback:
+        evidence["fallback"] = fallback
     ev = _ev(
-        "web.sensitive-hit",
-        sev,
-        "%s %s -> %d (%d body bytes) on %s from %s" % (method, quote(path_raw, PATH_LIMIT), status, nbytes, vhost, ip),
-        "web.sensitive-hit:%s:%s#%s:%s" % (vhost, path_c, digest, klass),
-        {"vhost": vhost, "ip": ip, "status": status, "bytes": nbytes, "path": path_c},
-        hint,
+        "web.sensitive-hit", sev, what, "web.sensitive-hit:%s:%s#%s:%s" % (vhost, path_c, digest, klass), evidence, hint
     )
     if sev == "critical":
         ev["message"] = t("stream.web_leak", path=quote(path_raw, PATH_LIMIT), status=status, bytes=nbytes, vhost=vhost)
