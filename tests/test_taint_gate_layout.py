@@ -12,7 +12,14 @@ import pytest
 from test_taint_gate import HOOK, load_hook_module
 
 HOOKS = HOOK.parent
-MODULES = ("tg_core", "tg_lexer", "tg_classify", "tg_state", "tg_provenance", "tg_hooks")
+MODULES = (
+    "tg_core",
+    "tg_lexer",
+    "tg_classify",
+    "tg_state",
+    "tg_provenance",
+    "tg_hooks",
+)
 
 
 def test_modules_exist_and_entry_is_thin():
@@ -25,7 +32,11 @@ def test_functions_are_short_except_tokenize():
     long_ = []
     for p in [HOOK] + [HOOKS / (m + ".py") for m in MODULES]:
         for n in ast.walk(ast.parse(p.read_text())):
-            if isinstance(n, ast.FunctionDef) and n.name != "tokenize" and n.end_lineno - n.lineno + 1 > 50:
+            if (
+                isinstance(n, ast.FunctionDef)
+                and n.name != "tokenize"
+                and n.end_lineno - n.lineno + 1 > 50
+            ):
                 long_.append("%s:%s" % (p.name, n.name))
     assert long_ == []
 
@@ -59,14 +70,20 @@ def test_broken_submodule_fails_closed(tmp_path, module, broken, tool):
         hook_event_name="PreToolUse",
         session_id="broken-import",
         tool_name=tool,
-        tool_input={"command": "sudo id"} if tool == "Bash" else {"file_path": "/tmp/input"},
+        tool_input={"command": "sudo id"}
+        if tool == "Bash"
+        else {"file_path": "/tmp/input"},
     )
     result = subprocess.run(
         [sys.executable, "-I", "-S", str(hooks / HOOK.name)],
         input=json.dumps(payload),
         text=True,
         capture_output=True,
-        env=dict(os.environ, TAINT_STATE_DIR=str(state), TAINT_SWITCH=str(tmp_path / "no-switch")),
+        env=dict(
+            os.environ,
+            TAINT_STATE_DIR=str(state),
+            TAINT_SWITCH=str(tmp_path / "no-switch"),
+        ),
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
@@ -86,8 +103,15 @@ def test_broken_submodule_fails_closed(tmp_path, module, broken, tool):
             input=json.dumps(payload),
             text=True,
             capture_output=True,
-            env=dict(os.environ, TAINT_STATE_DIR=str(state), TAINT_SWITCH=str(tmp_path / "no-switch")),
+            env=dict(
+                os.environ,
+                TAINT_STATE_DIR=str(state),
+                TAINT_SWITCH=str(tmp_path / "no-switch"),
+            ),
             timeout=10,
         )
         assert repaired.returncode == 0, repaired.stderr
-        assert json.loads(repaired.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert (
+            json.loads(repaired.stdout)["hookSpecificOutput"]["permissionDecision"]
+            == "deny"
+        )

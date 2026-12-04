@@ -24,7 +24,18 @@ class InstallUpgrade(unittest.TestCase):
     def dry(self, *args, code="/opt/atlas", user="atlas-test-nobody", env=None):
         e = dict(os.environ, **(env or {}))
         return subprocess.run(
-            ["bash", str(INSTALL), "--dry-run", "--code", code, "--state", str(self.state), "--user", user, *args],
+            [
+                "bash",
+                str(INSTALL),
+                "--dry-run",
+                "--code",
+                code,
+                "--state",
+                str(self.state),
+                "--user",
+                user,
+                *args,
+            ],
             capture_output=True,
             text=True,
             timeout=120,
@@ -55,7 +66,10 @@ class InstallUpgrade(unittest.TestCase):
         (legacy / "sent-patrol-silent").write_text("")
         r = self.dry(user=ME, env={"ATLAS_LEGACY_STATE": str(legacy)})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("mv %s/escalation.log %s/runtime/escalation.log" % (legacy, self.state), r.stdout)
+        self.assertIn(
+            "mv %s/escalation.log %s/runtime/escalation.log" % (legacy, self.state),
+            r.stdout,
+        )
         self.assertIn("rm -rf --one-file-system %s" % legacy, r.stdout)
         self.assertTrue((legacy / "escalation.log").exists())
 
@@ -73,7 +87,8 @@ class InstallUpgrade(unittest.TestCase):
         out = self.dry().stdout
         self.assertIn("systemctl try-restart sentinel-stream.service", out)
         self.assertLess(
-            out.index("systemctl daemon-reload"), out.index("systemctl try-restart sentinel-stream.service")
+            out.index("systemctl daemon-reload"),
+            out.index("systemctl try-restart sentinel-stream.service"),
         )
 
     def _overlap(self, legacy, state=None, code="/opt/atlas"):

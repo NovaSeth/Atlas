@@ -42,11 +42,16 @@ class StartScript(unittest.TestCase):
             '[ "$1" = plugin ] && { [ -n "$CLAUDE_PLUGINS_RC" ] && { echo STUB-PLUGIN-STDOUT; exit $CLAUDE_PLUGINS_RC; }; '
             '[ -n "$CLAUDE_PLUGINS_JSON" ] && cat "$CLAUDE_PLUGINS_JSON"; exit 0; }\nexit 0',
         )
-        stub(self.bin / "screen", f'echo "screen $*" >> {self.trace}\n[ "$1" = -ls ] && exit 1\nexit 0')
+        stub(
+            self.bin / "screen",
+            f'echo "screen $*" >> {self.trace}\n[ "$1" = -ls ] && exit 1\nexit 0',
+        )
         stub(self.bin / "codex", "echo SECRET-ACCOUNT-DATA; exit 1")
         stub(self.bin / "sleep")
         self.env_file = self.tmp / "resident.env"
-        self.notes = self.tmp / "xdg" / "atlas-resident"  # the default: XDG_STATE_HOME below
+        self.notes = (
+            self.tmp / "xdg" / "atlas-resident"
+        )  # the default: XDG_STATE_HOME below
         self.write_env()
 
     def write_env(self, extra=""):
@@ -62,12 +67,19 @@ class StartScript(unittest.TestCase):
             "HOME": str(self.tmp),
             "XDG_STATE_HOME": str(self.tmp / "xdg"),
             "RESIDENT_ENV_TRUSTED_UID": str(os.getuid()),  # test harness only
-            "RESIDENT_ENV_TRUSTED_ROOT": str(self.tmp),  # test harness only: ancestors are checked from here down
+            "RESIDENT_ENV_TRUSTED_ROOT": str(
+                self.tmp
+            ),  # test harness only: ancestors are checked from here down
         }
         e.update(env)
         e = {k: v for k, v in e.items() if v is not None}
         return subprocess.run(
-            [shutil.which("bash"), str(SCRIPT), *args], env=e, capture_output=True, text=True, timeout=30, cwd=self.tmp
+            [shutil.which("bash"), str(SCRIPT), *args],
+            env=e,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=self.tmp,
         )
 
     def test_off_switch_exits_zero_without_exec(self):
@@ -107,12 +119,26 @@ class StartScript(unittest.TestCase):
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        for part in ("--remote-control", "-n", "atlas-server", "--permission-mode", "default", "-DmS"):
+        for part in (
+            "--remote-control",
+            "-n",
+            "atlas-server",
+            "--permission-mode",
+            "default",
+            "-DmS",
+        ):
             self.assertIn(part, out)
-        for part in ("AGENTS.md", "BOOT", "AFTER-REBOOT.md", "/opt/atlas/sentinel/session-sensor.sh"):
+        for part in (
+            "AGENTS.md",
+            "BOOT",
+            "AFTER-REBOOT.md",
+            "/opt/atlas/sentinel/session-sensor.sh",
+        ):
             self.assertIn(part, out)
         self.assertIn(f"SENTINEL_ATLAS={self.state}", out)
-        self.assertNotIn("screen -DmS", self.trace.read_text() if self.trace.exists() else "")
+        self.assertNotIn(
+            "screen -DmS", self.trace.read_text() if self.trace.exists() else ""
+        )
 
     def test_real_run_writes_boot_and_execs_screen(self):
         # D-KR-23 (T-KR-33, P4): BOOT moved from the Atlas state dir to the resident's notes dir; the state dir
@@ -124,7 +150,44 @@ class StartScript(unittest.TestCase):
         boot = (self.notes / "BOOT").read_text()
         self.assertIn("Kernel:", boot)
         self.assertIn("screen -DmS claude", self.trace.read_text())
-        self.assertEqual(os.listdir(self.state), [], "nothing may be written under the state dir")
+        self.assertEqual(
+            os.listdir(self.state), [], "nothing may be written under the state dir"
+        )
+
+    def test_harness_environment_carries_state_and_code_dirs(self):
+        # D-AM-11 (A43): the script unsets both names to ignore the caller's values, then must export the validated
+        # ones again; without them the taint gate derives the wrong state dir and the first `check` falls back.
+        dump = self.tmp / "env-dump"
+        stub(self.bin / "screen", f'[ "$1" = -ls ] && exit 1\nenv > {dump}\nexit 0')
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = dict(
+            ln.split("=", 1)
+            for ln in dump.read_text().splitlines()
+            if "=" in ln and ln[0].isalpha()
+        )
+        self.assertEqual(got.get("SENTINEL_ATLAS"), str(self.state))
+        self.assertEqual(got.get("ATLAS_CODE"), "/opt/atlas")
+        given = {
+            "PATH",
+            "RESIDENT_ENV",
+            "HOME",
+            "XDG_STATE_HOME",
+            "RESIDENT_ENV_TRUSTED_UID",
+            "RESIDENT_ENV_TRUSTED_ROOT",
+        }
+        shell = {
+            "PWD",
+            "SHLVL",
+            "OLDPWD",
+            "LC_ALL",
+            "LANG",
+        }  # added by the shell itself, not by the script
+        self.assertEqual(
+            set(got) - given - shell - {"SENTINEL_ATLAS", "ATLAS_CODE"},
+            set(),
+            "no other new variable",
+        )
 
     def test_permission_mode_is_configurable(self):
         self.write_env("RESIDENT_PERMISSION_MODE=plan\n")
@@ -156,7 +219,9 @@ class StartScript(unittest.TestCase):
         r = self.run_script("--dry-run", RESIDENT_ENV_TRUSTED_UID=None)
         self.assertEqual(r.returncode, 2, r.stderr)
 
-    @unittest.skipUnless(os.geteuid() == 0, "needs root to create a file owned by someone else")
+    @unittest.skipUnless(
+        os.geteuid() == 0, "needs root to create a file owned by someone else"
+    )
     def test_env_file_of_another_owner_is_refused(self):
         os.chown(self.env_file, 12345, 12345)
         r = self.run_script("--dry-run")
@@ -205,7 +270,9 @@ class StartScript(unittest.TestCase):
         self.assertIn(str(other), r.stderr)
 
     def test_extra_args_in_order_before_prompt(self):
-        self.write_env('RESIDENT_EXTRA_ARGS="--allow-dangerously-skip-permissions --effort high"\n')
+        self.write_env(
+            'RESIDENT_EXTRA_ARGS="--allow-dangerously-skip-permissions --effort high"\n'
+        )
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
@@ -219,7 +286,10 @@ class StartScript(unittest.TestCase):
         marker = self.tmp / "marker"
         stub(self.bin / "login", f"touch {marker}")
         stub(self.bin / "--chrome", f"touch {marker}")
-        for line in ("RESIDENT_AUTH_CHECKS=codex login status", "RESIDENT_EXTRA_ARGS=--allow-x --chrome"):
+        for line in (
+            "RESIDENT_AUTH_CHECKS=codex login status",
+            "RESIDENT_EXTRA_ARGS=--allow-x --chrome",
+        ):
             self.write_env(line + "\n")
             r = self.run_script("--dry-run")
             self.assertEqual(r.returncode, 2, r.stderr)
@@ -228,7 +298,9 @@ class StartScript(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_env_quoted_multiword_values_split_into_argv(self):
-        self.write_env('RESIDENT_EXTRA_ARGS="--allow-x --chrome"\nRESIDENT_AUTH_CHECKS="true now"\n')
+        self.write_env(
+            'RESIDENT_EXTRA_ARGS="--allow-x --chrome"\nRESIDENT_AUTH_CHECKS="true now"\n'
+        )
         stub(self.bin / "true", "exit 0")
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -237,7 +309,13 @@ class StartScript(unittest.TestCase):
 
     def test_env_shell_syntax_in_value_is_refused(self):
         marker = self.tmp / "marker"
-        for v in (f"$(touch {marker})", f"`touch {marker}`", f"a;touch {marker}", '"a $HOME"', '"x;y\\z"'):
+        for v in (
+            f"$(touch {marker})",
+            f"`touch {marker}`",
+            f"a;touch {marker}",
+            '"a $HOME"',
+            '"x;y\\z"',
+        ):
             self.write_env(f"RESIDENT_EXTRA_ARGS={v}\n")
             r = self.run_script("--dry-run")
             self.assertEqual(r.returncode, 2, (v, r.stderr))
@@ -272,7 +350,9 @@ class StartScript(unittest.TestCase):
         self.write_env("RESIDENT_PERMISSION_MODE=\n")
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("choose a permission mode: set RESIDENT_PERMISSION_MODE in", r.stderr)
+        self.assertIn(
+            "choose a permission mode: set RESIDENT_PERMISSION_MODE in", r.stderr
+        )
         self.assertIn("(see docs/resident.md)", r.stderr)
 
     def test_unknown_permission_mode_is_refused(self):
@@ -292,7 +372,18 @@ class StartScript(unittest.TestCase):
         """A PATH holding only what the script needs, without the programs named in omit."""
         d = self.tmp / "minbin"
         d.mkdir(exist_ok=True)
-        for name in ("stat", "id", "grep", "seq", "cut", "date", "uname", "uptime", "cat", "realpath"):
+        for name in (
+            "stat",
+            "id",
+            "grep",
+            "seq",
+            "cut",
+            "date",
+            "uname",
+            "uptime",
+            "cat",
+            "realpath",
+        ):
             real = shutil.which(name)
             if real and not (d / name).exists():
                 (d / name).symlink_to(real)
@@ -320,11 +411,20 @@ class StartScript(unittest.TestCase):
         self.assertIn("/etc/atlas/resident.env", SCRIPT.read_text())
 
     def test_model_and_effort_follow_permission_mode_before_extra_args(self):
-        self.write_env('RESIDENT_MODEL=claude-opus-5-5\nRESIDENT_EFFORT=high\nRESIDENT_EXTRA_ARGS="--verbose"\n')
+        self.write_env(
+            'RESIDENT_MODEL=claude-opus-5-5\nRESIDENT_EFFORT=high\nRESIDENT_EXTRA_ARGS="--verbose"\n'
+        )
         r = self.run_script("--dry-run")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        names = ("--permission-mode", "--model", "claude-opus-5-5", "--effort", "high", "--verbose")
+        names = (
+            "--permission-mode",
+            "--model",
+            "claude-opus-5-5",
+            "--effort",
+            "high",
+            "--verbose",
+        )
         order = [out.index(x) for x in names]
         self.assertEqual(order, sorted(order))
 
@@ -336,7 +436,13 @@ class StartScript(unittest.TestCase):
         self.assertNotIn("--effort", r.stdout)
 
     def test_valid_model_ids_and_aliases_are_accepted(self):
-        for model in ("opus", "sonnet", "claude-sonnet-5-5", "claude-fable-5-1", "claude-opus-4-1[1m]"):
+        for model in (
+            "opus",
+            "sonnet",
+            "claude-sonnet-5-5",
+            "claude-fable-5-1",
+            "claude-opus-4-1[1m]",
+        ):
             self.write_env(f'RESIDENT_MODEL="{model}"\n')
             r = self.run_script("--dry-run")
             self.assertEqual(r.returncode, 0, model + r.stderr)
@@ -414,7 +520,17 @@ class StartScript(unittest.TestCase):
     def test_f1_home_root_and_dot_components_are_refused(self):
         home = str(self.tmp)
         before = stat.S_IMODE(self.tmp.stat().st_mode)
-        for bad in (home, home + "/", home + "//", "/", "//", "/../atlas-notes", "/tmp/./x", "/tmp/a/../b", "~"):
+        for bad in (
+            home,
+            home + "/",
+            home + "//",
+            "/",
+            "//",
+            "/../atlas-notes",
+            "/tmp/./x",
+            "/tmp/a/../b",
+            "~",
+        ):
             with self.subTest(bad=bad):
                 self.write_env(f"RESIDENT_NOTES_DIR={bad}\n")
                 r = self.run_script()
@@ -451,7 +567,10 @@ class StartScript(unittest.TestCase):
         r = self.run_script()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.tmp / ".local" / "state" / "x" / "BOOT").is_file())
-        self.assertIn(f"{self.tmp}/.local/state/x/BOOT", r.stdout + r.stderr + (self.trace.read_text()))
+        self.assertIn(
+            f"{self.tmp}/.local/state/x/BOOT",
+            r.stdout + r.stderr + (self.trace.read_text()),
+        )
 
     def test_f1_valid_dir_under_home_still_works(self):
         self.write_env(f"RESIDENT_NOTES_DIR={self.tmp}/.local/state/x\n")
@@ -488,11 +607,15 @@ class StartScript(unittest.TestCase):
 
     def plugins_json(self, *ids, enabled=True):
         f = self.tmp / "plugins.json"
-        f.write_text(json.dumps([{"id": i, "enabled": enabled, "scope": "user"} for i in ids]))
+        f.write_text(
+            json.dumps([{"id": i, "enabled": enabled, "scope": "user"} for i in ids])
+        )
         return str(f)
 
     def q(self, s):
-        return subprocess.run(["bash", "-c", 'printf %q "$1"', "x", s], capture_output=True, text=True).stdout
+        return subprocess.run(
+            ["bash", "-c", 'printf %q "$1"', "x", s], capture_output=True, text=True
+        ).stdout
 
     def settings_logged(self, r):
         m = re.search(r"dry run: settings (\{.*\})", r.stderr)
@@ -504,12 +627,30 @@ class StartScript(unittest.TestCase):
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = r.stdout
-        want = {"enabledPlugins": {"atlas-resident@atlas": True, "gmail@x": False, "foo@bar": False}}
+        want = {
+            "enabledPlugins": {
+                "atlas-resident@atlas": True,
+                "gmail@x": False,
+                "foo@bar": False,
+            }
+        }
         self.assertEqual(self.settings_logged(r), want)
-        self.assertIn("--settings " + self.q(json.dumps(want, separators=(",", ":"))) + " ", out)
+        self.assertIn(
+            "--settings " + self.q(json.dumps(want, separators=(",", ":"))) + " ", out
+        )
         self.assertNotIn("claude-settings.json", out + r.stderr)
-        self.assertFalse((self.notes / "claude-settings.json").exists(), "a dry run writes nothing")
-        order = [out.index(x) for x in ("--permission-mode", "--strict-mcp-config", "--settings", "machine")]
+        self.assertFalse(
+            (self.notes / "claude-settings.json").exists(), "a dry run writes nothing"
+        )
+        order = [
+            out.index(x)
+            for x in (
+                "--permission-mode",
+                "--strict-mcp-config",
+                "--settings",
+                "machine",
+            )
+        ]
         self.assertEqual(order, sorted(order))
         self.assertIn("start-resident: toolset: plugins atlas-resident@atlas", r.stderr)
         self.assertIn("start-resident: toolset: MCP none", r.stderr)
@@ -518,7 +659,10 @@ class StartScript(unittest.TestCase):
         self.write_env('RESIDENT_MODEL=opus\nRESIDENT_EXTRA_ARGS="--verbose"\n')
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
         out = r.stdout
-        order = [out.index(x) for x in ("--model", "--strict-mcp-config", "--settings", "--verbose")]
+        order = [
+            out.index(x)
+            for x in ("--model", "--strict-mcp-config", "--settings", "--verbose")
+        ]
         self.assertEqual(order, sorted(order))
 
     def test_toolset_all_all_is_todays_command_line(self):
@@ -546,7 +690,9 @@ class StartScript(unittest.TestCase):
             prompt,
         ]
         expected = subprocess.run(
-            ["bash", "-c", "printf '%q ' \"$@\"; echo", "x", *argv], capture_output=True, text=True
+            ["bash", "-c", "printf '%q ' \"$@\"; echo", "x", *argv],
+            capture_output=True,
+            text=True,
         ).stdout
         self.assertTrue(r.stdout.endswith(expected), (r.stdout, expected))
         for flag in ("--settings", "--strict-mcp-config", "--mcp-config"):
@@ -558,23 +704,39 @@ class StartScript(unittest.TestCase):
         self.write_env('RESIDENT_PLUGINS="a@m b@m"\n')
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"a@m": True, "b@m": True, "c@m": False}})
+        self.assertEqual(
+            self.settings_logged(r),
+            {"enabledPlugins": {"a@m": True, "b@m": True, "c@m": False}},
+        )
         self.write_env("RESIDENT_PLUGINS=none\n")
         r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=pj)
-        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"a@m": False, "b@m": False, "c@m": False}})
+        self.assertEqual(
+            self.settings_logged(r),
+            {"enabledPlugins": {"a@m": False, "b@m": False, "c@m": False}},
+        )
 
     def test_toolset_not_installed_id_is_warned_and_left_out(self):
         self.write_env('RESIDENT_PLUGINS="a@m ghost@m"\n')
-        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m", "b@m"))
+        r = self.run_script(
+            "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m", "b@m")
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"a@m": True, "b@m": False}})
+        self.assertEqual(
+            self.settings_logged(r), {"enabledPlugins": {"a@m": True, "b@m": False}}
+        )
         self.assertRegex(r.stderr, r"start-resident: .*ghost@m.*not installed")
 
     def test_toolset_bad_plugin_values_exit_two_and_execute_nothing(self):
         for v in ("foo", "a@b;c", "all a@m", "a@m none", "@m", "a@", "none all"):
             with self.subTest(v=v):
-                self.write_env(f'RESIDENT_PLUGINS="{v}"\n' if ";" not in v else f"RESIDENT_PLUGINS={v}\n")
-                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                self.write_env(
+                    f'RESIDENT_PLUGINS="{v}"\n'
+                    if ";" not in v
+                    else f"RESIDENT_PLUGINS={v}\n"
+                )
+                r = self.run_script(
+                    "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m")
+                )
                 self.assertEqual(r.returncode, 2, (v, r.stderr))
                 self.assertIn("RESIDENT_PLUGINS", r.stderr)
                 seen = self.trace.read_text() if self.trace.exists() else ""
@@ -583,8 +745,14 @@ class StartScript(unittest.TestCase):
 
     def test_toolset_empty_keys_mean_the_defaults(self):
         self.write_env("RESIDENT_PLUGINS=\nRESIDENT_MCP_CONFIG=\n")
-        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "x@y"))
-        self.assertEqual(self.settings_logged(r), {"enabledPlugins": {"atlas-resident@atlas": True, "x@y": False}})
+        r = self.run_script(
+            "--dry-run",
+            CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "x@y"),
+        )
+        self.assertEqual(
+            self.settings_logged(r),
+            {"enabledPlugins": {"atlas-resident@atlas": True, "x@y": False}},
+        )
         self.assertIn("--strict-mcp-config", r.stdout)
 
     def mcp_file(self, mode=0o644, name="mcp.json"):
@@ -598,7 +766,9 @@ class StartScript(unittest.TestCase):
         for val in (str(f),):
             with self.subTest(val=val):
                 self.write_env(f"RESIDENT_MCP_CONFIG={val}\n")
-                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                r = self.run_script(
+                    "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m")
+                )
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn(f"--strict-mcp-config --mcp-config {f} ", r.stdout)
                 self.assertNotIn(self.MCP_EMPTY, r.stdout)
@@ -608,7 +778,10 @@ class StartScript(unittest.TestCase):
         f = self.mcp_file()
         link = self.tmp / "link.json"
         link.symlink_to(f)
-        loose = {"g": self.mcp_file(0o664, "g.json"), "o": self.mcp_file(0o646, "o.json")}
+        loose = {
+            "g": self.mcp_file(0o664, "g.json"),
+            "o": self.mcp_file(0o646, "o.json"),
+        }
         cases = {
             "symlink": str(link),
             "missing": str(self.tmp / "nope.json"),
@@ -620,11 +793,15 @@ class StartScript(unittest.TestCase):
         for name, val in cases.items():
             with self.subTest(case=name):
                 self.write_env(f"RESIDENT_MCP_CONFIG={val}\n")
-                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                r = self.run_script(
+                    "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m")
+                )
                 self.assertEqual(r.returncode, 2, (name, r.stderr))
                 self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
 
-    @unittest.skipUnless(os.geteuid() == 0, "needs root to create a file owned by someone else")
+    @unittest.skipUnless(
+        os.geteuid() == 0, "needs root to create a file owned by someone else"
+    )
     def test_toolset_mcp_config_of_another_owner_is_refused(self):
         f = self.mcp_file()
         os.chown(f, 12345, 12345)
@@ -636,12 +813,17 @@ class StartScript(unittest.TestCase):
     def test_toolset_listing_failure_fails_open_for_plugins_only(self):
         bad = self.tmp / "bad.json"
         bad.write_text('{"id": "x@y", "token": "STUB-SECRET"}')
-        for label, env in (("rc", {"CLAUDE_PLUGINS_RC": "1"}), ("not-array", {"CLAUDE_PLUGINS_JSON": str(bad)})):
+        for label, env in (
+            ("rc", {"CLAUDE_PLUGINS_RC": "1"}),
+            ("not-array", {"CLAUDE_PLUGINS_JSON": str(bad)}),
+        ):
             with self.subTest(label=label):
                 r = self.run_script("--dry-run", **env)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertNotIn("--settings", r.stdout)
-                self.assertIn("--strict-mcp-config --mcp-config " + self.MCP_EMPTY, r.stdout)
+                self.assertIn(
+                    "--strict-mcp-config --mcp-config " + self.MCP_EMPTY, r.stdout
+                )
                 self.assertIn("Toolset WARNING:", r.stderr)
                 self.assertIn("NOT applied", r.stderr)
                 self.assertNotIn("STUB-PLUGIN-STDOUT", r.stdout + r.stderr)
@@ -658,7 +840,9 @@ class StartScript(unittest.TestCase):
         self.assertFalse((self.notes / "claude-settings.json").exists())
 
     def test_toolset_boot_line_and_prompt_sentence(self):
-        r = self.run_script(CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "x@y"))
+        r = self.run_script(
+            CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "x@y")
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
         boot = (self.notes / "BOOT").read_text()
         self.assertIn("Toolset: plugins atlas-resident@atlas; MCP none\n", boot)
@@ -670,13 +854,23 @@ class StartScript(unittest.TestCase):
         self.notes.mkdir(parents=True)
         stale = self.notes / "claude-settings.json"
         stale.write_text("STALE")
-        r = self.run_script(CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "evil@x"))
+        r = self.run_script(
+            CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas", "evil@x")
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(
-            '--settings {"enabledPlugins":{"atlas-resident@atlas":true,"evil@x":false}}', self.trace.read_text()
+            '--settings {"enabledPlugins":{"atlas-resident@atlas":true,"evil@x":false}}',
+            self.trace.read_text(),
         )
-        self.assertEqual(stale.read_text(), "STALE", "the launcher neither writes nor removes a settings file")
-        self.assertEqual(sorted(p.name for p in self.notes.iterdir()), ["BOOT", "claude-settings.json"])
+        self.assertEqual(
+            stale.read_text(),
+            "STALE",
+            "the launcher neither writes nor removes a settings file",
+        )
+        self.assertEqual(
+            sorted(p.name for p in self.notes.iterdir()),
+            ["BOOT", "claude-settings.json"],
+        )
 
     def test_toolset_mcp_config_tilde_is_not_expanded(self):
         self.mcp_file()
@@ -694,10 +888,16 @@ class StartScript(unittest.TestCase):
         self.write_env(f"RESIDENT_MCP_CONFIG={f}\n")
         ok = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        for name, d, mode in (("0777", self.tmp / "d1", 0o777), ("group-w", sub, 0o775), ("sticky", sub, 0o1777)):
+        for name, d, mode in (
+            ("0777", self.tmp / "d1", 0o777),
+            ("group-w", sub, 0o775),
+            ("sticky", sub, 0o1777),
+        ):
             with self.subTest(case=name):
                 d.chmod(mode)
-                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                r = self.run_script(
+                    "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m")
+                )
                 d.chmod(0o755)
                 self.assertEqual(r.returncode, 2, (name, r.stderr))
                 self.assertIn("RESIDENT_MCP_CONFIG", r.stderr)
@@ -718,15 +918,25 @@ class StartScript(unittest.TestCase):
         sub.mkdir()
         (sub / "mcp.json").write_text("{}")
         (sub / "mcp.json").chmod(0o644)
-        self.write_env(f"RESIDENT_ENV_TRUSTED_ROOT={self.tmp}\nRESIDENT_MCP_CONFIG={sub}/mcp.json\n")
-        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), RESIDENT_ENV_TRUSTED_ROOT=None)
+        self.write_env(
+            f"RESIDENT_ENV_TRUSTED_ROOT={self.tmp}\nRESIDENT_MCP_CONFIG={sub}/mcp.json\n"
+        )
+        r = self.run_script(
+            "--dry-run",
+            CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"),
+            RESIDENT_ENV_TRUSTED_ROOT=None,
+        )
         self.assertEqual(r.returncode, 2, r.stderr)
 
     def test_toolset_ancestors_up_to_slash_by_default(self):
         # without the test seam the walk reaches / and /tmp (sticky, world-writable) is refused
         f = self.mcp_file()
         self.write_env(f"RESIDENT_MCP_CONFIG={f}\n")
-        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), RESIDENT_ENV_TRUSTED_ROOT=None)
+        r = self.run_script(
+            "--dry-run",
+            CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"),
+            RESIDENT_ENV_TRUSTED_ROOT=None,
+        )
         self.assertEqual(r.returncode, 2, r.stderr)
 
     def test_toolset_inherited_environment_cannot_disable_the_restrictions(self):
@@ -737,7 +947,9 @@ class StartScript(unittest.TestCase):
             "RESIDENT_EXTRA_ARGS": "--inherited-extra",
             "RESIDENT_MODEL": "inherited-model",
         }
-        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), **inherited)
+        r = self.run_script(
+            "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"), **inherited
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("--strict-mcp-config", r.stdout)
         self.assertIn("--settings", r.stdout)
@@ -746,7 +958,9 @@ class StartScript(unittest.TestCase):
 
     def test_inherited_permission_mode_does_not_replace_the_env_file(self):
         self.write_env()
-        self.env_file.write_text(self.env_file.read_text().replace("RESIDENT_PERMISSION_MODE=default\n", ""))
+        self.env_file.write_text(
+            self.env_file.read_text().replace("RESIDENT_PERMISSION_MODE=default\n", "")
+        )
         r = self.run_script("--dry-run", RESIDENT_PERMISSION_MODE="bypassPermissions")
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("choose a permission mode", r.stderr)
@@ -764,7 +978,9 @@ class StartScript(unittest.TestCase):
         for sep in ("\t", "  ", " \t "):
             with self.subTest(sep=repr(sep)):
                 self.write_env(f'RESIDENT_EXTRA_ARGS="--verbose{sep}--chrome"\n')
-                r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m"))
+                r = self.run_script(
+                    "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("a@m")
+                )
                 self.assertEqual(r.returncode, 0, r.stderr)
                 self.assertIn("warning: --chrome", r.stderr)
         self.write_env('RESIDENT_EXTRA_ARGS="--chromed --not--chrome"\n')
@@ -785,8 +1001,12 @@ class StartScript(unittest.TestCase):
         text = ENVTPL.read_text()
         self.assertRegex(text, r'(?m)^RESIDENT_PLUGINS="atlas-resident@atlas"$')
         self.assertRegex(text, r"(?m)^RESIDENT_MCP_CONFIG=$")
-        self.write_env('RESIDENT_PLUGINS="atlas-resident@atlas"\nRESIDENT_MCP_CONFIG=\n')
-        r = self.run_script("--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas"))
+        self.write_env(
+            'RESIDENT_PLUGINS="atlas-resident@atlas"\nRESIDENT_MCP_CONFIG=\n'
+        )
+        r = self.run_script(
+            "--dry-run", CLAUDE_PLUGINS_JSON=self.plugins_json("atlas-resident@atlas")
+        )
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_toolset_doc_section(self):
@@ -814,7 +1034,9 @@ class Templates(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-        self.assertEqual(r.returncode, 0, "resident.env is ignored or untracked: " + r.stderr)
+        self.assertEqual(
+            r.returncode, 0, "resident.env is ignored or untracked: " + r.stderr
+        )
 
     def test_unit_template(self):
         t = UNIT.read_text()
@@ -862,7 +1084,9 @@ class Templates(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
     def test_shellcheck(self):
-        r = subprocess.run(["shellcheck", "-x", str(SCRIPT)], capture_output=True, text=True)
+        r = subprocess.run(
+            ["shellcheck", "-x", str(SCRIPT)], capture_output=True, text=True
+        )
         self.assertEqual(r.returncode, 0, r.stdout)
 
 
@@ -902,7 +1126,9 @@ class Docs(unittest.TestCase):
         self.assertNotIn("agent.service", t)
 
     def test_readme_links_logins_section(self):
-        self.assertRegex(self.read("README.md"), r"docs/resident\.md#[a-z0-9-]*logins-and-restarts")
+        self.assertRegex(
+            self.read("README.md"), r"docs/resident\.md#[a-z0-9-]*logins-and-restarts"
+        )
 
     def test_agent_docs_after_a_restart(self):
         for p in ("AGENTS.md", "agent/claude-code/skills/atlas-resident/SKILL.md"):
@@ -920,10 +1146,18 @@ class Docs(unittest.TestCase):
         self.assertIn("standing privilege", t)
 
     def test_docs_name_the_notes_dir_not_the_state_dir(self):  # S5
-        for name in ("AGENTS.md", "agent/claude-code/skills/atlas-resident/SKILL.md", "docs/resident.md"):
+        for name in (
+            "AGENTS.md",
+            "agent/claude-code/skills/atlas-resident/SKILL.md",
+            "docs/resident.md",
+        ):
             text = (ROOT / name).read_text()
             self.assertIn("RESIDENT_NOTES_DIR", text, name)
-            for old in ("<state>/BOOT", "$SENTINEL_ATLAS/BOOT", "<state>/AFTER-REBOOT.md"):
+            for old in (
+                "<state>/BOOT",
+                "$SENTINEL_ATLAS/BOOT",
+                "<state>/AFTER-REBOOT.md",
+            ):
                 self.assertNotIn(old, text, f"{name} still names {old}")
 
 
