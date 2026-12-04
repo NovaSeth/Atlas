@@ -48,7 +48,9 @@ class TmpCase(unittest.TestCase):
 def run_py(script, env_extra, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("SENTINEL_", "HTTP_", "SSH_"))}
     env.update({k: str(v) for k, v in env_extra.items()})
-    return subprocess.run([sys.executable, "-I", str(script), *args], env=env, capture_output=True, text=True, timeout=60)
+    return subprocess.run(
+        [sys.executable, "-I", str(script), *args], env=env, capture_output=True, text=True, timeout=60
+    )
 
 
 class TestEntrypointsNeverCrashIntoFindings(TmpCase):
@@ -168,9 +170,7 @@ class TestPatrolSectionProtocol(TmpCase):
 
     def probes(self, with_502):
         long_err = "TLS handshake failed " + "x" * 300
-        lines = "".join(
-            "print(%r, file=sys.stderr)\n" % ("v%d.example.org: %s" % (i, long_err)) for i in (1, 2)
-        )
+        lines = "".join("print(%r, file=sys.stderr)\n" % ("v%d.example.org: %s" % (i, long_err)) for i in (1, 2))
         out = "print('c.example.org: unexpected status 502')\n" if with_502 else ""
         self.stub("sensors/http_probes.py", "import sys\n%s%ssys.exit(2)\n" % (lines, out))
 
@@ -206,9 +206,7 @@ class TestHttpProbesFindingsOnStdout(TmpCase):
         exp = self.tmp / "expected.json"
         exp.write_text(json.dumps({"a.example.org": [200], "b.example.org": [200], "c.example.org": [200]}))
         fetch = self.tmp / "fetch.sh"
-        fetch.write_text(
-            '#!/bin/sh\ncase "$1" in *c.example.org*) echo 502;; *) echo "TLS error" >&2; exit 1;; esac\n'
-        )
+        fetch.write_text('#!/bin/sh\ncase "$1" in *c.example.org*) echo 502;; *) echo "TLS error" >&2; exit 1;; esac\n')
         fetch.chmod(0o755)
         r = run_py(PROBES, {"HTTP_SITES_DIR": sites, "HTTP_EXPECTED": exp, "HTTP_FETCH_CMD": str(fetch)})
         self.assertEqual(r.returncode, 2, r.stderr)
@@ -289,7 +287,9 @@ class TestSilentMarkers(unittest.TestCase):
         self.assertEqual(self.run_with(self.FAIL + later), ({}, {}))
 
     def test_succeeded_marker_still_counts(self):
-        self.assertEqual(self.run_with(self.FAIL + "2026-10-21T03:00:01+0200 h systemd[1]: demo.service: Succeeded.\n"), ({}, {}))
+        self.assertEqual(
+            self.run_with(self.FAIL + "2026-10-21T03:00:01+0200 h systemd[1]: demo.service: Succeeded.\n"), ({}, {})
+        )
 
     def test_failure_followed_by_nothing_stays_silent(self):
         res, unknown = self.run_with(self.FAIL + "2026-10-21T03:00:00+0200 h systemd[1]: Started demo.service.\n")
