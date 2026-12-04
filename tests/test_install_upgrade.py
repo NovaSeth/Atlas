@@ -173,6 +173,25 @@ class InstallUpgrade(unittest.TestCase):
         self.assertNotIn("mv %s/escalation.log" % legacy, r.stdout)
         self.assertNotIn("rm -rf --one-file-system %s" % legacy, r.stdout)
 
+    def test_state_mutations_run_as_the_atlas_user(self):
+        """S-F3: subdirs, README, state files and the chmod step are made by the atlas user, so a swap race
+        between the early check and the use can only touch what atlas already owns."""
+        r = self.dry(user=ME)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        pre = "[dry-run] runuser -u %s -- " % ME
+        for d in ("jobs.d", "bridges.d", "pauses", "snapshots", "runtime"):
+            self.assertIn("%sinstall -d -m 0750 %s/%s" % (pre, self.state, d), lines)
+        self.assertTrue(any(ln.startswith(pre + "install -m 0640") and "pauses/README.md" in ln for ln in lines))
+        self.assertTrue(any(ln.startswith(pre + "find") and "chmod" in ln for ln in lines))
+
+    def test_legacy_move_runs_as_the_atlas_user(self):
+        legacy = self.tmp / "legacy"
+        legacy.mkdir()
+        (legacy / "escalation.log").write_text("x\n")
+        r = self.dry(user=ME, env={"ATLAS_LEGACY_STATE": str(legacy)})
+        self.assertIn("runuser -u %s -- mv %s/escalation.log" % (ME, legacy), r.stdout)
+
     def test_ownership_fix_step_never_follows_symlinks(self):
         r = self.dry(user=ME)
         self.assertEqual(r.returncode, 0, r.stderr)

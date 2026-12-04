@@ -3,6 +3,7 @@
 completely; the rendered sudoers drop-in parses. No root, no system change."""
 
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -60,14 +61,18 @@ class InstallDryRun(unittest.TestCase):
         self.assertIn("useradd --system", plan)  # user created when missing
         # D-AM-9: the code is staged from tracked files (git archive), never `cp -a`, then made root-owned
         self.assertNotIn("cp -a", plan)
-        self.assertIn("git -C %s archive --format=tar HEAD --" % ROOT, plan)
+        # S-F1: git runs with the repo's config neutralised
+        self.assertIn(
+            "-c core.fsmonitor=false -c core.hooksPath=/dev/null -C %s archive --format=tar HEAD --" % ROOT, plan
+        )
         self.assertRegex(plan, r"chown -R root:root /opt/atlas/\.atlas-install-new")
         self.assertRegex(plan, r"chmod -R go-w /opt/atlas/\.atlas-install-new")
         self.assertIn(" LICENSE ", plan)  # the MIT notice travels with the code
         self.assertIn(" agent ", plan)  # the agent package travels too
         self.assertIn(" AGENTS.md ", plan)
         self.assertIn("install -d -m 0750 -o atlas-test-nobody", plan)
-        self.assertIn("%s/examples/sentinel.env %s/sentinel.env" % (ROOT, self.state), plan)
+        # C-F1: templates come from the installed, root-owned code dir, never from the mutable checkout
+        self.assertIn("/opt/atlas/examples/sentinel.env %s/sentinel.env" % self.state, plan)
         for u in (
             "sentinel-stream.service",
             "sentinel-escalation.service",
@@ -407,7 +412,10 @@ class InstallHardening(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         lines = self.plan_lines(r)
         new = "%s/code/.atlas-install-new" % self.tmp
-        self.assertIn("git -C %s archive --format=tar HEAD --" % co, "\n".join(lines))
+        self.assertIn(
+            "-c core.fsmonitor=false -c core.hooksPath=/dev/null -C %s archive --format=tar HEAD --" % co,
+            "\n".join(lines),
+        )
         self.assertNotIn("cp -a", "\n".join(lines))
         idx = {k: next(i for i, ln in enumerate(lines) if k in ln) for k in ("archive", "chown", "chmod", " mv ")}
         self.assertIn("chown -R root:root %s" % new, lines[idx["chown"]])
@@ -421,7 +429,7 @@ class InstallHardening(unittest.TestCase):
         r = self.dry(co)
         self.assertEqual(r.returncode, 0, r.stderr)
         plan = "\n".join(self.plan_lines(r))
-        self.assertNotIn("git -C", plan)
+        self.assertNotIn(" git ", plan)
         self.assertNotIn("cp -a", plan)
         self.assertIn("chown -R root:root %s/code/.atlas-install-new" % self.tmp, plan)
         self.assertIn("chmod -R go-w %s/code/.atlas-install-new" % self.tmp, plan)
@@ -476,6 +484,135 @@ class InstallHardening(unittest.TestCase):
         self.assertIn("chmod -R go-w", r.stderr)
         named = re.findall(r"^  %s/\S+$" % re.escape(str(co)), r.stderr, re.M)
         self.assertEqual(len(named), 3, r.stderr)
+
+    # --- fix round 1: C-F1, S-F1, S-F2, S-F4 ------------------------------------------------------------
+
+    def test_templates_are_read_from_the_installed_code_dir(self):
+        """C-F1: after the swap every template comes from $CODE, so uncommitted checkout edits are never rendered."""
+        for git in (True, False):
+            with self.subTest(git=git):
+                co = self.checkout(git)
+                r = self.dry(
+                    co, "--with-apache", "--resident-user", "res", "--permission-mode", "default", "--install-cron"
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                code = "%s/code" % self.tmp
+                plan = "\n".join(
+                    ln for ln in self.plan_lines(r) if " archive " not in ln and "filtered_copy" not in ln
+                )
+                self.assertEqual(plan.count("%s/sentinel/units" % co), 0, plan)
+                self.assertNotIn(str(co) + "/", plan)
+                for rel in (
+                    "sentinel/units/sentinel-stream.service",
+                    "examples/sudoers.d/atlas",
+                    "sentinel/units/crontab.example",
+                    "examples/systemd/atlas-resident.service",
+                    "examples/resident/resident.env",
+                    "sentinel/apache/sentinel-sensitive.conf",
+                ):
+                    self.assertIn("%s/%s" % (code, rel), plan, rel)
+
+    def plant_fsmonitor(self, co):
+        pwned = self.tmp / "PWNED"
+        subprocess.run(["git", "-C", str(co), "config", "core.fsmonitor", "touch %s; echo" % pwned], check=True)
+        (co / "README.md").write_text("dirty\n")
+        return pwned
+
+    def test_planted_fsmonitor_never_runs_in_the_uncommitted_warning(self):
+        """S-F1 (layer 1): git runs with core.fsmonitor=false, so a planted command does not execute."""
+        co = self.checkout(git=True)
+        pwned = self.plant_fsmonitor(co)
+        r = self.dry(co)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(pwned.exists(), "git ran the repo's core.fsmonitor")
+        self.assertRegex(r.stderr, r"uncommitted changes in .*README\.md")
+
+    def test_planted_fsmonitor_never_runs_in_the_staging_helper(self):
+        co = self.checkout(git=True)
+        pwned = self.plant_fsmonitor(co)
+        dest = Path(tempfile.mkdtemp(dir=self.tmp))
+        r = subprocess.run(
+            ["bash", str(co / "install.sh"), "--stage-only", str(dest)], capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(pwned.exists(), "git ran the repo's core.fsmonitor")
+
+    def test_git_runs_as_the_checkout_owner_when_root(self):
+        """S-F1 (layer 2): as root, git runs as the owner of the checkout (a faked EUID 0 in the dry run)."""
+        co = self.checkout(git=True)
+        owner = pwd.getpwuid(os.getuid()).pw_name
+        env = dict(os.environ, ATLAS_INSTALL_FAKE_ROOT="1")
+        r = subprocess.run(
+            [
+                "bash",
+                str(co / "install.sh"),
+                "--dry-run",
+                "--code",
+                str(self.tmp / "code"),
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        arch = next(ln for ln in self.plan_lines(r) if " archive " in ln)
+        self.assertIn("runuser -u %s -- env" % owner, arch)
+        self.assertIn("GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_OPTIONAL_LOCKS=0", arch)
+        self.assertIn("-c core.fsmonitor=false -c core.hooksPath=/dev/null", arch)
+        # without the hook (a normal user) there is no runuser prefix
+        self.assertNotIn("runuser", next(ln for ln in self.plan_lines(self.dry(co)) if " archive " in ln))
+
+    def test_staging_mode_is_said(self):
+        self.assertIn("staging: git archive HEAD", self.dry(self.checkout(git=True)).stdout)
+        self.assertIn(
+            "staging: filtered copy of the working tree (no git checkout here)",
+            self.dry(self.checkout(git=False)).stdout,
+        )
+
+    def test_staged_symlinks_are_refused(self):
+        """S-F2: the product has no symlinks; a staged one is refused and named."""
+        for git in (True, False):
+            with self.subTest(git=git):
+                co = self.checkout(git)
+                (co / "atlas" / "evil-link").symlink_to("/tmp")
+                if git:
+                    g = [
+                        "git",
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-C",
+                        str(co),
+                    ]
+                    subprocess.run([*g, "add", "-f", "atlas/evil-link"], check=True)
+                    subprocess.run([*g, "commit", "-q", "-m", "link"], check=True)
+                dest = Path(tempfile.mkdtemp(dir=self.tmp))
+                r = subprocess.run(
+                    ["bash", str(co / "install.sh"), "--stage-only", str(dest)],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
+                self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("atlas/evil-link", r.stderr)
+
+    def test_stage_only_needs_an_empty_directory_of_the_caller(self):
+        co = self.checkout(git=True)
+        dest = Path(tempfile.mkdtemp(dir=self.tmp))
+        (dest / "x").write_text("x")
+        r = subprocess.run(
+            ["bash", str(co / "install.sh"), "--stage-only", str(dest)], capture_output=True, text=True, timeout=120
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("empty", r.stderr)
 
     def assert_state_refused(self, state):
         r = self.dry(ROOT, state=state)
