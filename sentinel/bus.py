@@ -689,41 +689,81 @@ def _replay_summary(limiter, limit, state_failure):
     return state_failure
 
 
+ROTATED_PAST_MARK = "ATLAS SENSOR: bus rotated past the mark; events before the rotation were not replayed"
+
+
+def _replay_sources(path, off, ino):
+    """([(file, start offset)], past): the files to replay, oldest first. The mark names an inode: the generation
+    (live file, `.1`, `.2`, ...) that still has it is read from the offset, then every newer generation, then the
+    live file (D-AM-7: the same chain `_drain_rotated` follows). `past` is True when no generation has that inode:
+    the live file is read from 0 and the events written before the rotation are gone. Inode 0 = the bus did not
+    exist when the mark was taken: the live file is simply new."""
+    path = Path(path)
+    gens = [path] + [Path("%s.%d" % (path, i)) for i in range(1, KEEP + 1)]
+    inos = []
+    for g in gens:
+        try:
+            inos.append(os.stat(g).st_ino)
+        except OSError:
+            inos.append(None)
+    if ino and ino in inos:
+        k = inos.index(ino)
+        start = off
+        if k == 0 and os.stat(path).st_size < off:
+            start = 0  # truncated in place
+        return [(gens[k], start)] + [(gens[j], 0) for j in range(k - 1, -1, -1) if inos[j] is not None], False
+    if inos[0] is None:
+        return [], False
+    return [(path, 0)], bool(ino)
+
+
+def _complete_lines(path, off):
+    """The whole lines of `path` from byte `off` on (a partial tail is left for the next run)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            data = f.read()
+    except OSError:
+        return []
+    return data[: data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines()
+
+
+def _replay_event(ev, args, done, limiter):
+    """One replayed event through the follower's filter; returns the failure class of the seen file ('' = ok)."""
+    key = display_key(ev, args.redact_untrusted)
+    now = time.time()
+    if now - done.get(key, 0) < 3600:
+        return ""
+    done[key] = now
+    failure = ""
+    try:
+        with open(args.seen_file, "a") as s:
+            s.write("%d %s\n" % (now, key))
+    except OSError as e:
+        failure = type(e).__name__
+    if not limiter or limiter.admit(ev["sensor"], ev["severity"] == "critical"):
+        print(format_line(ev, args.redact_untrusted), flush=True)
+    return failure
+
+
 def cmd_replay(args):
     """Print the bus lines appended since byte offset `offset` (inode `inode` of the file when the follower
-    started; another inode or a shorter file = rotation: from the start) through the follower's filter:
-    severity >= alert, one display key at most once an hour (shared with the follower via the seen file)."""
-    path, off = args.bus_file, args.offset
-    try:
-        st = os.stat(path)
-    except OSError:
+    started) through the follower's filter: severity >= alert, one display key at most once an hour (shared with
+    the follower via the seen file). A rotation since then is followed through the generations."""
+    sources, past = _replay_sources(args.bus_file, args.offset, args.inode)
+    if not sources:
         return 0
-    if st.st_ino != args.inode or st.st_size < off:
-        off = 0
-    now = time.time()
+    if past:
+        print(ROTATED_PAST_MARK, flush=True)
     done, state_failure = _replay_seen(args.seen_file)
-    with open(path, "rb") as f:
-        f.seek(off)
-        data = f.read()
-    data = data[: data.rfind(b"\n") + 1]
     limit = wake_max_per_hour()
-    limiter = SharedWakeBudget(limit, wake_state_dir(path)) if limit > 0 else None
-    for ln in data.decode("utf-8", "replace").splitlines():
-        ev = _parse(ln)
-        if not ev or validate(ev) or ev["severity"] not in ("alert", "critical"):
-            continue
-        key = display_key(ev, args.redact_untrusted)
-        if now - done.get(key, 0) < 3600:
-            continue
-        done[key] = now
-        try:
-            with open(args.seen_file, "a") as s:
-                s.write("%d %s\n" % (now, key))
-        except OSError as e:
-            state_failure = state_failure or type(e).__name__
-        if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
-            continue
-        print(format_line(ev, args.redact_untrusted), flush=True)
+    limiter = SharedWakeBudget(limit, wake_state_dir(args.bus_file)) if limit > 0 else None
+    for fpath, start in sources:
+        for ln in _complete_lines(fpath, start):
+            ev = _parse(ln)
+            if not ev or validate(ev) or ev["severity"] not in ("alert", "critical"):
+                continue
+            state_failure = _replay_event(ev, args, done, limiter) or state_failure
     state_failure = _replay_summary(limiter, limit, state_failure)
     return 1 if state_failure else 0
 
