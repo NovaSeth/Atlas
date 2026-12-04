@@ -559,10 +559,97 @@ def _data_words(pairs, words, pi, prog, seg, cwd, data_seg, latent):
     return data_seg, text_only
 
 
-def _program_source(words, text_only, cwd, depth, latent, exempt_ok):
-    for idx, w in enumerate(words):
+# D-AM-6: only the program that runs is matched against PROGRAM_SOURCES, never its data arguments.
+# Shell keywords may precede it (`if curl x; then`); they are skipped to find the program.
+SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{", "(", "time"})
+
+# Programs that run one of their arguments as a command: those arguments stay candidates (as before D-AM-6),
+# otherwise `find . -exec curl ...` or `ssh host journalctl` would stop tainting.
+ARG_EXEC_PROGRAMS = frozenset(
+    {
+        "find",
+        "watch",
+        "ssh",
+        "setsid",
+        "flock",
+        "su",
+        "runuser",
+        "script",
+        "chroot",
+        "docker",
+        "podman",
+        "kubectl",
+        "parallel",
+        "busybox",
+        "strace",
+        "ltrace",
+        "setpriv",
+        "unshare",
+        "nsenter",
+        "chrt",
+        "taskset",
+        "systemd-run",
+        "sg",
+        "eval",
+        "builtin",
+        "coproc",
+        "at",
+        "batch",
+        "screen",
+        "tmux",
+    }
+)
+
+# Programs with a file-list option (their data comes from files the gate never sees).
+FILES_FROM_PROGRAMS = frozenset(
+    {
+        "tar",
+        "rsync",
+        "cpio",
+        "du",
+        "sort",
+        "wc",
+        "md5sum",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
+        "b2sum",
+        "cksum",
+    }
+)
+
+
+def _files_from_opt(arg, prog):
+    """--files-from / --files0-from (or an abbreviation of 5+ letters) and tar's -T; never `--file`."""
+    if arg.startswith("--"):
+        name = arg[2:].split("=", 1)[0]
+        return len(name) >= 5 and long_opt(arg, ("files0-from", "files-from"))
+    return prog == "tar" and short_cluster(arg, "T")
+
+
+def _candidate_indexes(words, pi, prog):
+    """Indexes of words that can be the program run: the effective program (after keywords and wrappers) and,
+    for programs that run an argument, every later word."""
+    if pi is None:
+        return []
+    while prog in SHELL_KEYWORDS:
+        k, prog = effective_program(words[pi + 1 :])
+        if k is None:
+            return []
+        pi += 1 + k
+    out = [pi]
+    if prog in ARG_EXEC_PROGRAMS:
+        out += range(pi + 1, len(words))
+    return out
+
+
+def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, prog=None):
+    for idx in _candidate_indexes(words, pi, prog):
         if idx in text_only:
             continue
+        w = words[idx]
         b = os.path.basename(w)
         if b in PROGRAM_SOURCES:
             return PROGRAM_SOURCES[b]
@@ -578,13 +665,13 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok):
                 src = _classify(words[k + 1], cwd, depth + 1, latent, exempt_ok)
                 if src:
                     return src
-        if b == "xargs" or long_opt(w, ("files0-from", "files-from")):
+        if b == "xargs" or (b in FILES_FROM_PROGRAMS and any(_files_from_opt(a, b) for a in words[idx + 1 :])):
             return "indirect-input"  # the files read are named by data the gate never sees
     return None
 
 
 def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok):
-    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok)
+    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi, prog)
     if src:
         return src
     exempt = prog in PATH_EXEMPT_PROGRAMS
