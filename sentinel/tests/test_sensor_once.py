@@ -304,7 +304,7 @@ class Once(unittest.TestCase):
     def test_9_mark_advances_to_what_the_run_consumed_and_outlives_the_seen_ttl(self):
         self.first_run_with("one")
         bus_file = self.atlas / "events.jsonl"
-        off, ino = (self.state / "sensor-bus-mark").read_text().split()
+        off, ino = (self.state / "sensor-bus-mark").read_text().split()[:2]
         self.assertEqual((int(off), int(ino)), (bus_file.stat().st_size, bus_file.stat().st_ino))
         seen = self.state / "sensor-seen"
         aged = [(int(ln.split(" ", 1)[0]) - 7200, ln.split(" ", 1)[1]) for ln in seen.read_text().splitlines()]
@@ -338,7 +338,6 @@ class Once(unittest.TestCase):
         self.assertNotIn("\u200b", line)
         self.assertIn("ESCALATION REPORTS: 2026-01-01T00:00:00 FAIL ab cd", line)
         self.assertEqual(len(line.split("ESCALATION REPORTS: ", 1)[1]), 300)
-
 
     def test_12_sentinel_env_cannot_name_the_state_directory_or_other_paths(self):
         evil = self.d / "evil"

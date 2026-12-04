@@ -125,10 +125,10 @@ if [ -n "${SENTINEL_BUS_CMD:-}" ] || [ -f "$REPO_ROOT/sentinel/bus.py" ]; then
             printf '%s %s\n' "$(date +%s)" "$fp" >> "$SEEN"
         done
     }
-    # Sets start_off/start_ino from the mark file ("offset inode"); empty when there is none or it is damaged.
+    # Sets start_off/start_ino from the mark file ("offset inode [size]"); empty when there is none or it is damaged.
     load_mark() {
         start_off=""; start_ino=""
-        if [ -n "$MARKF" ] && [ -r "$MARKF" ]; then read -r start_off start_ino < "$MARKF" || true; fi
+        if [ -n "$MARKF" ] && [ -r "$MARKF" ]; then read -r start_off start_ino _ < "$MARKF" || true; fi
         case "$start_off$start_ino" in *[!0-9]*) start_off=""; start_ino="" ;; esac
         [ -n "$start_ino" ] || start_off=""
     }

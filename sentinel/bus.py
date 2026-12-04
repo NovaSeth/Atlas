@@ -13,6 +13,7 @@ Every path is overridable by env (tests never touch production):
 import argparse
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -113,6 +114,9 @@ def sanitize_fp(text):
     return text
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def validate(ev):
     """Return a list of problems (empty = valid)."""
     if not isinstance(ev, dict):
@@ -128,6 +132,8 @@ def validate(ev):
     fp = ev.get("fingerprint")
     if isinstance(fp, str) and any(p.search(fp) for p in _TS_PATTERNS):
         errs.append("fingerprint contains a timestamp-looking fragment")
+    if isinstance(fp, str) and _CONTROL.search(fp):  # a trusted sensor's fingerprint is a seen-file key (one line)
+        errs.append("fingerprint contains a control character")
     if "evidence" in ev and not isinstance(ev["evidence"], dict):
         errs.append("evidence must be an object")
     # The optional sentence for the human is `message`. Its old name `message_pl` is still accepted
@@ -650,9 +656,32 @@ class SharedWakeBudget:
         return self.roll() is not None
 
 
+def _nofollow_append(path):
+    """Text file opened for append that is never a symlink (ELOOP = OSError): a state file path must not lead elsewhere."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "a")
+
+
+def _write_mark(mark_file, text):
+    """Write the mark through a fresh O_EXCL temp file and rename it over the mark (a symlink there is replaced,
+    never written through; a planted temp name is removed first)."""
+    tmp = "%s.tmp" % mark_file
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    if os.path.islink(mark_file):
+        os.unlink(tmp)
+        raise OSError("mark file is a symlink")
+    os.replace(tmp, mark_file)
+
+
 class _SensorState:
     """The follower's files for the `--once` sensor (D-AM-7): `--seen-file` ("<epoch> <display key>" lines) and
-    `--mark-file` ("<offset> <inode>" of the bus position handled). A write that fails is said once on stdout and
+    `--mark-file` ("<offset> <inode> <size>" of the bus position handled; 2 fields from an older mark are read). A write that fails is said once on stdout and
     the run goes on in memory (D-KR-30)."""
 
     def __init__(self, seen_file, mark_file):
@@ -660,6 +689,7 @@ class _SensorState:
         self.failed = False
         self.pending = None  # (offset, inode) not yet saved
         self.saved_at = 0.0
+        self.bus = None  # the live bus file, for the size recorded in the mark
 
     def _fail(self, e):
         if not self.failed:
@@ -690,20 +720,43 @@ class _SensorState:
         if not self.seen_file:
             return
         try:
-            with open(self.seen_file, "a") as s:
+            with _nofollow_append(self.seen_file) as s:
                 s.write("%d %s\n" % (now, key))
         except OSError as e:
             self._fail(e)
 
-    def start_offset(self, path):
-        """The marked offset when the mark names the live file (so events between the sensor's replay and this
-        start are read, not skipped; the seen file absorbs the overlap), else None = from the end."""
+    def _read_mark(self):
+        """(offset, inode, size) from the mark file, or None when there is none or it is damaged."""
         try:
-            off, ino = (int(x) for x in open(self.mark_file).read().split())
-            st = os.stat(path)
+            f = [int(x) for x in open(self.mark_file).read().split()]
         except (OSError, ValueError, TypeError):
             return None
-        return off if st.st_ino == ino and 0 <= off <= st.st_size else None
+        if len(f) not in (2, 3) or min(f) < 0:
+            return None
+        return (f[0], f[1], f[2] if len(f) == 3 else f[0])
+
+    def start_offset(self, path):
+        """Where the follower starts in the live file `path`: the marked offset when the mark names this file (so
+        events between the sensor's replay and this start are read, not skipped; the seen file absorbs the overlap);
+        0 when the mark names another file (a rotation: the live file is new, all of it is unread, S-F3: also a
+        same-inode file that is smaller than the mark saw); None when there is no usable mark or no live file."""
+        mark = self._read_mark()
+        if mark is None:
+            return None
+        off, ino, size = mark
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return off if st.st_ino == ino and st.st_size >= max(off, size) else 0
+
+    def backlog(self, path):
+        """[(file, offset)] of the rotated generations holding bus lines the mark has not seen (the marked
+        generation from its offset, then every newer one), for a live file that is not the marked one."""
+        mark = self._read_mark()
+        if mark is None or self.start_offset(path) != 0:
+            return []
+        return [(f, o) for f, o in _replay_sources(path, mark[0], mark[1])[0] if str(f) != str(path)]
 
     def advance(self, offset, inode):
         self.pending = (offset, inode)
@@ -715,11 +768,12 @@ class _SensorState:
             return
         off, ino = self.pending
         self.pending, self.saved_at = None, time.monotonic()
-        tmp = "%s.tmp" % self.mark_file
+        size = off
         try:
-            with open(tmp, "w") as f:
-                f.write("%d %d\n" % (off, ino))
-            os.replace(tmp, self.mark_file)
+            st = os.stat(self.bus) if self.bus else None
+            if st is not None and st.st_ino == ino:
+                size = max(off, st.st_size)
+            _write_mark(self.mark_file, "%d %d %d\n" % (off, ino, size))
         except OSError as e:
             self._fail(e)
 
@@ -733,17 +787,40 @@ class _Dedup:
         self.ttl, self.redact, self.state = ttl, redact, state
         self.last = state.load_keys(ttl) if state else {}  # key -> time last printed
 
-    def fresh(self, ev):
+    def _key(self, ev):
+        return display_key(ev, self.redact) if self.state else ev["fingerprint"]
+
+    def is_dup(self, ev):
+        """True when the key was recorded less than `ttl` ago. Records nothing."""
         now = time.time() if self.state else time.monotonic()
-        key = display_key(ev, self.redact) if self.state else ev["fingerprint"]
-        if key in self.last and now - self.last[key] < self.ttl:
-            return False
+        key = self._key(ev)
+        return key in self.last and now - self.last[key] < self.ttl
+
+    def record(self, ev):
+        """Remember the key (the seen file first, when there is one). Called for an event about to be printed."""
+        now = time.time() if self.state else time.monotonic()
+        key = self._key(ev)
         self.last[key] = now
         if self.state:
             self.state.record(key, now)
         if len(self.last) > 5000:  # bounded memory: drop expired entries
             self.last = {k: v for k, v in self.last.items() if now - v < self.ttl}
+
+    def fresh(self, ev):
+        """is_dup + record in one step (no budget between the two)."""
+        if self.is_dup(ev):
+            return False
+        self.record(ev)
         return True
+
+
+def _backlog_events(sources):
+    """Parsed events of the rotated generations the follower's mark had not seen (see _SensorState.backlog)."""
+    for fpath, off in sources:
+        for ln in _complete_lines(fpath, off):
+            ev = _parse(ln)
+            if ev:
+                yield ev
 
 
 def cmd_follow(args):
@@ -752,7 +829,11 @@ def cmd_follow(args):
     limiter = SharedWakeBudget(limit, wake_state_dir(bus_path())) if limit > 0 else None
     state = _SensorState(args.seen_file, args.mark_file) if args.seen_file or args.mark_file else None
     dedup = _Dedup(args.dedup_seconds, args.redact_untrusted, state)
-    start = state.start_offset(bus_path()) if state and args.mark_file and args.from_end else None
+    start, backlog = None, []
+    if state:
+        state.bus = bus_path()
+    if state and args.mark_file and args.from_end:
+        start, backlog = state.start_offset(state.bus), state.backlog(state.bus)
 
     def on_idle():
         rolled = limiter.roll() if limiter else None
@@ -773,12 +854,14 @@ def cmd_follow(args):
             )
 
     pos = state.advance if state and args.mark_file else None
-    for ev in follow_events(from_end=args.from_end, on_idle=on_idle, on_pos=pos, start=start):
-        if validate(ev) or SEVERITIES.index(ev["severity"]) < floor or not dedup.fresh(ev):
+    live = follow_events(from_end=args.from_end, on_idle=on_idle, on_pos=pos, start=start)
+    for ev in itertools.chain(_backlog_events(backlog), live):
+        if validate(ev) or SEVERITIES.index(ev["severity"]) < floor or dedup.is_dup(ev):
             continue
         if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
             on_idle()  # a state problem found by this admit is said at once
-            continue
+            continue  # not recorded: a later event of the same key may still be shown
+        dedup.record(ev)  # BEFORE the line is printed (D-AM-7)
         on_idle()
         print(format_line(ev, args.redact_untrusted), flush=True)
     return 0
@@ -865,7 +948,7 @@ def _replay_event(ev, args, done, limiter):
     done[key] = now
     failure = ""
     try:
-        with open(args.seen_file, "a") as s:
+        with _nofollow_append(args.seen_file) as s:
             s.write("%d %s\n" % (now, key))
     except OSError as e:
         failure = type(e).__name__

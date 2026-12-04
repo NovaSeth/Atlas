@@ -6,8 +6,9 @@
 #                                SENTINEL_ATLAS, and systemd's EnvironmentFile= gives the same result)
 #   atlas_load_env_restricted <state dir>
 #                                the same for a process that runs as another user than the file's owner (the session
-#                                sensor, D-AM-8): only SENTINEL_[A-Z0-9_]+ names, never one ending in _CMD, so the
-#                                file cannot name a program to run or inject LD_PRELOAD, PYTHONPATH, BASH_ENV, PATH
+#                                sensor, D-AM-8): an explicit allowlist of value-only settings (SENTINEL_LANG,
+#                                _WAKE_MAX_PER_HOUR, _INTERVAL, _ONCE_SETTLE, _FOLLOW_RETRY); no path, command or file
+#                                variable, so the file cannot name a program, a state directory or a file to write
 #   i18n_load                    load the message catalog for SENTINEL_LANG (en default) into I18N
 #   t <key> [name=value ...]     print the message <key> with {name} placeholders filled in
 #   atlas_clean <limit>          filter stdin as untrusted text (printable ASCII, at most <limit> chars)
@@ -27,8 +28,8 @@ _atlas_read_env() {
         [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
         k=${BASH_REMATCH[2]}
         v=${BASH_REMATCH[3]}
-        # D-AM-8: operator-side readers take settings only, never code paths or loader variables
-        if [ "$2" = 1 ]; then [[ $k =~ ^SENTINEL_[A-Z0-9_]+$ && $k != *_CMD ]] || continue; fi
+        # D-AM-8: operator-side readers take an allowlist of value settings, never paths, commands or loader variables
+        if [ "$2" = 1 ]; then [[ $k =~ ^SENTINEL_(LANG|WAKE_MAX_PER_HOUR|INTERVAL|ONCE_SETTLE|FOLLOW_RETRY)$ ]] || continue; fi
         if [[ $v =~ ^\"(.*)\"$ ]] || [[ $v =~ ^\'(.*)\'$ ]]; then v=${BASH_REMATCH[1]}; fi
         [ -n "${!k+x}" ] && continue      # the environment wins
         export "$k=$v"
