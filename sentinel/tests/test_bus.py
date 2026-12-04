@@ -258,5 +258,160 @@ class ReplayRotation(BusBase):
         self.assertEqual(mark.read_text().split(), [str(path.stat().st_size), str(path.stat().st_ino)])
 
 
+class FollowerState(BusBase):
+    """T-AM-3 fix round 1: C-F1, C-F2, S-F1 (O_NOFOLLOW), S-F3, S-F4."""
+
+    def run_follow(self, *args, seconds=2.0, **envover):
+        env = dict(self.env, SENTINEL_STATE_DIR=str(self.d / "state"), SENTINEL_WAKE_MAX_PER_HOUR="0")
+        env.update(envover)
+        p = subprocess.Popen([sys.executable, str(BUS_PY), "follow", *args], env=env, stdout=subprocess.PIPE, text=True)
+        time.sleep(seconds)
+        p.kill()
+        out = p.stdout.read()
+        p.wait()
+        return out.splitlines()
+
+    def ev(self, name, **over):
+        bus.emit(make_event(sensor="atlas.patrol", what="thing %s" % name, fingerprint="t:%s" % name, **over))
+
+    def mark_now(self, name="mark"):
+        path = self.d / "events.jsonl"
+        m = self.d / name
+        m.write_text("%d %d\n" % (path.stat().st_size, path.stat().st_ino))
+        return m
+
+    def test_c_f1_rotation_between_replay_and_follower_start_loses_nothing(self):
+        self.ev("A")
+        mark = self.mark_now()
+        self.ev("X")  # written to the marked generation after the mark
+        os.rename(self.d / "events.jsonl", self.d / "events.jsonl.1")
+        self.ev("B")  # the new live file
+        out = self.run_follow("--from-end", "--seen-file", str(self.d / "seen"), "--mark-file", str(mark))
+        self.assertEqual(len(out), 2, out)
+        self.assertIn("thing X", out[0])
+        self.assertIn("thing B", out[1])
+
+    def test_c_f1_rotation_with_nothing_unread_in_the_old_generation_still_reads_the_new_file(self):
+        self.ev("A")
+        mark = self.mark_now()
+        os.rename(self.d / "events.jsonl", self.d / "events.jsonl.1")
+        self.ev("B")
+        out = self.run_follow("--from-end", "--seen-file", str(self.d / "seen"), "--mark-file", str(mark))
+        self.assertEqual(len(out), 1, out)
+        self.assertIn("thing B", out[0])
+
+    def test_c_f1_start_offset_is_0_for_a_new_live_file(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = self.d / "mark"
+        mark.write_text("100 %d\n" % (path.stat().st_ino + 1))
+        st = bus._SensorState(None, str(mark))
+        self.assertEqual(st.start_offset(path), 0)
+
+    def test_c_f2_a_budget_dropped_alert_does_not_suppress_a_later_critical(self):
+        self.ev("same")
+        self.ev("same2")
+        self.ev("same2", severity="critical")
+        out = self.run_follow(
+            "--seen-file", str(self.d / "seen"), "--max-per-hour", "1", "--dedup-seconds", "3600", seconds=2.5
+        )
+        shown = [ln for ln in out if "thing" in ln]
+        self.assertEqual(len(shown), 2, out)
+        self.assertIn("thing same ", shown[0] + " ")
+        self.assertIn("CRITICAL", shown[1])
+        seen = (self.d / "seen").read_text().splitlines()
+        self.assertEqual(len(seen), 2, seen)
+
+    def test_c_f2_dedup_records_only_what_is_recorded_explicitly(self):
+        d = bus._Dedup(3600, False)
+        e = {"fingerprint": "same"}
+        self.assertFalse(d.is_dup(e))
+        self.assertFalse(d.is_dup(e))  # checking alone records nothing
+        d.record(e)
+        self.assertTrue(d.is_dup(e))
+
+    def test_s_f4_fingerprint_with_control_characters_is_invalid(self):
+        for fp in ("a\nb", "a\rb", "a\x00b", "a\x1bb"):
+            self.assertTrue(bus.validate(make_event(fingerprint=fp)), repr(fp))
+        self.assertFalse(bus.validate(make_event(fingerprint="ok:fine")))
+
+    def test_s_f4_forged_fingerprint_adds_no_seen_line(self):
+        path = self.d / "events.jsonl"
+        forged = make_event(sensor="atlas.patrol", fingerprint="t:x\nzzz forged")
+        path.write_text(json.dumps(forged) + "\n")
+        seen = self.d / "seen"
+        out = self.run_follow("--seen-file", str(seen))
+        self.assertEqual(out, [])
+        self.assertEqual(seen.read_text() if seen.exists() else "", "")
+
+    def test_s_f3_mark_is_not_trusted_for_a_same_inode_file_that_is_smaller(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = self.d / "mark"
+        size = path.stat().st_size
+        mark.write_text("%d %d %d\n" % (size + 400, path.stat().st_ino, size + 400))
+        st = bus._SensorState(None, str(mark))
+        self.assertEqual(st.start_offset(path), 0)
+
+    def test_s_f3_mark_has_three_fields_and_two_are_still_read(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = self.d / "mark"
+        st = bus._SensorState(None, str(mark))
+        st.bus = path
+        st.advance(path.stat().st_size, path.stat().st_ino)
+        st.flush()
+        self.assertEqual(
+            mark.read_text().split(), [str(path.stat().st_size), str(path.stat().st_ino), str(path.stat().st_size)]
+        )
+        mark.write_text("%d %d\n" % (path.stat().st_size, path.stat().st_ino))
+        self.assertEqual(st.start_offset(path), path.stat().st_size)
+
+    def test_s_f1_symlinked_state_files_are_never_written_through(self):
+        self.ev("A")
+        victim_seen, victim_mark = self.d / "victim-seen", self.d / "victim-mark"
+        victim_seen.write_text("keep seen\n")
+        victim_mark.write_text("keep mark\n")
+        seen, mark = self.d / "seen", self.d / "mark"
+        seen.symlink_to(victim_seen)
+        mark.symlink_to(victim_mark)
+        out = self.run_follow("--seen-file", str(seen), "--mark-file", str(mark))
+        self.assertEqual(victim_seen.read_text(), "keep seen\n")
+        self.assertEqual(victim_mark.read_text(), "keep mark\n")
+        notices = [ln for ln in out if "sensor state not saved" in ln]
+        self.assertEqual(len(notices), 1, out)
+
+    def test_s_f1_replay_does_not_append_through_a_symlinked_seen_file(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        victim = self.d / "victim"
+        victim.write_text("keep\n")
+        seen = self.d / "seen"
+        seen.symlink_to(victim)
+        env = dict(self.env, SENTINEL_STATE_DIR=str(self.d / "state"), SENTINEL_WAKE_MAX_PER_HOUR="0")
+        r = subprocess.run(
+            [sys.executable, str(BUS_PY), "replay", str(path), "0", str(path.stat().st_ino), str(seen)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(victim.read_text(), "keep\n")
+        self.assertIn("replay state not saved", r.stdout)
+
+    def test_s_f1_a_planted_mark_temp_file_symlink_is_not_followed(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        victim = self.d / "victim"
+        victim.write_text("keep\n")
+        mark = self.d / "mark"
+        (self.d / "mark.tmp").symlink_to(victim)
+        st = bus._SensorState(None, str(mark))
+        st.bus = path
+        st.advance(1, path.stat().st_ino)
+        st.flush()
+        self.assertEqual(victim.read_text(), "keep\n")
+
+
 if __name__ == "__main__":
     unittest.main()
