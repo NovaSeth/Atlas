@@ -536,10 +536,13 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
     # S-F3 (D-AM-12): the name-argument exemption needs ONE simple command with no code-running construct
     simple = len(seg_list) == 1 and not _code_runs_in(cmd) and "\n" not in cmd
     for seg, sep in seg_list:
-        pairs = _seg_words(seg)[:WORDS_PER_SEGMENT_MAX]
+        all_pairs = _seg_words(seg)
+        pairs = all_pairs[:WORDS_PER_SEGMENT_MAX]
         wobjs = [w for w, _ in pairs]
         if not wobjs:
             continue
+        # D-AM-14: the exemption needs every word literal (single quotes are data) and none cut off by the limit
+        plain = simple and len(all_pairs) <= WORDS_PER_SEGMENT_MAX and all(_plain_word(w) for w in wobjs)
         words = [w.text() for w in wobjs]
         pi, prog = effective_program(words)
         data_seg = _is_data_segment(
@@ -558,7 +561,7 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
                             return src
         if prog == "untrusted-export":
             continue
-        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, simple)
+        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, plain)
         if src:
             return src
     return None
@@ -588,54 +591,97 @@ def _data_words(pairs, words, pi, prog, seg, cwd, data_seg, latent):
 # Shell keywords may precede it (`if curl x; then`); they are skipped to find the program.
 SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{", "(", "time"})
 
-# Name-argument programs: their arguments are names or paths (paths are classified by the path rules).
-NAME_ARG_PROGRAMS = frozenset(
-    {
-        "dpkg",
-        "dpkg-query",
-        "apt",
-        "apt-get",
-        "apt-cache",
-        "apt-mark",
-        "which",
-        "type",
-        "whatis",
-        "whereis",
-        "apropos",
-        "grep",
-        "egrep",
-        "fgrep",
-        "ls",
-        "stat",
-        "file",
-        "md5sum",
-        "sha1sum",
-        "sha256sum",
-        "sha512sum",
-        "cat",
-        "head",
-        "tail",
-        "wc",
-    }
-)
-NAME_ARG_SUBCOMMANDS = {
-    "systemctl": frozenset({"status", "show", "is-active", "is-failed", "cat"}),
+# Name-argument programs (D-AM-14): name -> (data-only subcommands or None, data-only options or ALL). The exemption
+# holds only when the first non-option word is a listed subcommand and EVERY option word is listed: an unlisted option
+# (`dpkg --pre-invoke CMD`, `apt -o Key=CMD`) can run a program, so then every word is scanned. apt-get and apt-mark
+# are not listed (no read-only form worth the risk). The remaining arguments are names or paths (path rules apply).
+ALL = "ALL"  # every option of the program takes data only
+_DATA_FILES = (None, ALL)
+_WHATIS = (None, frozenset("-b -m -s -u -B -M -S -f -l".split()))
+NAME_ARG_TABLE = {
+    "dpkg": (
+        None,
+        frozenset(
+            "-s --status -l --list -L --listfiles -S --search -p --print-avail -I --info -c --contents -V --verify".split()
+        ),
+    ),
+    "dpkg-query": (
+        None,
+        frozenset(
+            "-W --show -l --list -s --status -L --listfiles -S --search -f --showformat -p --print-avail".split()
+        ),
+    ),
+    "apt": (
+        frozenset("list show policy search depends rdepends".split()),
+        frozenset("--installed --upgradable --all-versions -a --names-only -n".split()),
+    ),
+    "apt-cache": (
+        frozenset("policy show search madison showpkg depends rdepends pkgnames".split()),
+        frozenset("--names-only -n --full -f".split()),
+    ),
+    "which": (None, frozenset({"-a", "-s", "--skip-alias"})),
+    "type": (None, frozenset({"-a", "-t", "-p", "-P"})),
+    "whatis": _WHATIS,
+    "whereis": _WHATIS,
+    "apropos": _WHATIS,
+    "systemctl": (
+        frozenset("status show is-active is-failed cat list-units list-timers list-unit-files".split()),
+        frozenset("--no-pager --lines -n --value -p --property --all -a --type -t --state --full -l".split()),
+    ),
+    **dict.fromkeys(
+        "grep egrep fgrep ls stat file md5sum sha1sum sha256sum sha512sum cat head tail wc".split(), _DATA_FILES
+    ),
 }
 
 
-def _plain_word(w):
-    """A word that cannot run code or name a program: no expansion, substitution, redirection or separator."""
-    return not any(c in w for c in "$`(<>|;&\n")
-
-
-def _name_arg_program(prog, args):
-    if prog in NAME_ARG_PROGRAMS:
+def _option_ok(word, opts):
+    """`--long[=value]` must be listed exactly (no abbreviation: `--stat` could mean `--status-logger`); `-abc` must
+    list each letter, so an attached value (`-n0`, `-pX`) is not parsed and fails closed."""
+    if opts is ALL or word in ("-", "--"):
         return True
-    subs = NAME_ARG_SUBCOMMANDS.get(prog)
-    if subs is None:
+    if word.startswith("--"):
+        return word.split("=", 1)[0] in opts
+    return all("-" + ch in opts for ch in word[1:])
+
+
+def name_arg_exempt(prog, args):
+    """True when `prog args` only reads names (D-AM-14: data-only options, data-only subcommand)."""
+    entry = NAME_ARG_TABLE.get(prog)
+    if entry is None:
         return False
-    first = next((a for a in args if not a.startswith("-")), None)
-    return first in subs
+    subs, opts = entry
+    if not all(_option_ok(a, opts) for a in args if a.startswith("-")):
+        return False
+    return subs is None or next((a for a in args if not a.startswith("-")), None) in subs
+
+
+def _plain_word(wobj):
+    """A word that cannot run code or name a program: no expansion, substitution, redirection or separator outside
+    single quotes (single-quoted text reaches the program as a literal: `dpkg-query -f '${Version}'`)."""
+    return not wobj.expands and wobj.heredoc is None and not any(c in wobj.raw_unquoted() for c in "$`(<>|;&\n")
+
+
+# D-AM-14: option values dpkg and apt run as a command line (`sh -c`): each is classified as a command of its own.
+# dpkg matches long options exactly; apt's `-o`/`--option` takes `Key=Value` (any key: fails closed).
+DPKG_COMMAND_OPTS = frozenset({"--pre-invoke", "--post-invoke", "--status-logger"})
+APT_PROGRAMS = frozenset({"apt", "apt-get", "apt-cache", "apt-mark", "aptitude"})
+
+
+def command_option_values(prog, args):
+    """`dpkg --pre-invoke CMD`, `--post-invoke=CMD`, `--status-logger CMD`; apt `-o Key=CMD`, `-oKey=CMD`,
+    `--option Key=CMD`, `--option=Key=CMD`."""
+    out = []
+    for i, a in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        name, eq, val = a.partition("=")
+        if prog == "dpkg" and name in DPKG_COMMAND_OPTS:
+            out.append(val if eq else nxt)
+        elif prog in APT_PROGRAMS and long_opt(a, ("option",)):
+            out.append((val if eq else nxt).partition("=")[2])
+        elif prog in APT_PROGRAMS and short_cluster(a, "o"):
+            rest = a[a.index("o", 1) + 1 :]
+            out.append((rest or nxt).partition("=")[2])
+    return [v for v in out if v]
 
 
 # Programs with a file-list option (their data comes from files the gate never sees).
@@ -677,8 +723,7 @@ def _candidate_indexes(words, pi, prog, simple=False):
         if k is None:
             return []
         pi += 1 + k
-    args = words[pi + 1 :]
-    if simple and prog not in ("eval", "exec") and _name_arg_program(prog, args) and all(_plain_word(a) for a in args):
+    if simple and name_arg_exempt(prog, words[pi + 1 :]):
         return [pi]
     return list(range(len(words)))
 
@@ -740,6 +785,11 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, pr
                     src = _classify(w, cwd, depth + 1, latent, exempt_ok)
                     if src:
                         return src
+        if depth < 3:  # D-AM-14: dpkg/apt hook options run their value as a command line
+            for w in command_option_values(b, words[idx + 1 :]):
+                src = _classify(w, cwd, depth + 1, latent, exempt_ok)
+                if src:
+                    return src
         if b in SHELLS and depth < 3:
             cmd = _shell_command_string(words[idx + 1 :])
             if cmd is not None:
