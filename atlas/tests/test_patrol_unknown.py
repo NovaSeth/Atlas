@@ -187,6 +187,19 @@ class TestPatrolSectionProtocol(TmpCase):
         self.assertNotEqual(before[-1]["fingerprint"], after[-1]["fingerprint"])
         self.assertNotRegex(after[-1]["fingerprint"], r"\d{4}-\d\d-\d\d")
 
+    def test_event_evidence_carries_finding_and_reason_text_not_only_digests(self):
+        # D-AM-10: digests stay in the fingerprint, the cleaned text goes into the evidence
+        self.probes(with_502=True)
+        patrol(self.d, **self.env)
+        ev = events(self.log)[-1]["evidence"]
+        self.assertIn("c.example.org: unexpected status 502", ev["findings"])
+        self.assertIn("TLS handshake failed", ev["reasons"])
+        self.assertLessEqual(len(ev["reasons"]), 300)
+        self.assertLessEqual(len(ev["findings"]), 600)
+        self.assertIn("502", ev["body"])
+        self.assertIn("TLS handshake failed", ev["body"])
+        self.assertNotRegex(ev["body"], r"stderr:[0-9a-f]{12}")
+
     def test_changed_reason_text_is_a_new_event_and_same_text_is_not(self):
         self.stub("sensors/http_probes.py", "import sys\nprint('reason A', file=sys.stderr)\nsys.exit(2)\n")
         patrol(self.d, **self.env)
