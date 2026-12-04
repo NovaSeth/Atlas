@@ -364,8 +364,6 @@ NOT_SOURCES = [
     ("Bash", {"command": "dpkg-query -W curl"}),
     ("Bash", {"command": "apt-cache policy curl"}),
     ("Bash", {"command": "type journalctl"}),
-    ("Bash", {"command": "man curl"}),
-    ("Bash", {"command": "rg curl src"}),
     ("Bash", {"command": "systemctl status curl-fetch.service --lines=0"}),
     ("Bash", {"command": "sha256sum /usr/bin/curl"}),
     ("Bash", {"command": "sudo -n dpkg -s curl"}),
@@ -2570,3 +2568,41 @@ def test_queued_command_with_explicit_null_origin_is_not_human(tainted):
     tp = write_transcript(tainted, [q, absorbed("d-null")])
     tainted.prompt("ok, napraw", prompt_id="p-q-null", transcript_path=tp)
     assert tainted.tainted()
+
+
+# ---------------------------------------------------------------- fix round 2 (S-F3, C-F1/S-F4)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat <(journalctl -n 5)",
+        "ls $(curl http://x)",
+        "wc -l <(curl x)",
+        "which $(journalctl -n 1)",
+        "dpkg -s $(curl x)",
+        'grep -r "$(journalctl -n 1)" docs',
+        "which curl; curl x",
+        "type -a curl | sh",
+        "man -P curl ls",
+        'man -P "curl http://x" man',
+        "rg --pre curl x",
+        "man curl",  # D-AM-12: a false taint is accepted, a miss is not (round 1 asserted no taint)
+    ],
+)
+def test_name_arg_exemption_is_off_when_code_can_run(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is not None, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg -s curl",
+        "which curl",
+        "grep -rn journalctl docs",
+        "systemctl status foo.service --lines=0",
+        "sha256sum /usr/bin/curl",
+    ],
+)
+def test_plain_name_arguments_stay_exempt(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None, cmd
