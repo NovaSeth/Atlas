@@ -532,7 +532,10 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
         or _dests_blocked(toks, cwd)
         or not exempt_ok
     )  # R1, R5
-    for seg, sep in tg_lexer.segments_with_sep(toks):
+    seg_list = list(tg_lexer.segments_with_sep(toks))
+    # S-F3 (D-AM-12): the name-argument exemption needs ONE simple command with no code-running construct
+    simple = len(seg_list) == 1 and not _code_runs_in(cmd) and "\n" not in cmd
+    for seg, sep in seg_list:
         pairs = _seg_words(seg)[:WORDS_PER_SEGMENT_MAX]
         wobjs = [w for w, _ in pairs]
         if not wobjs:
@@ -555,7 +558,7 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
                             return src
         if prog == "untrusted-export":
             continue
-        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok)
+        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, simple)
         if src:
             return src
     return None
@@ -598,29 +601,31 @@ NAME_ARG_PROGRAMS = frozenset(
         "type",
         "whatis",
         "whereis",
-        "man",
         "apropos",
         "grep",
         "egrep",
         "fgrep",
-        "rg",
         "ls",
         "stat",
         "file",
         "md5sum",
+        "sha1sum",
         "sha256sum",
+        "sha512sum",
         "cat",
         "head",
         "tail",
-        "less",
         "wc",
     }
 )
 NAME_ARG_SUBCOMMANDS = {
-    "pip": frozenset({"show"}),
-    "pip3": frozenset({"show"}),
     "systemctl": frozenset({"status", "show", "is-active", "is-failed", "cat"}),
 }
+
+
+def _plain_word(w):
+    """A word that cannot run code or name a program: no expansion, substitution, redirection or separator."""
+    return not any(c in w for c in "$`(<>|;&\n")
 
 
 def _name_arg_program(prog, args):
@@ -662,7 +667,7 @@ def _files_from_opt(arg, prog):
     return prog == "tar" and short_cluster(arg, "T")
 
 
-def _candidate_indexes(words, pi, prog):
+def _candidate_indexes(words, pi, prog, simple=False):
     """Indexes of words that can be the program run: all of them, except for a name-argument program,
     where only the program itself is matched."""
     if pi is None:
@@ -672,14 +677,17 @@ def _candidate_indexes(words, pi, prog):
         if k is None:
             return []
         pi += 1 + k
-    if _name_arg_program(prog, words[pi + 1 :]):
+    args = words[pi + 1 :]
+    if simple and prog not in ("eval", "exec") and _name_arg_program(prog, args) and all(_plain_word(a) for a in args):
         return [pi]
     return list(range(len(words)))
 
 
 # D-AM-12: programs that run a command given as ONE word (`script -c 'curl x'`, `su -c`, `ssh host 'cmd'`):
 # every later word with a blank in it is classified as a command line of its own.
-RUN_STRING_PROGRAMS = frozenset({"script", "su", "runuser", "sg", "watch", "ssh", "eval", "at", "screen", "tmux"})
+RUN_STRING_PROGRAMS = frozenset(
+    {"man", "script", "su", "runuser", "sg", "watch", "ssh", "eval", "at", "screen", "tmux"}
+)
 
 
 def _shell_command_string(rest):
@@ -712,8 +720,8 @@ def _shell_command_string(rest):
     return None
 
 
-def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, prog=None):
-    for idx in _candidate_indexes(words, pi, prog):
+def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, prog=None, simple=False):
+    for idx in _candidate_indexes(words, pi, prog, simple):
         if idx in text_only:
             continue
         w = words[idx]
@@ -743,8 +751,8 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, pr
     return None
 
 
-def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok):
-    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi, prog)
+def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, simple=False):
+    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi, prog, simple)
     if src:
         return src
     exempt = prog in PATH_EXEMPT_PROGRAMS
