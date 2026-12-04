@@ -367,6 +367,57 @@ class FollowerState(BusBase):
         mark.write_text("%d %d\n" % (path.stat().st_size, path.stat().st_ino))
         self.assertEqual(st.start_offset(path), path.stat().st_size)
 
+    def test_c_f1_r2_replay_budget_dropped_alert_does_not_suppress_a_later_critical(self):
+        import io
+        from contextlib import redirect_stdout
+
+        class OneBudget:
+            def __init__(self):
+                self.left = 1
+
+            def admit(self, sensor, critical):
+                if critical:
+                    return True
+                self.left -= 1
+                return self.left >= 0
+
+        args = type("A", (), {"redact_untrusted": False, "seen_file": str(self.d / "seen")})()
+        done, lim, buf = {}, OneBudget(), io.StringIO()
+
+        def ev(name, sev):
+            return make_event(sensor="atlas.patrol", severity=sev, what="thing %s" % name, fingerprint="t:%s" % name)
+
+        with redirect_stdout(buf):
+            bus._replay_event(ev("same", "alert"), args, done, lim)
+            bus._replay_event(ev("same2", "alert"), args, done, lim)  # budget exhausted: dropped, not recorded
+            bus._replay_event(ev("same2", "critical"), args, done, lim)
+        out = buf.getvalue().splitlines()
+        self.assertEqual(len(out), 2, out)
+        self.assertIn("CRITICAL", out[1])
+        self.assertEqual(len((self.d / "seen").read_text().splitlines()), 2)
+
+    def test_c_f2_r2_mark_with_a_first_line_hash_detects_a_reused_inode(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = self.d / "mark"
+        st = bus._SensorState(None, str(mark))
+        st.bus = path
+        size = path.stat().st_size
+        st.advance(size, path.stat().st_ino)
+        st.flush()
+        fields = mark.read_text().split()
+        self.assertEqual(len(fields), 4, fields)
+        self.assertEqual(len(fields[3]), 16)
+        self.assertEqual(st.start_offset(path), size)  # same file, same first line
+        # same inode, larger file, another first line: a new file in a reused inode
+        ino = path.stat().st_ino
+        with open(path, "r+b") as f:
+            f.write(b"X" * 5)  # the first line now differs; the inode is the same
+            f.seek(0, 2)
+            f.write(b"y" * 300)
+        self.assertEqual(os.stat(path).st_ino, ino)
+        self.assertEqual(st.start_offset(path), 0)
+
     def test_s_f1_symlinked_state_files_are_never_written_through(self):
         self.ev("A")
         victim_seen, victim_mark = self.d / "victim-seen", self.d / "victim-mark"
