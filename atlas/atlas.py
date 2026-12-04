@@ -37,7 +37,7 @@ CODE_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, CODE_DIR)
 import envfile  # noqa: E402
 
-from i18n import t  # noqa: E402
+from i18n import crash_guard, t  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(CODE_DIR), "sentinel"))
 import bus  # noqa: E402
@@ -279,10 +279,21 @@ def key_fingerprints(ak, errors=None):
 
 def accounts(errors=None):
     users = {}
-    with open(PASSWD) as f:
-        lines = f.read().splitlines()
-    for line in lines:
-        n, _, uid, gid, _, home, shell = line.strip().split(":")
+    try:
+        with open(PASSWD) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        record(errors, "accounts", t("atlas.passwd_unreadable", path=PASSWD, error=e))
+        return users
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue  # glibc ignores blank lines, so do we
+        fields = line.strip().split(":")
+        # D-AM-10: a malformed line is a failed measurement of this collector, never a crash
+        if len(fields) != 7 or not fields[2].isdigit():
+            record(errors, "accounts", t("atlas.passwd_malformed", path=PASSWD, line=number))
+            continue
+        n, _, uid, gid, _, home, shell = fields
         if shell.endswith(("nologin", "false", "sync")):
             continue
         keys = key_fingerprints(os.path.join(home, ".ssh/authorized_keys"), errors)
@@ -295,8 +306,9 @@ def sudoers(errors=None):
     h0 = measure("sudoers", "sudo sha256sum /etc/sudoers", errors=errors)
     if h0:
         res["/etc/sudoers"] = h0.split()[0][:SHA_PREFIX]
-    out = measure("sudoers", "sudo ls /etc/sudoers.d", errors=errors) or ""
-    for f in out.split():
+    # D-AM-10: one file name per line (a name may contain a space); `ls -1` is allowed by the sample sudoers
+    out = measure("sudoers", "sudo ls -1 /etc/sudoers.d", errors=errors) or ""
+    for f in out.splitlines():
         path = f"/etc/sudoers.d/{f}"
         h = measure("sudoers", f"sudo sha256sum {shlex.quote(path)}", errors=errors)
         if h:
@@ -679,6 +691,11 @@ def sensitive_files(errors=None):
     return res
 
 
+# D-AM-10: "Succeeded." is gone since systemd 248, "Finished" is logged for oneshot units only, and a simple
+# or exec unit logs "Deactivated successfully." on every later run
+SILENT_MARKERS = "Failed with result|Succeeded|Finished|Deactivated successfully"
+
+
 def silent_failures_checked():
     """Returns (failures, unknown). Timer-launched services that ended with an error in their latest run.
 
@@ -711,7 +728,7 @@ def silent_failures_checked():
         if rc != 0:
             unknown[u] = f"journalctl rc={rc} {jerr or jout}"[:CERT_ERROR_LIMIT]
             continue
-        lines = [ln for ln in jout.splitlines() if re.search("Failed with result|Succeeded|Finished", ln)]
+        lines = [ln for ln in jout.splitlines() if re.search(SILENT_MARKERS, ln)]
         if not lines:
             continue
         last = lines[-1]
@@ -1192,10 +1209,10 @@ def cmd_show():
 def cmd_check():
     """Snapshot + diff against the baseline: 0 no changes, 1 changes, 2 UNKNOWN (failed measurement, no baseline)."""
     snap = take_snapshot()
-    if snap["vitals"].get("measure_errors"):
+    failed = snap["vitals"].get("measure_errors") or {}
+    if failed:
         # human-facing (lands in ALERT): a failed measurement is UNKNOWN, never an empty inventory
-        print(t("atlas.measure_failed") + "\n" + measure_errors_text(snap["vitals"]["measure_errors"]), file=sys.stderr)
-        return 2
+        print(t("atlas.measure_failed") + "\n" + measure_errors_text(failed), file=sys.stderr)
     if not os.path.exists(BASELINE):
         # never an implicit baseline: whatever state the host is in on the first run would become "normal"
         print(t("atlas.no_baseline"), file=sys.stderr)
@@ -1205,14 +1222,21 @@ def cmd_check():
     except (OSError, ValueError) as e:
         print(t("atlas.current_unreadable", error=e), file=sys.stderr)
         return 2
-    changes = shorten_packages(diff(without_per_login_units(baseline), without_per_login_units(snap)))
-    if not changes:
+    # D-AM-10: an UNKNOWN collector must not hide the drift of the sections that measured cleanly
+    old, new = (without_sections(without_per_login_units(x), failed) for x in (baseline, snap))
+    changes = shorten_packages(diff(old, new))
+    if changes:
+        print(f"ATLAS: {len(changes)} change(s) against baseline:")
+        for c in changes:
+            print("  " + c)
+    elif not failed:
         print("ATLAS OK - no changes")
-        return 0
-    print(f"ATLAS: {len(changes)} change(s) against baseline:")
-    for c in changes:
-        print("  " + c)
-    return 1
+    return 2 if failed else (1 if changes else 0)
+
+
+def without_sections(snap, failed):
+    """A copy of a snapshot without the sections whose collector failed (their value is not a measurement)."""
+    return {k: v for k, v in snap.items() if k not in failed}
 
 
 COMMANDS = {
@@ -1230,7 +1254,8 @@ def main(argv=None):
     os.umask(0o027)  # state files are never group/other-writable, whatever the caller's umask (T-KR-33)
     argv = sys.argv if argv is None else argv
     cmd = argv[1] if len(argv) > 1 else "check"
-    return COMMANDS.get(cmd, COMMANDS["check"])()
+    # D-AM-10: an uncaught exception is UNKNOWN (exit 2), never the "findings" exit 1 of a Python traceback
+    return crash_guard("atlas", lambda: COMMANDS.get(cmd, COMMANDS["check"])())
 
 
 def entry():

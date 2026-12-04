@@ -101,7 +101,7 @@ def table():
     t["sudo test -s /home/ops/.ssh/authorized_keys"] = (1, "", "")
     ok("sudo ssh-keygen -lf /root/.ssh/authorized_keys", "256 SHA256:abc root@box (ED25519)\n")
     ok("sudo sha256sum /etc/sudoers", H)
-    ok("sudo ls /etc/sudoers.d", "README ops\n")
+    ok("sudo ls -1 /etc/sudoers.d", "README ops\n")  # D-AM-10: one name per line
     for f in ("README", "ops"):
         ok("sudo sha256sum /etc/sudoers.d/" + f, H)
     ok("sudo cat /etc/apache2/conf-enabled/alias.conf", "Alias /acme /var/www/acme\n")
