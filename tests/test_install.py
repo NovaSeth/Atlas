@@ -51,11 +51,7 @@ class InstallDryRun(unittest.TestCase):
         return r.stdout
 
     def planned(self, out):
-        return [
-            ln[len("[dry-run] ") :]
-            for ln in out.splitlines()
-            if ln.startswith("[dry-run] ")
-        ]
+        return [ln[len("[dry-run] ") :] for ln in out.splitlines() if ln.startswith("[dry-run] ")]
 
     def test_plans_every_step_and_changes_nothing(self):
         out = self.run_install()
@@ -71,9 +67,7 @@ class InstallDryRun(unittest.TestCase):
         self.assertIn(" agent ", plan)  # the agent package travels too
         self.assertIn(" AGENTS.md ", plan)
         self.assertIn("install -d -m 0750 -o atlas-test-nobody", plan)
-        self.assertIn(
-            "%s/examples/sentinel.env %s/sentinel.env" % (ROOT, self.state), plan
-        )
+        self.assertIn("%s/examples/sentinel.env %s/sentinel.env" % (ROOT, self.state), plan)
         for u in (
             "sentinel-stream.service",
             "sentinel-escalation.service",
@@ -81,24 +75,17 @@ class InstallDryRun(unittest.TestCase):
         ):
             self.assertRegex(
                 plan,
-                r"install -m 0644 \S+/%s /etc/systemd/system/%s"
-                % (re.escape(u), re.escape(u)),
+                r"install -m 0644 \S+/%s /etc/systemd/system/%s" % (re.escape(u), re.escape(u)),
             )
         self.assertIn("systemctl daemon-reload", plan)
         self.assertIn("systemctl enable --now sentinel-stream.service", plan)
-        self.assertIn(
-            "systemctl enable --now sentinel-escalation.timer", plan
-        )  # after the first patrol
-        self.assertRegex(
-            plan, r"install -m 0440 -o root -g root \S+ /etc/sudoers\.d/atlas"
-        )
+        self.assertIn("systemctl enable --now sentinel-escalation.timer", plan)  # after the first patrol
+        self.assertRegex(plan, r"install -m 0440 -o root -g root \S+ /etc/sudoers\.d/atlas")
         self.assertIn("atlas.py snap", plan)
         self.assertIn("atlas.py bless", plan)
         self.assertNotIn("a2enconf", plan)  # Apache only on request
         self.assertNotIn("crontab -u", plan)  # cron only on request
-        self.assertIn(
-            "SENTINEL_ATLAS=%s /opt/atlas/atlas/patrol.sh" % self.state, out
-        )  # crontab printed
+        self.assertIn("SENTINEL_ATLAS=%s /opt/atlas/atlas/patrol.sh" % self.state, out)  # crontab printed
         self.assertNotIn("@ATLAS_", out)
 
     def dry(self, code, state=None):
@@ -152,36 +139,24 @@ class InstallDryRun(unittest.TestCase):
         (code / "local-notes.txt").write_text("operator file, not product\n")
         steps = self.planned_code_steps(code)
         cp = [s for s in steps if s[0] == "git"][0]  # D-AM-9: git archive staging
-        self.assertEqual(
-            cp[-1], "%s/.atlas-install-new" % code
-        )  # staged next to the target
+        self.assertEqual(cp[-1], "%s/.atlas-install-new" % code)  # staged next to the target
         self.assertIn("agent", cp)
         self.assertTrue(any(s[0] == "mv" and s[-1] == "%s/agent" % code for s in steps))
         self.assertFalse(any(s[0] == "rm" and "%s/agent" % code in s for s in steps))
-        for s in (
-            steps
-        ):  # run exactly the planned steps against the temp code dir (no root needed)
-            if (
-                s[0] == "chown"
-            ):  # D-AM-9: a root-only step; the test runs as a normal user
+        for s in steps:  # run exactly the planned steps against the temp code dir (no root needed)
+            if s[0] == "chown":  # D-AM-9: a root-only step; the test runs as a normal user
                 continue
             if "|" in s:  # the staging pipeline is planned as one line
                 line = " ".join(shlex.quote(x) if x != "|" else "|" for x in s)
-                r = subprocess.run(
-                    ["bash", "-c", line], capture_output=True, text=True, timeout=60
-                )
+                r = subprocess.run(["bash", "-c", line], capture_output=True, text=True, timeout=60)
             else:
                 r = subprocess.run(s, capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, (s, r.stderr))
-        self.assertEqual(
-            (code / "AGENTS.md").read_text(), (ROOT / "AGENTS.md").read_text()
-        )
+        self.assertEqual((code / "AGENTS.md").read_text(), (ROOT / "AGENTS.md").read_text())
         plugin = code / "agent" / "claude-code" / ".claude-plugin" / "plugin.json"
         self.assertEqual(
             plugin.read_text(),
-            (
-                ROOT / "agent" / "claude-code" / ".claude-plugin" / "plugin.json"
-            ).read_text(),
+            (ROOT / "agent" / "claude-code" / ".claude-plugin" / "plugin.json").read_text(),
         )
         self.assertFalse(
             (code / "agent" / "claude-code" / "stale.md").exists(),
@@ -191,15 +166,10 @@ class InstallDryRun(unittest.TestCase):
             (code / "local-notes.txt").exists(),
             "a non-product file in the code dir was deleted",
         )
-        self.assertFalse(
-            (code / ".atlas-install-new").exists()
-            or (code / ".atlas-install-old").exists()
-        )
+        self.assertFalse((code / ".atlas-install-new").exists() or (code / ".atlas-install-old").exists())
 
     def test_every_product_entry_is_copied(self):
-        tracked = subprocess.run(
-            ["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True
-        ).stdout.split()
+        tracked = subprocess.run(["git", "-C", str(ROOT), "ls-files"], capture_output=True, text=True).stdout.split()
         top = {t.split("/", 1)[0] for t in tracked}
         not_product = {
             ".github",
@@ -207,9 +177,7 @@ class InstallDryRun(unittest.TestCase):
             "tests",
             "pytest.ini",
         }  # CI and the test suite stay in the repo
-        step = self.planned_copy(
-            self.tmp / "code"
-        )  # D-AM-9: entries sit between "--" and the pipe
+        step = self.planned_copy(self.tmp / "code")  # D-AM-9: entries sit between "--" and the pipe
         copied = set(step[step.index("--") + 1 : step.index("|")])
         self.assertEqual(
             top - not_product,
@@ -263,9 +231,7 @@ class InstallDryRun(unittest.TestCase):
     def test_state_next_to_the_code_is_fine(self):
         r = self.dry(self.tmp / "code", self.tmp / "state")
         self.assertEqual(r.returncode, 0, r.stderr)
-        r = self.dry(
-            self.tmp / "code", self.tmp / "code-state"
-        )  # a shared name prefix is not "inside"
+        r = self.dry(self.tmp / "code", self.tmp / "code-state")  # a shared name prefix is not "inside"
         self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_existing_config_is_never_overwritten(self):
@@ -277,9 +243,7 @@ class InstallDryRun(unittest.TestCase):
         self.assertNotIn("NEXT: set SENTINEL_EMAIL", out)
 
     def test_optional_apache_and_cron(self):
-        plan = "\n".join(
-            self.planned(self.run_install("--with-apache", "--install-cron", "--yes"))
-        )
+        plan = "\n".join(self.planned(self.run_install("--with-apache", "--install-cron", "--yes")))
         self.assertIn("/etc/apache2/conf-available/sentinel-sensitive.conf", plan)
         self.assertIn("a2enconf -q sentinel-sensitive", plan)
         self.assertIn("apache2ctl configtest", plan)
@@ -304,8 +268,6 @@ class InstallDryRun(unittest.TestCase):
         # any drift, an intruder's account included) as the new baseline
         self.state.mkdir()
         (self.state / "baseline.json").write_text("{}")
-        # D-AM-9: a non-empty state dir not owned by the atlas user is an upgrade target only with sentinel.env
-        (self.state / "sentinel.env").write_text("")
         out = self.run_install("--yes")
         plan = "\n".join(self.planned(out))
         self.assertIn("atlas.py snap", plan)
@@ -447,10 +409,7 @@ class InstallHardening(unittest.TestCase):
         new = "%s/code/.atlas-install-new" % self.tmp
         self.assertIn("git -C %s archive --format=tar HEAD --" % co, "\n".join(lines))
         self.assertNotIn("cp -a", "\n".join(lines))
-        idx = {
-            k: next(i for i, ln in enumerate(lines) if k in ln)
-            for k in ("archive", "chown", "chmod", " mv ")
-        }
+        idx = {k: next(i for i, ln in enumerate(lines) if k in ln) for k in ("archive", "chown", "chmod", " mv ")}
         self.assertIn("chown -R root:root %s" % new, lines[idx["chown"]])
         self.assertIn("chmod -R go-w %s" % new, lines[idx["chmod"]])
         self.assertLess(idx["archive"], idx["chown"])
@@ -488,12 +447,8 @@ class InstallHardening(unittest.TestCase):
                 )
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertTrue((dest / "atlas" / "atlas.py").is_file())
-                self.assertTrue(
-                    (dest / "examples" / "sentinel.env").is_file()
-                )  # product .env stays
-                self.assertTrue(
-                    (dest / "examples" / "known-ips.txt").is_file()
-                )  # only atlas/ state is excluded
+                self.assertTrue((dest / "examples" / "sentinel.env").is_file())  # product .env stays
+                self.assertTrue((dest / "examples" / "known-ips.txt").is_file())  # only atlas/ state is excluded
                 self.assertTrue(os.access(dest / "atlas" / "patrol.sh", os.X_OK))
                 for bad in (
                     "atlas/events.jsonl",
@@ -510,9 +465,7 @@ class InstallHardening(unittest.TestCase):
         (co / "README.md").write_text("changed\n")
         r = self.dry(co)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertRegex(
-            r.stderr, r"uncommitted changes in .*README\.md.* are not installed"
-        )
+        self.assertRegex(r.stderr, r"uncommitted changes in .*README\.md.* are not installed")
 
     def test_in_place_install_warns_about_files_the_agent_could_rewrite(self):
         co = self.checkout(git=True)  # files belong to the current non-root user
@@ -597,9 +550,7 @@ class Templates(unittest.TestCase):
         )
 
     def test_every_template_renders_completely(self):
-        for p in list((ROOT / "sentinel" / "units").iterdir()) + [
-            ROOT / "examples" / "sudoers.d" / "atlas"
-        ]:
+        for p in list((ROOT / "sentinel" / "units").iterdir()) + [ROOT / "examples" / "sudoers.d" / "atlas"]:
             self.assertNotIn("@ATLAS_", self.render(p), p.name)
 
     @unittest.skipUnless(visudo(), "visudo not installed")
@@ -613,12 +564,8 @@ class Templates(unittest.TestCase):
 
     def test_sudoers_has_no_open_wildcard_and_no_write_command(self):
         text = (ROOT / "examples" / "sudoers.d" / "atlas").read_text()
-        rules = "\n".join(
-            ln for ln in text.splitlines() if not ln.lstrip().startswith("#")
-        )
-        self.assertNotRegex(
-            rules, r"/\*"
-        )  # no "dir/*": it would match ../ and extra arguments
+        rules = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+        self.assertNotRegex(rules, r"/\*")  # no "dir/*": it would match ../ and extra arguments
         self.assertNotIn("ALL=(ALL)", rules)
         for bad in (
             "/usr/bin/tee",

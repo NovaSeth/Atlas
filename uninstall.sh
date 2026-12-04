@@ -28,6 +28,20 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# D-AM-9: --purge deletes the state dir as root: only a real Atlas state directory (sentinel.env inside), never a
+# system root or a symlink. Checked before any action, dry run included.
+if [ "$PURGE" -eq 1 ]; then
+    RSTATE=$(realpath -m "$STATE")
+    case $RSTATE in
+        /|/etc|/usr|/bin|/sbin|/lib|/lib[0-9]*|/boot|/dev|/proc|/sys|/run|/root|/home|/var|/var/lib|/var/log|/opt|/srv|/tmp|/var/tmp)
+            echo "uninstall.sh: refusing --purge: $STATE is a system directory" >&2; exit 2 ;;
+    esac
+    if [ -L "$STATE" ] || [ ! -f "$RSTATE/sentinel.env" ]; then
+        echo "uninstall.sh: refusing --purge: $STATE is a symlink or has no sentinel.env (not an Atlas state directory)" >&2
+        exit 2
+    fi
+fi
+
 run() {
     if [ "$DRY" -eq 1 ]; then
         printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
