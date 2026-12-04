@@ -67,24 +67,45 @@ if [ -n "$REPORTS" ]; then
     { echo "$STAMP"; echo "$REPORTS"; } > REPORT-TO-SEND.tmp && mv -f REPORT-TO-SEND.tmp REPORT-TO-SEND
 fi
 
-# Sensor contract: 0 clean, 1 event, 2 unknown. Breaking the contract
-# (any other code, timeout) is also "unknown" - NEVER "clean".
+# The heartbeat must be INDEPENDENT of whether things are healthy: every run leaves a trace,
+# and its CONTENT says in what state: ok / alarm (...) / unknown (...).
+heartbeat() {
+    echo "$STAMP $*" >> heartbeat.log
+    tail -n 500 heartbeat.log > heartbeat.log.tmp && mv heartbeat.log.tmp heartbeat.log
+}
+
+# Sensor contract: 0 clean, 1 findings (stdout), 2 unknown (stderr says why), anything else or a timeout is
+# also "unknown" - NEVER "clean". D-AM-10 extensions:
+#  - exit 1 with EMPTY stdout is a crash (Python exits 1 on a traceback), not a finding: UNKNOWN;
+#  - on exit 2 a sensor may ALSO print findings on stdout: they are appended under the reasons, and the
+#    fingerprint carries a digest of the reasons and of the findings, so a changed reason or a new
+#    finding is a new bus event (the 300 characters of stderr shown in ALERT are only an excerpt).
+digest() { printf '%s' "$1" | sha256sum | cut -c1-12; }
 # $1 name  $2 limit-s  $3 section-header  rest: command
 run_sensor() {
-    local name="$1" t="$2" header="$3" out err rc
+    local name="$1" t="$2" header="$3" out err rc errfull errt body fp section
     shift 3
-    err=$(mktemp)
+    # no temp file = no way to capture stderr: stop with one heartbeat line instead of running with 2>""
+    err=$(mktemp) || { heartbeat "$(t patrol.mktemp_failed)"; exit 1; }
     out=$(timeout "$t" "$@" 2>"$err"); rc=$?
-    local errt; errt=$(tr '\n' ' ' < "$err" | head -c 300); rm -f "$err"
+    errfull=$(cat "$err"); rm -f "$err"
+    errt=$(printf '%s' "$errfull" | tr '\n' ' ' | head -c 300)
     case $rc in
-        0) ;;
-        1) ALARMS+="${ALARMS:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}== $header =="$'\n'"$out"
-           SEC_NAMES+=("$header"); SEC_BODIES+=("$out") ;;
-        124) UNKNOWN+="${UNKNOWN:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}$(t patrol.unknown_timeout name="$name" limit="$t")"
-             SEC_NAMES+=("UNKNOWN: $name"); SEC_BODIES+=("timeout ${t} s") ;;
-        *) UNKNOWN+="${UNKNOWN:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}$(t patrol.unknown_code name="$name" rc="$rc" stderr="$errt")"
-           SEC_NAMES+=("UNKNOWN: $name"); SEC_BODIES+=("code $rc") ;;
+        0) return ;;
+        1) if [ -n "$out" ]; then
+               ALARMS+="${ALARMS:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}== $header =="$'\n'"$out"
+               SEC_NAMES+=("$header"); SEC_BODIES+=("$out"); return
+           fi
+           body=$(t patrol.empty_body stderr="$(printf '%s' "$errfull" | atlas_clean 300)")
+           section=$(t patrol.unknown_empty name="$name" body="$body"); fp=$body ;;
+        124) body="timeout ${t} s"
+             section=$(t patrol.unknown_timeout name="$name" limit="$t"); fp=$body ;;
+        *) section=$(t patrol.unknown_code name="$name" rc="$rc" stderr="$errt"); fp="code $rc"
+           [ -n "$errfull" ] && fp+=" stderr:$(digest "$errfull")"
+           if [ -n "$out" ]; then section+=$'\n'"$out"; fp+=" findings:$(digest "$out")"; fi ;;
     esac
+    UNKNOWN+="${UNKNOWN:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}$section"
+    SEC_NAMES+=("UNKNOWN: $name"); SEC_BODIES+=("$fp")
 }
 # Works for a sensor that, on exit 2, says why on stderr (atlas.py thresholds, ssh).
 # Section headers are fixed English identifiers (they are part of the bus fingerprint), not catalog texts.
@@ -101,13 +122,6 @@ run_sensor 'http-probes' "$T_HTTP" 'HTTP PROBES' python3 "$CODE/sensors/http_pro
 # without reporting it to anyone is an ornament. Same contract as every sensor: 0 clean,
 # 1 failures (stdout), 2 cannot judge (stderr says why), timeout/other = unknown.
 run_sensor 'silent-failures' "$T_SILENT" 'SILENT FAILURES (timer services ending in error)' python3 "$CODE/atlas.py" silent
-
-# The heartbeat must be INDEPENDENT of whether things are healthy: every run leaves a trace,
-# and its CONTENT says in what state: ok / alarm (...) / unknown (...).
-heartbeat() {
-    echo "$STAMP $*" >> heartbeat.log
-    tail -n 500 heartbeat.log > heartbeat.log.tmp && mv heartbeat.log.tmp heartbeat.log
-}
 
 # We change ALERT ONLY when the CONTENT changed (everything except the first line). The first
 # line = time the content FIRST appeared. Reason: escalation.sh computes the alert age from the

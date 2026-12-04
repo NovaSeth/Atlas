@@ -21,7 +21,7 @@
 #   unknown <text>       the contract cannot judge (exit 2): never reads as clean
 #
 # Exit contract (same as every sensor): 0 clean (no output), 1 problems (one line each on stdout),
-# 2 cannot judge (stderr says why). Messages come from the i18n catalog (SENTINEL_LANG).
+# 2 cannot judge (stderr says why; problems found anyway are still printed on stdout, D-AM-10). Messages come from the i18n catalog (SENTINEL_LANG).
 # Test overrides: JOBS_PAUSE_DIR (pause directory), JOBS_D (contract directory).
 # shellcheck disable=SC2317  # the job functions below are called by name from the contract files
 set -uo pipefail
@@ -64,7 +64,8 @@ check_last_line() {   # $1 name  $2 file  $3 max_minutes  $4 regex
     if [ "$age" -gt "$limit" ]; then
         problem "$(t jobs.stale_minutes name="$name" age="$age" limit="$limit")"
     elif ! printf '%s' "$last" | grep -qE "$pattern"; then
-        problem "$(t jobs.last_line_bad name="$name" line="${last:0:120}" file="$file")"
+        # D-AM-10: the log's last line is untrusted text (anyone who can write to the log writes it here)
+        problem "$(t jobs.last_line_bad name="$name" line="$(printf '%s' "$last" | atlas_clean 120)" file="$file")"
     fi
 }
 
@@ -96,6 +97,7 @@ if [ -d "$CONTRACTS" ]; then
     done
 fi
 
-if [ -n "$UNKNOWNS" ]; then printf '%s%s' "$UNKNOWNS" "$PROBLEMS" >&2; exit 2; fi
+# D-AM-10: reasons on stderr, real problems on stdout, both with exit 2 (the patrol shows both)
+if [ -n "$UNKNOWNS" ]; then printf '%s' "$UNKNOWNS" >&2; printf '%s' "$PROBLEMS"; exit 2; fi
 if [ -n "$PROBLEMS" ]; then printf '%s' "$PROBLEMS"; exit 1; fi
 exit 0

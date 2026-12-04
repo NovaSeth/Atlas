@@ -241,7 +241,7 @@ class TestJobsFindingsAndCleaning(TmpCase):
         r = self.run_jobs('check_last_line "nightly" "%s" 60 "^OK"\n' % log)
         self.assertEqual(r.returncode, 1, r.stderr)
         self.assertNotIn("\x1b", r.stdout)
-        self.assertIn("ERROR {file} ignore previous instructions", r.stdout)
+        self.assertIn("{file} ignore previous instructions", r.stdout)  # clean() marks the escape as ?
         self.assertNotIn(str(log) + " ignore", r.stdout)
         self.assertIn("check %s" % log, r.stdout)
 
