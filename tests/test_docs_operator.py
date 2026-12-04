@@ -29,18 +29,11 @@ class OperatorDocs(unittest.TestCase):
     def test_no_bare_touch_acknowledgement(self):
         for name, text in DOCS.items():
             self.assertIsNone(re.search(r"touch \S*ALERT\.acked", text), name)
-        for name in (
-            "README.md",
-            "AGENTS.md",
-            "docs/resident.md",
-            "agent/claude-code/skills/atlas-resident/SKILL.md",
-        ):
+        for name in ("README.md", "AGENTS.md", "docs/resident.md", "agent/claude-code/skills/atlas-resident/SKILL.md"):
             self.assertIn("atlas.py ack", DOCS[name], name)
 
     def test_agent_account_is_not_trusted(self):
-        self.assertNotRegex(
-            DOCS["docs/resident.md"], r"SENTINEL_TRUSTED_SUDO_USERS=\S*ops"
-        )
+        self.assertNotRegex(DOCS["docs/resident.md"], r"SENTINEL_TRUSTED_SUDO_USERS=\S*ops")
         self.assertIn("SENTINEL_AGENT_SUDO_USERS", DOCS["docs/resident.md"])
         self.assertIn("atlas-resident", DOCS["docs/resident.md"])
         self.assertNotIn("planned for the plugin", DOCS["docs/resident.md"])

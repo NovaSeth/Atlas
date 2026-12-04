@@ -16,16 +16,11 @@ RESIDENT = ROOT / "examples" / "sudoers.d" / "atlas-resident"
 
 
 def rules(path):
-    return "\n".join(
-        ln for ln in path.read_text().splitlines() if not ln.lstrip().startswith("#")
-    )
+    return "\n".join(ln for ln in path.read_text().splitlines() if not ln.lstrip().startswith("#"))
 
 
 def ak_patterns():
-    return [
-        m.group(1)
-        for m in re.finditer(r"(\^-[sl]f? /\S*authorized_keys\$)", rules(ATLAS))
-    ]
+    return [m.group(1) for m in re.finditer(r"(\^-[sl]f? /\S*authorized_keys\$)", rules(ATLAS))]
 
 
 def visudo():
@@ -59,14 +54,10 @@ class AuthorizedKeysRules(unittest.TestCase):
                 "/var/lib/git-user/.ssh/authorized_keys",
                 "/srv/a.b/.ssh/authorized_keys",
             ):
-                self.assertIsNotNone(
-                    re.fullmatch(pat, "%s %s" % (flag, good)), (pat, good)
-                )
+                self.assertIsNotNone(re.fullmatch(pat, "%s %s" % (flag, good)), (pat, good))
 
     def test_no_class_mixes_dot_and_slash(self):
-        self.assertNotRegex(
-            rules(ATLAS), r"\[[^\]]*\.[^\]]*/[^\]]*\]|\[[^\]]*/[^\]]*\.[^\]]*\]"
-        )
+        self.assertNotRegex(rules(ATLAS), r"\[[^\]]*\.[^\]]*/[^\]]*\]|\[[^\]]*/[^\]]*\.[^\]]*\]")
 
 
 class ResidentExample(unittest.TestCase):
@@ -84,40 +75,20 @@ class ResidentExample(unittest.TestCase):
         self.assertNotRegex(r, r"NOPASSWD:\s*ALL\b")
         self.assertNotIn("ALL=(ALL)", r)
         self.assertNotIn("*", r)
-        for bad in (
-            "/bash",
-            "/sh ",
-            "/sh,",
-            "/vi",
-            "/less",
-            "/tee",
-            "/cp ",
-            "chmod",
-            "chown",
-            "-exec",
-            "/su ",
-        ):
+        for bad in ("/bash", "/sh ", "/sh,", "/vi", "/less", "/tee", "/cp ", "chmod", "chown", "-exec", "/su "):
             self.assertNotIn(bad, r)
 
     def test_atlas_commands_run_as_the_atlas_user_only(self):
-        self.assertRegex(
-            rules(RESIDENT),
-            r"(?m)^@RESIDENT_USER@ ALL=\(@ATLAS_USER@\) NOPASSWD: RESIDENT_ATLAS$",
-        )
+        self.assertRegex(rules(RESIDENT), r"(?m)^@RESIDENT_USER@ ALL=\(@ATLAS_USER@\) NOPASSWD: RESIDENT_ATLAS$")
 
     def atlas_rule_regex(self):
-        m = re.search(
-            r"(?m)^Cmnd_Alias RESIDENT_ATLAS = /usr/bin/env \^(.*)\$$", self.rendered()
-        )
+        m = re.search(r"(?m)^Cmnd_Alias RESIDENT_ATLAS = /usr/bin/env \^(.*)\$$", self.rendered())
         self.assertIsNotNone(m)
         return m.group(1)
 
     def documented_atlas_commands(self):
         text = (ROOT / "AGENTS.md").read_text()
-        cmds = re.findall(
-            r"`sudo -u atlas env (SENTINEL_ATLAS=\S+ python3 \S+atlas\.py (?:bless|ack))`",
-            text,
-        )
+        cmds = re.findall(r"`sudo -u atlas env (SENTINEL_ATLAS=\S+ python3 \S+atlas\.py (?:bless|ack))`", text)
         self.assertEqual(len(cmds), 2, cmds)
         return cmds
 
@@ -126,9 +97,7 @@ class ResidentExample(unittest.TestCase):
         rx = self.atlas_rule_regex()
         for cmd in self.documented_atlas_commands():
             self.assertIsNotNone(re.fullmatch(rx, cmd), cmd)
-            self.assertIsNotNone(
-                re.fullmatch(rx, cmd.replace(" python3 ", " /usr/bin/python3 ")), cmd
-            )
+            self.assertIsNotNone(re.fullmatch(rx, cmd.replace(" python3 ", " /usr/bin/python3 ")), cmd)
 
     def test_rule_refuses_extra_arguments_and_other_interpreters(self):
         rx = self.atlas_rule_regex()

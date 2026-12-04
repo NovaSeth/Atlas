@@ -38,9 +38,7 @@ class PluginManifestTests(unittest.TestCase):
         self.assertEqual(data["name"], "atlas-resident")
         self.assertEqual(data["version"], "0.3.2")
         self.assertTrue(data.get("description", "").strip())
-        self.assertNotIn(
-            "@", json.dumps(data.get("author", ""))
-        )  # no personal e-mail address
+        self.assertNotIn("@", json.dumps(data.get("author", "")))  # no personal e-mail address
 
 
 class SkillAndAgentTests(unittest.TestCase):
@@ -79,9 +77,7 @@ class ProcedureTests(unittest.TestCase):
     def test_agents_md_and_skill_share_one_procedure(self):
         a, s = procedure(AGENTS_MD), procedure(SKILL_MD)
         self.assertTrue(a, "AGENTS.md has no marked alert procedure")
-        self.assertEqual(
-            a, s, "AGENTS.md and SKILL.md must carry the same alert procedure"
-        )
+        self.assertEqual(a, s, "AGENTS.md and SKILL.md must carry the same alert procedure")
 
     def test_procedure_has_verify_by_probing_step(self):
         for p in (AGENTS_MD, SKILL_MD):
@@ -110,10 +106,7 @@ class NoRawJournalInAgentDocsTests(unittest.TestCase):
     def test_procedure_recommends_systemctl_show(self):
         for p in (AGENTS_MD, SKILL_MD):
             body = procedure(p)
-            self.assertIn(
-                "systemctl show -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp",
-                body,
-            )
+            self.assertIn("systemctl show -p ActiveState,SubState,Result,ExecMainStatus,ActiveEnterTimestamp", body)
             self.assertIn("is-failed", body)
 
 

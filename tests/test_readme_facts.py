@@ -23,11 +23,7 @@ NAMED_FILES = (
 
 
 def files_block():
-    return (
-        README.split("### Files, one line each", 1)[1]
-        .split("```text", 1)[1]
-        .split("```", 1)[0]
-    )
+    return README.split("### Files, one line each", 1)[1].split("```text", 1)[1].split("```", 1)[0]
 
 
 class ReadmeFacts(unittest.TestCase):
@@ -52,13 +48,9 @@ class ReadmeFacts(unittest.TestCase):
         src = (ROOT / "atlas" / "atlas.py").read_text()
         table = re.search(r"COMMANDS = \{(.*?)\n\}", src, re.S).group(1)
         self.assertIn('"ack"', table)
-        row = next(
-            ln for ln in README.splitlines() if ln.startswith("| `atlas/atlas.py`")
-        )
+        row = next(ln for ln in README.splitlines() if ln.startswith("| `atlas/atlas.py`"))
         self.assertIn("(`ack`)", row)
-        line = next(
-            ln for ln in files_block().splitlines() if ln.strip().startswith("atlas.py")
-        )
+        line = next(ln for ln in files_block().splitlines() if ln.strip().startswith("atlas.py"))
         self.assertIn("ack", line)
 
     def test_config_keys_documented_in_readme(self):

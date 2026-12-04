@@ -22,9 +22,7 @@ class Workflow(unittest.TestCase):
             self.assertRegex(u, r"@[0-9a-f]{40}$", u)
         # D-KR-16: any full SHA with its version comment, so Dependabot bumps pass; the SHA form is the guard.
         for name in ("actions/checkout", "actions/setup-python"):
-            self.assertRegex(
-                WF.read_text(), re.escape(name) + r"@[0-9a-f]{40} # v\d+\.\d+\.\d+"
-            )
+            self.assertRegex(WF.read_text(), re.escape(name) + r"@[0-9a-f]{40} # v\d+\.\d+\.\d+")
 
     def test_coverage_gate(self):
         text = WF.read_text()
@@ -40,9 +38,7 @@ class Workflow(unittest.TestCase):
         # actions/checkout leaves a lightweight tag at the commit; verify-tag needs the tag object.
         text = WF.read_text()
         job = text[text.index("verify-tag:") :]
-        fetch = job.find(
-            'git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"'
-        )
+        fetch = job.find('git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"')
         self.assertGreater(fetch, 0)
         self.assertLess(fetch, job.index('verify-tag "$GITHUB_REF_NAME"'))
 
@@ -63,34 +59,17 @@ class CommitCheck(unittest.TestCase):
             GIT_COMMITTER_EMAIL="t@example.com",
         )
         subprocess.run(["git", "init", "-q", str(d)], check=True)
-        subprocess.run(
-            ["git", "-C", str(d), "commit", "-q", "--allow-empty", "-m", "base"],
-            check=True,
-            env=env,
-        )
-        base = subprocess.run(
-            ["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True
-        ).stdout.strip()
+        subprocess.run(["git", "-C", str(d), "commit", "-q", "--allow-empty", "-m", "base"], check=True, env=env)
+        base = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         for s in subjects:
-            subprocess.run(
-                ["git", "-C", str(d), "commit", "-q", "--allow-empty", "-m", s],
-                check=True,
-                env=env,
-            )
+            subprocess.run(["git", "-C", str(d), "commit", "-q", "--allow-empty", "-m", s], check=True, env=env)
         return d, base
 
     def check(self, d, base):
-        return subprocess.run(
-            ["bash", str(CHECK), base, "HEAD"],
-            cwd=str(d),
-            capture_output=True,
-            text=True,
-        )
+        return subprocess.run(["bash", str(CHECK), base, "HEAD"], cwd=str(d), capture_output=True, text=True)
 
     def test_conventional_subjects_pass(self):
-        d, base = self.repo(
-            ["feat(gate): x", "fix: y", "test(atlas): z (RED)", "docs!: w"]
-        )
+        d, base = self.repo(["feat(gate): x", "fix: y", "test(atlas): z (RED)", "docs!: w"])
         self.assertEqual(self.check(d, base).returncode, 0)
 
     def test_style_subject_passes(self):
@@ -151,16 +130,12 @@ class CommitCheckEdges(unittest.TestCase):
     def test_missing_base_sha_falls_back_to_merge_base_with_origin_main(self):
         gone = "deadbeef" * 5
         d, base = self.repo(["fix: one", "feat: two"])
-        subprocess.run(
-            ["git", "update-ref", "refs/remotes/origin/main", base], cwd=d, check=True
-        )
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", base], cwd=d, check=True)
         r = self.check(d, gone)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("origin/main", r.stdout)
         d, base = self.repo(["fix: one", "bad two", "feat: three"])
-        subprocess.run(
-            ["git", "update-ref", "refs/remotes/origin/main", base], cwd=d, check=True
-        )
+        subprocess.run(["git", "update-ref", "refs/remotes/origin/main", base], cwd=d, check=True)
         r = self.check(d, gone)
         self.assertEqual(r.returncode, 1)
         self.assertIn("bad two", r.stdout)
@@ -168,18 +143,13 @@ class CommitCheckEdges(unittest.TestCase):
     def test_invalid_head_still_fails_with_missing_base(self):
         d, _ = self.repo(["fix: fine"])
         r = subprocess.run(
-            ["bash", str(CHECK), "deadbeef" * 5, "no-such-head"],
-            cwd=str(d),
-            capture_output=True,
-            text=True,
+            ["bash", str(CHECK), "deadbeef" * 5, "no-such-head"], cwd=str(d), capture_output=True, text=True
         )
         self.assertNotEqual(r.returncode, 0)
 
     def test_merge_subject_is_excluded(self):
         d, base = self.repo(["fix: parent"])
-        parent = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=d, text=True
-        ).strip()
+        parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=d, text=True).strip()
         env = dict(
             os.environ,
             GIT_AUTHOR_NAME="t",
@@ -187,36 +157,17 @@ class CommitCheckEdges(unittest.TestCase):
             GIT_COMMITTER_NAME="t",
             GIT_COMMITTER_EMAIL="t@example.com",
         )
-        tree = subprocess.check_output(
-            ["git", "rev-parse", "HEAD^{tree}"], cwd=d, text=True
-        ).strip()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=d, text=True).strip()
         merge = subprocess.check_output(
-            [
-                "git",
-                "commit-tree",
-                tree,
-                "-p",
-                parent,
-                "-p",
-                base,
-                "-m",
-                "Merge branch",
-            ],
-            cwd=d,
-            env=env,
-            text=True,
+            ["git", "commit-tree", tree, "-p", parent, "-p", base, "-m", "Merge branch"], cwd=d, env=env, text=True
         ).strip()
         subprocess.run(["git", "update-ref", "HEAD", merge], cwd=d, check=True)
         self.assertEqual(self.check(d, base).returncode, 0)
 
     def test_initial_merge_ref_does_not_walk_parents(self):
         d, base = self.repo(["invalid parent"])
-        parent = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], cwd=d, text=True
-        ).strip()
-        tree = subprocess.check_output(
-            ["git", "rev-parse", "HEAD^{tree}"], cwd=d, text=True
-        ).strip()
+        parent = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=d, text=True).strip()
+        tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], cwd=d, text=True).strip()
         env = dict(
             os.environ,
             GIT_AUTHOR_NAME="t",
@@ -225,20 +176,7 @@ class CommitCheckEdges(unittest.TestCase):
             GIT_COMMITTER_EMAIL="t@example.com",
         )
         merge = subprocess.check_output(
-            [
-                "git",
-                "commit-tree",
-                tree,
-                "-p",
-                parent,
-                "-p",
-                base,
-                "-m",
-                "Merge branch",
-            ],
-            cwd=d,
-            env=env,
-            text=True,
+            ["git", "commit-tree", tree, "-p", parent, "-p", base, "-m", "Merge branch"], cwd=d, env=env, text=True
         ).strip()
         subprocess.run(["git", "update-ref", "HEAD", merge], cwd=d, check=True)
         self.assertEqual(self.check(d, "0" * 40).returncode, 0)
