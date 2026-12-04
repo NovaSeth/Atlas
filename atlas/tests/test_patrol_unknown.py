@@ -405,8 +405,8 @@ class TestNoStrayState(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
-    def test_nothing_was_written_into_the_code_dir(self):
-        self.assertEqual(self.guard().stray_paths(ATLAS, ()), [])
+    # Acceptance 6 itself is enforced by the session fixture in conftest.py (stray paths that were absent when the run
+    # started); a mid-run check with an empty "before" snapshot failed on files other suites create and clean up later.
 
     def test_guard_reports_a_planted_file_and_directory(self):
         d = Path(tempfile.mkdtemp(prefix="stray-"))
