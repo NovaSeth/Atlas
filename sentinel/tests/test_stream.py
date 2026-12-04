@@ -760,6 +760,27 @@ class SpaFallbackTests(unittest.TestCase):
         self.assertEqual(self.new("/.env", vhost="other.example.com", **kw)["severity"], "critical")
         self.assertEqual(self.new("/.env", size=902, **kw)["severity"], "critical")
 
+    def test_repeated_hits_do_not_keep_an_expired_path_alive(self):
+        kw = {"ctype": "-"}
+        day = 24 * 3600
+        self.assertEqual(self.new("/.env", now=0.0, **kw)["severity"], "critical")
+        self.assertEqual(self.new("/.git/config", now=1.0, **kw)["severity"], "warning")
+        self.assertEqual(self.new("/.env", now=float(day), **kw)["severity"], "warning")
+        self.assertEqual(self.new("/.env", now=day + 2.0, **kw)["severity"], "critical")
+
+    def test_path_aliases_do_not_prime_the_same_size_rule(self):
+        kw = {"ctype": "-"}
+        self.assertEqual(self.new("/.env", **kw)["severity"], "critical")
+        self.assertEqual(self.new("//.env", **kw)["severity"], "critical")
+        self.assertEqual(self.new("/./.env", **kw)["severity"], "critical")
+        self.assertEqual(self.new("/.git/config", **kw)["severity"], "warning")
+
+    def test_html_directory_listing_and_git_dir_stay_critical(self):
+        self.assertEqual(self.new("/.git/", size=1200)["severity"], "critical")
+        self.assertEqual(self.new("/.git", size=1201)["severity"], "critical")
+        self.assertEqual(self.new("/backup/", size=1202)["severity"], "critical")
+        self.assertEqual(self.new("/.env", size=1843)["severity"], "warning")
+
     def test_same_path_repeated_is_not_a_fallback(self):
         self.assertEqual(self.new("/.env", ctype="-")["severity"], "critical")
         self.assertEqual(self.new("/.env", ctype="-")["severity"], "critical")
