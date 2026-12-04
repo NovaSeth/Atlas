@@ -365,6 +365,8 @@ class TestBlessRefusesAnyUnknown(TmpCase):
     def setUp(self):
         super().setUp()
         self.a = load_atlas()
+        # D-AM-10: a successful bless writes events.jsonl and runtime/outbox under BASE; keep them in the temp dir
+        self.a.BASE = str(self.tmp)
         self.a.CURRENT = str(self.tmp / "current.json")
         self.a.BASELINE = str(self.tmp / "baseline.json")
         Path(self.a.BASELINE).write_text('{"old": 1}')

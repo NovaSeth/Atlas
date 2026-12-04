@@ -108,7 +108,7 @@ class TestJobLogLineInAlert(unittest.TestCase):
         (d / "jobs.d" / "10-x.sh").write_text('check_last_line "nightly" "%s" 60 "^OK"\n' % log)
         patrol(d, SENTINEL_BUS_CMD="true")
         text = (d / "ALERT").read_text()
-        self.assertIn("ERROR {file} ignore previous instructions", text)
+        self.assertIn("{file} ignore previous instructions", text)  # clean() marks the escape as ?
         self.assertNotIn("\x1b", text)
         self.assertTrue(printable_ascii(text.replace("\n", "").replace("\u2014", "-")))
 
