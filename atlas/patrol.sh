@@ -46,6 +46,8 @@ ALARMS=""      # names of sensors in alarm (for the heartbeat)
 UNKNOWN=""     # names of sensors that could not judge
 SEC_NAMES=()   # one entry per ALERT section (bus events are emitted per section)
 SEC_BODIES=()
+SEC_REASONS=()   # D-AM-10: cleaned UNKNOWN reasons shown in the bus evidence (the fingerprint keeps digests)
+SEC_FINDINGS=()  # D-AM-10: cleaned findings printed next to an UNKNOWN contract
 
 # Report bridges: every executable file in $STATE/bridges.d/ (sorted, each under the T_REPORT limit)
 # may print a report that must reach the human through the session. Non-empty stdout becomes one
@@ -83,7 +85,7 @@ heartbeat() {
 digest() { printf '%s' "$1" | sha256sum | cut -c1-12; }
 # $1 name  $2 limit-s  $3 section-header  rest: command
 run_sensor() {
-    local name="$1" t="$2" header="$3" out err rc errfull errt body fp section
+    local name="$1" t="$2" header="$3" out err rc errfull errt body fp section reasons="" found=""
     shift 3
     # no temp file = no way to capture stderr: stop with one heartbeat line instead of running with 2>""
     err=$(mktemp) || { heartbeat "$(t patrol.mktemp_failed)"; exit 1; }
@@ -94,18 +96,21 @@ run_sensor() {
         0) return ;;
         1) if [ -n "$out" ]; then
                ALARMS+="${ALARMS:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}== $header =="$'\n'"$out"
-               SEC_NAMES+=("$header"); SEC_BODIES+=("$out"); return
+               SEC_NAMES+=("$header"); SEC_BODIES+=("$out"); SEC_REASONS+=(""); SEC_FINDINGS+=(""); return
            fi
            body=$(t patrol.empty_body stderr="$(printf '%s' "$errfull" | atlas_clean 300)")
-           section=$(t patrol.unknown_empty name="$name" body="$body"); fp=$body ;;
+           section=$(t patrol.unknown_empty name="$name" body="$body"); fp=$body; reasons=$body ;;
         124) body="timeout ${t} s"
-             section=$(t patrol.unknown_timeout name="$name" limit="$t"); fp=$body ;;
-        *) section=$(t patrol.unknown_code name="$name" rc="$rc" stderr="$errt"); fp="code $rc"
+             section=$(t patrol.unknown_timeout name="$name" limit="$t"); fp=$body; reasons=$body ;;
+        *) section=$(t patrol.unknown_code name="$name" rc="$rc" stderr="$errt"); fp="code $rc"; reasons=$(printf '%s' "$errfull" | atlas_clean 300)
            [ -n "$errfull" ] && fp+=" stderr:$(digest "$errfull")"
-           if [ -n "$out" ]; then section+=$'\n'"$out"; fp+=" findings:$(digest "$out")"; fi ;;
+           if [ -n "$out" ]; then
+               section+=$'\n'"$out"; fp+=" findings:$(digest "$out")"
+               found=$(printf '%s' "$out" | atlas_clean 600)
+           fi ;;
     esac
     UNKNOWN+="${UNKNOWN:+, }$name"; SECTIONS+="${SECTIONS:+$'\n'}$section"
-    SEC_NAMES+=("UNKNOWN: $name"); SEC_BODIES+=("$fp")
+    SEC_NAMES+=("UNKNOWN: $name"); SEC_BODIES+=("$fp"); SEC_REASONS+=("$reasons"); SEC_FINDINGS+=("$found")
 }
 # Works for a sensor that, on exit 2, says why on stderr (atlas.py thresholds, ssh).
 # Section headers are fixed English identifiers (they are part of the bus fingerprint), not catalog texts.
@@ -154,14 +159,19 @@ BUS_CMD=${SENTINEL_BUS_CMD:-"python3 $REPO_ROOT/sentinel/bus.py"}
 bus_available() {
     [ -n "${SENTINEL_BUS_CMD:-}" ] || [ -f "$REPO_ROOT/sentinel/bus.py" ]
 }
-section_json() {   # $1=name $2=fingerprint $3=body $4=confidence $5=message for the human
-    python3 -c '
+section_json() {   # $1=name $2=fingerprint $3=body $4=confidence $5=message $6=reasons $7=findings
+    # D-AM-10: UNKNOWN sections show cleaned text in the evidence; the digests stay in the fingerprint only
+    python3 -I -c '
 import json, sys
-name, fp, body, conf, msg = sys.argv[1:6]
+name, fp, body, conf, msg, reasons, found = sys.argv[1:8]
+ev = {"section": name, "body": body[:500]}
+if reasons or found:
+    reasons, found = reasons[:300], found[:600]
+    ev = {"section": name, "reasons": reasons, "findings": found,
+          "body": (reasons + (" " if reasons and found else "") + found)[:900]}
 print(json.dumps({"sensor": "atlas.patrol", "severity": "alert", "confidence": conf,
-                  "what": "ALERT section: " + name, "message": msg,
-                  "evidence": {"section": name, "body": body[:500]},
-                  "command": "bash atlas/patrol.sh", "fingerprint": fp}))' "$1" "$2" "$3" "$4" "$5"
+                  "what": "ALERT section: " + name, "message": msg, "evidence": ev,
+                  "command": "bash atlas/patrol.sh", "fingerprint": fp}))' "$1" "$2" "$3" "$4" "$5" "$6" "$7"
 }
 emit_sections() {
     local i name body fp conf json failed=0 newstate="" prev=""
@@ -178,7 +188,7 @@ emit_sections() {
             continue
         fi
         conf=measured; case $name in UNKNOWN:*) conf=unknown ;; esac
-        json=$(section_json "$name" "$fp" "$body" "$conf" "$(t patrol.section_message section="$name")") || { failed=1; continue; }
+        json=$(section_json "$name" "$fp" "$body" "$conf" "$(t patrol.section_message section="$name")" "${SEC_REASONS[$i]}" "${SEC_FINDINGS[$i]}") || { failed=1; continue; }
         # shellcheck disable=SC2086  # BUS_CMD is deliberately word-split (command + script path)
         if timeout 20 $BUS_CMD emit --json "$json" >/dev/null 2>&1; then
             newstate+="$fp"$'\n'
