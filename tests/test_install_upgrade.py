@@ -24,7 +24,18 @@ class InstallUpgrade(unittest.TestCase):
     def dry(self, *args, code="/opt/atlas", user="atlas-test-nobody", env=None):
         e = dict(os.environ, **(env or {}))
         return subprocess.run(
-            ["bash", str(INSTALL), "--dry-run", "--code", code, "--state", str(self.state), "--user", user, *args],
+            [
+                "bash",
+                str(INSTALL),
+                "--dry-run",
+                "--code",
+                code,
+                "--state",
+                str(self.state),
+                "--user",
+                user,
+                *args,
+            ],
             capture_output=True,
             text=True,
             timeout=120,
@@ -55,7 +66,10 @@ class InstallUpgrade(unittest.TestCase):
         (legacy / "sent-patrol-silent").write_text("")
         r = self.dry(user=ME, env={"ATLAS_LEGACY_STATE": str(legacy)})
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("mv %s/escalation.log %s/runtime/escalation.log" % (legacy, self.state), r.stdout)
+        self.assertIn(
+            "mv %s/escalation.log %s/runtime/escalation.log" % (legacy, self.state),
+            r.stdout,
+        )
         self.assertIn("rm -rf --one-file-system %s" % legacy, r.stdout)
         self.assertTrue((legacy / "escalation.log").exists())
 
@@ -73,7 +87,8 @@ class InstallUpgrade(unittest.TestCase):
         out = self.dry().stdout
         self.assertIn("systemctl try-restart sentinel-stream.service", out)
         self.assertLess(
-            out.index("systemctl daemon-reload"), out.index("systemctl try-restart sentinel-stream.service")
+            out.index("systemctl daemon-reload"),
+            out.index("systemctl try-restart sentinel-stream.service"),
         )
 
     def _overlap(self, legacy, state=None, code="/opt/atlas"):
@@ -107,6 +122,69 @@ class InstallUpgrade(unittest.TestCase):
         link = self.tmp / "lnk"
         link.symlink_to(legacy)
         self._overlap(legacy, state=link)
+
+    def _stub_stat(self, victim):
+        """A stat on PATH that reports another owner for one path (the dry run runs as a normal user)."""
+        d = self.tmp / "bin"
+        d.mkdir(exist_ok=True)
+        stub = d / "stat"
+        stub.write_text(
+            "#!/bin/bash\n"
+            "for a; do last=$a; done\n"
+            'if [ "$1" = -c ] && [ "$2" = %%U ] && [ "$last" = "%s" ]; then echo someone-else; exit 0; fi\n'
+            'exec /usr/bin/stat "$@"\n' % victim
+        )
+        stub.chmod(0o755)
+        return {"PATH": "%s:%s" % (d, os.environ["PATH"])}
+
+    def test_symlinked_state_subdir_is_skipped_with_a_warning(self):
+        victim = self.tmp / "victim"
+        victim.mkdir()
+        self.state.mkdir()
+        (self.state / "pauses").symlink_to(victim)
+        r = self.dry(user=ME)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        pauses = "%s/pauses" % self.state
+        for ln in r.stdout.splitlines():
+            if ln.startswith("[dry-run] install"):
+                self.assertNotIn(
+                    pauses, ln
+                )  # no install -d, no README.md write through the link
+        self.assertIn("skipping %s" % pauses, r.stderr)
+
+    def test_state_subdir_owned_by_another_user_is_skipped_with_a_warning(self):
+        snap = self.state / "snapshots"
+        snap.mkdir(parents=True)
+        r = self.dry(user=ME, env=self._stub_stat(snap))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("skipping %s" % snap, r.stderr)
+        for ln in r.stdout.splitlines():
+            if ln.startswith("[dry-run] install"):
+                self.assertNotIn(str(snap), ln)
+
+    def test_legacy_state_is_not_moved_into_a_skipped_runtime_dir(self):
+        victim = self.tmp / "victim"
+        victim.mkdir()
+        self.state.mkdir()
+        (self.state / "runtime").symlink_to(victim)
+        legacy = self.tmp / "legacy"
+        legacy.mkdir()
+        (legacy / "escalation.log").write_text("x\n")
+        r = self.dry(user=ME, env={"ATLAS_LEGACY_STATE": str(legacy)})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("mv %s/escalation.log" % legacy, r.stdout)
+        self.assertNotIn("rm -rf --one-file-system %s" % legacy, r.stdout)
+
+    def test_ownership_fix_step_never_follows_symlinks(self):
+        r = self.dry(user=ME)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        fix = [
+            ln
+            for ln in r.stdout.splitlines()
+            if ln.startswith("[dry-run] find") and "chmod" in ln
+        ]
+        self.assertEqual(len(fix), 1, r.stdout)
+        self.assertIn("-type l", fix[0])
 
 
 if __name__ == "__main__":
