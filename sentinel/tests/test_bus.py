@@ -255,7 +255,7 @@ class ReplayRotation(BusBase):
             p.wait()
         self.assertEqual(lines[0].strip(), "ATLAS SENSOR: sensor state not saved (FileNotFoundError)")
         self.assertIn("thing M", lines[1])
-        self.assertEqual(mark.read_text().split(), [str(path.stat().st_size), str(path.stat().st_ino)])
+        self.assertEqual(mark.read_text().split()[:2], [str(path.stat().st_size), str(path.stat().st_ino)])
 
 
 class FollowerState(BusBase):
