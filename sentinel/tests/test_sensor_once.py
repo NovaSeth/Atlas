@@ -361,6 +361,19 @@ class Once(unittest.TestCase):
         self.assertEqual(victim_mark.read_text(), "operator data two\n")
         self.assertFalse((evil / "b").exists() or (evil / "l").exists() or (evil / "f").exists())
 
+    def test_14_symlinked_sensor_key_is_unusable_and_untouched(self):
+        self.state.mkdir(mode=0o700)
+        victim = self.d / "victim-key"
+        victim.write_text("operator data\n")
+        (self.state / "sensor-key").symlink_to(victim)
+        self.set_alert("standing")
+        p = self.run_to_exit("--once")
+        self.assertEqual(p.returncode, 0)
+        notices = [ln for ln in self.out(p) if "once state not usable" in ln]
+        self.assertEqual(len(notices), 1, self.out(p))
+        self.assertIn("symlink", notices[0])
+        self.assertEqual(victim.read_text(), "operator data\n")
+
     def test_13_sentinel_env_bus_file_does_not_change_the_followed_bus(self):
         (self.atlas / "sentinel.env").write_text("SENTINEL_BUS_FILE=%s\n" % (self.d / "elsewhere.jsonl"))
         bus_file = self.atlas / "events.jsonl"
