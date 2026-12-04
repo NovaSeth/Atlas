@@ -238,7 +238,23 @@ READERS = frozenset(
 WRAPPERS = frozenset({"sudo", "doas", "env", "nice", "nohup", "timeout", "stdbuf", "ionice", "command", "exec", "time"})
 
 
-WRAPPER_VALUE_OPTS = frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-n", "-s", "-k", "-c"})
+# D-AM-12: a per-wrapper table; an option takes a value only where that wrapper's option really does.
+# Flags such as `sudo -n`, `sudo -E`, `time -p`, `command -p` take none. An unknown option is a flag: a wrong guess
+# can only make the effective program look different, and every non-exempt command is scanned word by word anyway.
+WRAPPER_VALUE_OPTS = {
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-R", "-T"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n"}),
+    "timeout": frozenset({"-k", "-s"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u"}),
+    "exec": frozenset({"-a"}),
+    "time": frozenset({"-f", "-o"}),
+}
+WRAPPER_LONG_VALUE_OPTS = frozenset(
+    {"--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user", "--unset", "--signal"}
+)
 
 
 GLOB_ROOTS = (
@@ -263,8 +279,13 @@ def effective_program(words):
             continue
         if b in WRAPPERS:
             i += 1
+            value_opts = WRAPPER_VALUE_OPTS.get(b, frozenset())
             while i < len(words) and words[i].startswith("-"):
-                i += 2 if words[i] in WRAPPER_VALUE_OPTS else 1
+                if words[i] == "--":
+                    i += 1
+                    break
+                takes = words[i] in value_opts or words[i] in WRAPPER_LONG_VALUE_OPTS
+                i += 2 if takes else 1
             if b == "timeout" and i < len(words):
                 i += 1  # duration
             continue
@@ -559,46 +580,58 @@ def _data_words(pairs, words, pi, prog, seg, cwd, data_seg, latent):
     return data_seg, text_only
 
 
-# D-AM-6: only the program that runs is matched against PROGRAM_SOURCES, never its data arguments.
+# D-AM-12 (supersedes D-AM-6): every word of a command is a candidate program (a wrapper, `find -exec`, `ssh host cmd`
+# or any unlisted runner can start it), EXCEPT when the effective program takes only names, never programs to run.
 # Shell keywords may precede it (`if curl x; then`); they are skipped to find the program.
 SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{", "(", "time"})
 
-# Programs that run one of their arguments as a command: those arguments stay candidates (as before D-AM-6),
-# otherwise `find . -exec curl ...` or `ssh host journalctl` would stop tainting.
-ARG_EXEC_PROGRAMS = frozenset(
+# Name-argument programs: their arguments are names or paths (paths are classified by the path rules).
+NAME_ARG_PROGRAMS = frozenset(
     {
-        "find",
-        "watch",
-        "ssh",
-        "setsid",
-        "flock",
-        "su",
-        "runuser",
-        "script",
-        "chroot",
-        "docker",
-        "podman",
-        "kubectl",
-        "parallel",
-        "busybox",
-        "strace",
-        "ltrace",
-        "setpriv",
-        "unshare",
-        "nsenter",
-        "chrt",
-        "taskset",
-        "systemd-run",
-        "sg",
-        "eval",
-        "builtin",
-        "coproc",
-        "at",
-        "batch",
-        "screen",
-        "tmux",
+        "dpkg",
+        "dpkg-query",
+        "apt",
+        "apt-get",
+        "apt-cache",
+        "apt-mark",
+        "which",
+        "type",
+        "whatis",
+        "whereis",
+        "man",
+        "apropos",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ls",
+        "stat",
+        "file",
+        "md5sum",
+        "sha256sum",
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "wc",
     }
 )
+NAME_ARG_SUBCOMMANDS = {
+    "pip": frozenset({"show"}),
+    "pip3": frozenset({"show"}),
+    "systemctl": frozenset({"status", "show", "is-active", "is-failed", "cat"}),
+}
+
+
+def _name_arg_program(prog, args):
+    if prog in NAME_ARG_PROGRAMS:
+        return True
+    subs = NAME_ARG_SUBCOMMANDS.get(prog)
+    if subs is None:
+        return False
+    first = next((a for a in args if not a.startswith("-")), None)
+    return first in subs
+
 
 # Programs with a file-list option (their data comes from files the gate never sees).
 FILES_FROM_PROGRAMS = frozenset(
@@ -630,8 +663,8 @@ def _files_from_opt(arg, prog):
 
 
 def _candidate_indexes(words, pi, prog):
-    """Indexes of words that can be the program run: the effective program (after keywords and wrappers) and,
-    for programs that run an argument, every later word."""
+    """Indexes of words that can be the program run: all of them, except for a name-argument program,
+    where only the program itself is matched."""
     if pi is None:
         return []
     while prog in SHELL_KEYWORDS:
@@ -639,10 +672,44 @@ def _candidate_indexes(words, pi, prog):
         if k is None:
             return []
         pi += 1 + k
-    out = [pi]
-    if prog in ARG_EXEC_PROGRAMS:
-        out += range(pi + 1, len(words))
-    return out
+    if _name_arg_program(prog, words[pi + 1 :]):
+        return [pi]
+    return list(range(len(words)))
+
+
+# D-AM-12: programs that run a command given as ONE word (`script -c 'curl x'`, `su -c`, `ssh host 'cmd'`):
+# every later word with a blank in it is classified as a command line of its own.
+RUN_STRING_PROGRAMS = frozenset({"script", "su", "runuser", "sg", "watch", "ssh", "eval", "at", "screen", "tmux"})
+
+
+def _shell_command_string(rest):
+    """The word a shell runs after its options (C-F1): `-c` alone or the last letter of a cluster (`-lc`, `-ec`),
+    `-o <option>` takes a value. Fails closed: a bare `-c` anywhere still counts."""
+    has_c = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            i += 1
+            break
+        if len(a) < 2 or a[0] not in "-+":
+            break
+        letters = a[1:]
+        if a[0] == "-" and not a.startswith("--") and letters.isalpha():
+            has_c = has_c or "c" in letters
+            i += 2 if letters.endswith("o") else 1
+        elif a in ("--rcfile", "--init-file"):
+            i += 2
+        elif a[0] == "+" and letters.isalpha():
+            i += 2 if letters.endswith("o") else 1
+        else:
+            i += 1
+    if has_c and i < len(rest):
+        return rest[i]
+    if "-c" in rest:
+        k = rest.index("-c")
+        return rest[k + 1] if k + 1 < len(rest) else None
+    return None
 
 
 def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, prog=None):
@@ -659,10 +726,16 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, pr
             rest = words[idx + 1 : idx + 3]
             if rest[0] == "api" or (rest[0] in ("pr", "issue") and "view" in rest):
                 return "gh"
-        if b in SHELLS and depth < 3 and "-c" in words[idx + 1 :]:
-            k = words.index("-c", idx + 1)
-            if k + 1 < len(words):
-                src = _classify(words[k + 1], cwd, depth + 1, latent, exempt_ok)
+        if b in RUN_STRING_PROGRAMS and depth < 3:
+            for w in words[idx + 1 :]:
+                if " " in w:
+                    src = _classify(w, cwd, depth + 1, latent, exempt_ok)
+                    if src:
+                        return src
+        if b in SHELLS and depth < 3:
+            cmd = _shell_command_string(words[idx + 1 :])
+            if cmd is not None:
+                src = _classify(cmd, cwd, depth + 1, latent, exempt_ok)
                 if src:
                     return src
         if b == "xargs" or (b in FILES_FROM_PROGRAMS and any(_files_from_opt(a, b) for a in words[idx + 1 :])):
