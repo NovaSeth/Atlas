@@ -195,7 +195,11 @@ class InstallUpgrade(unittest.TestCase):
     def test_ownership_fix_step_never_follows_symlinks(self):
         r = self.dry(user=ME)
         self.assertEqual(r.returncode, 0, r.stderr)
-        fix = [ln for ln in r.stdout.splitlines() if ln.startswith("[dry-run] find") and "chmod" in ln]
+        fix = [
+            ln
+            for ln in r.stdout.splitlines()
+            if ln.startswith("[dry-run] runuser") and " find " in ln and "chmod" in ln
+        ]
         self.assertEqual(len(fix), 1, r.stdout)
         self.assertIn("-type l", fix[0])
 

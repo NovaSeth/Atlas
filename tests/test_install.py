@@ -63,7 +63,8 @@ class InstallDryRun(unittest.TestCase):
         self.assertNotIn("cp -a", plan)
         # S-F1: git runs with the repo's config neutralised
         self.assertIn(
-            "-c core.fsmonitor=false -c core.hooksPath=/dev/null -C %s archive --format=tar HEAD --" % ROOT, plan
+            "-c core.fsmonitor=false -c core.hooksPath=/dev/null -C %s archive --format=tar HEAD --" % ROOT,
+            plan,
         )
         self.assertRegex(plan, r"chown -R root:root /opt/atlas/\.atlas-install-new")
         self.assertRegex(plan, r"chmod -R go-w /opt/atlas/\.atlas-install-new")
@@ -118,7 +119,9 @@ class InstallDryRun(unittest.TestCase):
         steps, inside = [], False
         for ln in r.stdout.splitlines():
             if ln.startswith("==> "):
-                inside = ln.startswith("==> copying the code")
+                inside = ln.startswith(
+                    ("==> copying the code", "==> staging:")
+                )  # the staging mode line is part of the step
             elif inside and ln.startswith("[dry-run] "):
                 steps.append(shlex.split(ln[len("[dry-run] ") :]))
         new, old = "%s/.atlas-install-new" % code, "%s/.atlas-install-old" % code
@@ -131,7 +134,7 @@ class InstallDryRun(unittest.TestCase):
 
     def planned_copy(self, code):
         # D-AM-9: the staging step is one `git archive ... | tar -x` line; returns its tokens
-        cps = [s for s in self.planned_code_steps(code) if s[0] == "git"]
+        cps = [s for s in self.planned_code_steps(code) if "archive" in s]
         self.assertEqual(len(cps), 1)
         return cps[0]
 
@@ -143,7 +146,7 @@ class InstallDryRun(unittest.TestCase):
         (code / "AGENTS.md").write_text("old instructions\n")
         (code / "local-notes.txt").write_text("operator file, not product\n")
         steps = self.planned_code_steps(code)
-        cp = [s for s in steps if s[0] == "git"][0]  # D-AM-9: git archive staging
+        cp = [s for s in steps if "archive" in s][0]  # D-AM-9: git archive staging
         self.assertEqual(cp[-1], "%s/.atlas-install-new" % code)  # staged next to the target
         self.assertIn("agent", cp)
         self.assertTrue(any(s[0] == "mv" and s[-1] == "%s/agent" % code for s in steps))
@@ -493,13 +496,17 @@ class InstallHardening(unittest.TestCase):
             with self.subTest(git=git):
                 co = self.checkout(git)
                 r = self.dry(
-                    co, "--with-apache", "--resident-user", "res", "--permission-mode", "default", "--install-cron"
+                    co,
+                    "--with-apache",
+                    "--resident-user",
+                    "res",
+                    "--permission-mode",
+                    "default",
+                    "--install-cron",
                 )
                 self.assertEqual(r.returncode, 0, r.stderr)
                 code = "%s/code" % self.tmp
-                plan = "\n".join(
-                    ln for ln in self.plan_lines(r) if " archive " not in ln and "filtered_copy" not in ln
-                )
+                plan = "\n".join(ln for ln in self.plan_lines(r) if " archive " not in ln and "filtered_copy" not in ln)
                 self.assertEqual(plan.count("%s/sentinel/units" % co), 0, plan)
                 self.assertNotIn(str(co) + "/", plan)
                 for rel in (
@@ -514,7 +521,17 @@ class InstallHardening(unittest.TestCase):
 
     def plant_fsmonitor(self, co):
         pwned = self.tmp / "PWNED"
-        subprocess.run(["git", "-C", str(co), "config", "core.fsmonitor", "touch %s; echo" % pwned], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(co),
+                "config",
+                "core.fsmonitor",
+                "touch %s; echo" % pwned,
+            ],
+            check=True,
+        )
         (co / "README.md").write_text("dirty\n")
         return pwned
 
@@ -532,7 +549,10 @@ class InstallHardening(unittest.TestCase):
         pwned = self.plant_fsmonitor(co)
         dest = Path(tempfile.mkdtemp(dir=self.tmp))
         r = subprocess.run(
-            ["bash", str(co / "install.sh"), "--stage-only", str(dest)], capture_output=True, text=True, timeout=120
+            ["bash", str(co / "install.sh"), "--stage-only", str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(pwned.exists(), "git ran the repo's core.fsmonitor")
@@ -562,10 +582,16 @@ class InstallHardening(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         arch = next(ln for ln in self.plan_lines(r) if " archive " in ln)
         self.assertIn("runuser -u %s -- env" % owner, arch)
-        self.assertIn("GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_OPTIONAL_LOCKS=0", arch)
+        self.assertIn(
+            "GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_OPTIONAL_LOCKS=0",
+            arch,
+        )
         self.assertIn("-c core.fsmonitor=false -c core.hooksPath=/dev/null", arch)
         # without the hook (a normal user) there is no runuser prefix
-        self.assertNotIn("runuser", next(ln for ln in self.plan_lines(self.dry(co)) if " archive " in ln))
+        self.assertNotIn(
+            "runuser",
+            next(ln for ln in self.plan_lines(self.dry(co)) if " archive " in ln),
+        )
 
     def test_staging_mode_is_said(self):
         self.assertIn("staging: git archive HEAD", self.dry(self.checkout(git=True)).stdout)
@@ -609,7 +635,10 @@ class InstallHardening(unittest.TestCase):
         dest = Path(tempfile.mkdtemp(dir=self.tmp))
         (dest / "x").write_text("x")
         r = subprocess.run(
-            ["bash", str(co / "install.sh"), "--stage-only", str(dest)], capture_output=True, text=True, timeout=120
+            ["bash", str(co / "install.sh"), "--stage-only", str(dest)],
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("empty", r.stderr)
