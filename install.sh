@@ -40,6 +40,10 @@ STAGE_ONLY=''   # tests only: --stage-only DIR stages the code into DIR and exit
 is_root() {   # a real EUID 0, or (dry run only, tests) ATLAS_INSTALL_FAKE_ROOT=1 to show the root-only plan
     [ "$(id -u)" -eq 0 ] || { [ "$DRY" -eq 1 ] && [ "${ATLAS_INSTALL_FAKE_ROOT:-}" = 1 ]; }
 }
+have_privdrop() {   # $1 runuser|setpriv; dry run only (tests): ATLAS_INSTALL_HIDE_PRIVDROP=1 hides both
+    [ "$DRY" -eq 1 ] && [ "${ATLAS_INSTALL_HIDE_PRIVDROP:-}" = 1 ] && return 1
+    command -v "$1" >/dev/null 2>&1
+}
 GIT_PFX=() GIT_REFUSED=0
 init_git() {   # called after the options are parsed (DRY is known)
     is_root || return 0
@@ -48,12 +52,18 @@ init_git() {   # called after the options are parsed (DRY is known)
     [ "$gown" != root ] || return 0
     if [ "$gown" = UNKNOWN ]; then
         GIT_REFUSED=1
-    elif command -v runuser >/dev/null 2>&1; then
+    elif have_privdrop runuser; then
         GIT_PFX=(runuser -u "$gown" --)
-    elif command -v setpriv >/dev/null 2>&1; then
+    elif have_privdrop setpriv; then
         GIT_PFX=(setpriv "--reuid=$(stat -c %u "$REPO")" "--regid=$(stat -c %g "$REPO")" --init-groups --)
     else
         GIT_REFUSED=1
+    fi
+    if [ "$GIT_REFUSED" -eq 1 ] && [ -e "$REPO/.git" ]; then   # F3: never fall back to the owner's working tree
+        echo "install.sh: $REPO is a git checkout owned by $gown, but git cannot be run as that account (no" \
+             "runuser or setpriv, or no such account): install util-linux (runuser), or install from a tarball" \
+             "instead of a git checkout" >&2
+        exit 1
     fi
 }
 GIT_BASE=(env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_OPTIONAL_LOCKS=0
@@ -194,12 +204,9 @@ case $RSTATE in
         echo "install.sh: refusing: --state $STATE is a system directory; use a directory of its own" \
              "(default /var/lib/atlas)" >&2; exit 2 ;;
 esac
-# An upgrade target holds files the installer or Atlas itself writes: sentinel.env, or (a state dir that lost its
-# config) the baseline, known-ips.txt or http-expected.json.
+# An upgrade target of a foreign-owned dir holds sentinel.env (the installer writes it, D-AM-9); nothing else counts.
 is_atlas_state() {   # $1 real path
-    local f
-    for f in sentinel.env baseline.json known-ips.txt http-expected.json; do [ -e "$1/$f" ] && return 0; done
-    return 1
+    [ -e "$1/sentinel.env" ]
 }
 if [ -d "$RSTATE" ] && [ -n "$(ls -A "$RSTATE" 2>/dev/null)" ] && ! is_atlas_state "$RSTATE" \
    && [ "$(stat -c %U "$RSTATE" 2>/dev/null)" != "$AUSER" ]; then
@@ -412,14 +419,15 @@ if [ "${#prune[@]}" -gt 0 ]; then
 else
     as_atlas find "$STATE" -xdev -type f ! -type l -perm /022 -exec chmod go-w {} +
 fi
-install_if_absent() {   # $1 source  $2 destination  $3 mode  $4 "atlas": write as the atlas user (a subdir of $STATE)
+install_if_absent() {   # $1 source (root-owned code dir, world-readable)  $2 destination in $STATE  $3 mode
+    # Fix round 2 F1: written AS the atlas user, never by root: a destination symlink swapped in after this check can
+    # only make atlas write what atlas may already write (the file ends up owned by it, group = its primary group).
     if [ -L "$2" ]; then
         warn "skipping $2: it is a symlink"
     elif [ -e "$2" ]; then
         say "keeping existing $2"
     else
-        if [ "${4:-}" = atlas ]; then as_atlas install -m "$3" "$1" "$2"
-        else run install -m "$3" -o "$AUSER" -g "$AGROUP" "$1" "$2"; fi
+        as_atlas install -m "$3" "$1" "$2"
     fi
 }
 install_if_absent "$CODE/examples/sentinel.env" "$STATE/sentinel.env" 0640
@@ -431,7 +439,7 @@ is_example "$STATE/http-expected.json" "$(rd examples/http-expected.json)" && FR
 install_if_absent "$CODE/examples/known-ips.txt" "$STATE/known-ips.txt" 0640
 install_if_absent "$CODE/examples/http-expected.json" "$STATE/http-expected.json" 0640
 if [[ " ${SKIPPED[*]} " != *" $STATE/pauses "* ]]; then
-    install_if_absent "$CODE/atlas/pauses/README.md" "$STATE/pauses/README.md" 0640 atlas
+    install_if_absent "$CODE/atlas/pauses/README.md" "$STATE/pauses/README.md" 0640
 fi
 
 # Runtime state used to live in a world-writable directory (default /var/tmp/sentinel). Move it into
