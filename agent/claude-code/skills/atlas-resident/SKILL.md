@@ -37,8 +37,8 @@ Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib
    printing them (`grep -F '<path>' <log> > <quarantine dir>/slice.log`), hand the subagent the file path,
    and read only its bounded JSON reply. Never `cat` or `tail` the slice yourself.
 4. **Decide.**
-   - The change was made by the operator or by you, and you can say who and why: `python3
-     /opt/atlas/atlas/atlas.py bless`, then `python3 /opt/atlas/atlas/atlas.py ack`
+   - The change was made by the operator or by you, and you can say who and why: `/usr/bin/python3
+     /opt/atlas/atlas/atlas.py bless`, then `/usr/bin/python3 /opt/atlas/atlas/atlas.py ack`
      (which writes `ALERT.acked`; both as the atlas user).
    - A real fault inside your mandate (a failed service, a full disk): fix it, verify the fix by probing,
      then acknowledge.
