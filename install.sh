@@ -27,6 +27,47 @@ UNITS=(sentinel-stream.service sentinel-escalation.service sentinel-escalation.t
 # forgotten). A (re)install REPLACES each of them in the code dir, so they must never hold state.
 PRODUCT=(atlas sentinel i18n examples docs agent AGENTS.md README.md LICENSE install.sh uninstall.sh)
 export PATH="$PATH:/usr/sbin:/sbin"
+STAGE_ONLY=''   # tests only: --stage-only DIR stages the code into DIR and exits (no root, no other action)
+
+# --- Code staging (D-AM-9: tracked files only, then root-owned) ----------------------------------------
+# D-AM-9: ignored state never travels to /opt
+is_git_checkout() {   # the checkout itself is the work tree (not a tarball unpacked inside some other repo)
+    command -v git >/dev/null 2>&1 && [ "$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null)" = "$(realpath "$REPO")" ]
+}
+filtered_copy() {   # $1 destination; a checkout without git: the product minus what .gitignore would exclude
+    (cd "$REPO" && find "${PRODUCT[@]}" \
+        \( -name __pycache__ -o -path atlas/runtime -o -path atlas/snapshots -o -path atlas/jobs.d \
+           -o -path atlas/bridges.d \) -prune -o \
+        ! \( -name '*.pyc' -o -name '*.bak' -o -name '*.bak-*' -o -name '*.token' -o -name '*.key' -o -name '*.pem' \
+           -o \( -name '*.env' ! -path 'examples/*' \) \
+           -o -path 'atlas/baseline.json' -o -path 'atlas/current.json' -o -path 'atlas/known-ips.txt' \
+           -o -path 'atlas/http-expected.json' -o -path 'atlas/ALERT*' -o -path 'atlas/.ALERT.*' \
+           -o -path 'atlas/*.marker' -o -path 'atlas/*.tmp' -o -path 'atlas/events.jsonl*' \
+           -o -path atlas/events.lock -o -path atlas/RESIDENT-OFF -o -path atlas/REPORT-TO-SEND \
+           -o -path atlas/bus-sections.state -o -path atlas/drift.log -o -path atlas/heartbeat.log \
+           -o \( -path 'atlas/pauses/*' ! -name README.md \) \) -print0 |
+        tar -c --no-recursion --null -T - -f -) | tar -x --no-same-owner -C "$1"
+}
+stage_code() {   # $1 staging dir (exists, empty). One step in the plan; no ownership change here
+    if is_git_checkout; then
+        if [ "$DRY" -eq 1 ]; then
+            printf '[dry-run] git -C %q archive --format=tar HEAD --' "$REPO"
+            printf ' %q' "${PRODUCT[@]}"; printf ' | tar -x --no-same-owner -C %q\n' "$1"
+        else
+            git -C "$REPO" archive --format=tar HEAD -- "${PRODUCT[@]}" | tar -x --no-same-owner -C "$1"
+        fi
+    elif [ "$DRY" -eq 1 ]; then
+        printf '[dry-run] filtered_copy %q %q\n' "$REPO" "$1"
+    else
+        filtered_copy "$1"
+    fi
+}
+warn_uncommitted() {   # D-AM-9: only HEAD is installed
+    is_git_checkout || return 0
+    local changed
+    changed=$(git -C "$REPO" status --porcelain -- "${PRODUCT[@]}" 2>/dev/null | sed 's/^...//' | tr '\n' ' ')
+    [ -z "$changed" ] || warn "uncommitted changes in ${changed% } are not installed (only HEAD is)"
+}
 
 usage() {
     sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -66,12 +107,17 @@ while [ $# -gt 0 ]; do
         --resident-name) RNAME=${2:?--resident-name needs a name}; shift 2 ;;
         --model) RMODEL=${2:?--model needs a value}; shift 2 ;;
         --effort) REFFORT=${2:?--effort needs a value}; shift 2 ;;
+        --stage-only) STAGE_ONLY=${2:?--stage-only needs a directory}; shift 2 ;;
         --yes|-y) YES=1; shift ;;
         --dry-run|-n) DRY=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "install.sh: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
 done
+if [ -n "$STAGE_ONLY" ]; then   # tests only
+    [ -d "$STAGE_ONLY" ] || { echo "install.sh: --stage-only: no such directory" >&2; exit 2; }
+    stage_code "$STAGE_ONLY"; exit $?
+fi
 # Both paths are substituted into sed expressions, unit files, sudoers and cron lines: anything outside a
 # plain path alphabet (space, | & % backslash, newline ...) would break the rendering or inject. Before any action.
 valid_path() {   # $1 value
@@ -90,6 +136,24 @@ CODE=${CODE%/}; STATE=${STATE%/}
 # dir inside one of them (e.g. --state /opt/atlas/atlas) would lose its baseline, config and history.
 # Real paths, so a symlink cannot hide the overlap. Checked before any action, dry run included.
 RCODE=$(realpath -m "$CODE"); RSTATE=$(realpath -m "$STATE")
+# D-AM-9: the state dir is chowned and chmodded as root: never a system directory, never somebody else's data.
+case $RSTATE in
+    /|/etc|/usr|/bin|/sbin|/lib|/lib[0-9]*|/boot|/dev|/proc|/sys|/run|/root|/home|/var|/var/lib|/var/log|/opt|/srv|/tmp|/var/tmp)
+        echo "install.sh: refusing: --state $STATE is a system directory; use a directory of its own" \
+             "(default /var/lib/atlas)" >&2; exit 2 ;;
+esac
+# An upgrade target holds files the installer or Atlas itself writes: sentinel.env, or (a state dir that lost its
+# config) the baseline, known-ips.txt or http-expected.json.
+is_atlas_state() {   # $1 real path
+    local f
+    for f in sentinel.env baseline.json known-ips.txt http-expected.json; do [ -e "$1/$f" ] && return 0; done
+    return 1
+}
+if [ -d "$RSTATE" ] && [ -n "$(ls -A "$RSTATE" 2>/dev/null)" ] && ! is_atlas_state "$RSTATE" \
+   && [ "$(stat -c %U "$RSTATE" 2>/dev/null)" != "$AUSER" ]; then
+    echo "install.sh: refusing: --state $STATE is a non-empty directory that is neither owned by $AUSER nor an" \
+         "Atlas state (no sentinel.env); it would be chowned and chmodded" >&2; exit 2
+fi
 case "$RCODE/" in
     "$RSTATE"/*) echo "install.sh: refusing: the code dir $CODE is inside (or equal to) the state dir $STATE;" \
                       "keep state in its own directory" >&2; exit 2 ;;
@@ -212,9 +276,20 @@ if [ "$AUSER" != root ]; then
     done
 fi
 
+warn_loose_code() {   # D-AM-9: an in-place install copies nothing, so it cannot fix ownership; say so loudly
+    local loose
+    loose=$(cd "$REPO" && find "${PRODUCT[@]}" \( ! -user root -o -perm /022 \) ! -type l -print 2>/dev/null | head -n 3)
+    [ -z "$loose" ] && return 0
+    warn "in-place install: these product files are not owned by root or writable by group/other, so the account" \
+         "that owns them can rewrite what runs as root (first three):"
+    printf '  %s/%s\n' "$REPO" "${loose//$'\n'/$'\n'  $REPO/}" >&2
+    warn "fix: chown -R root:root $REPO && chmod -R go-w $REPO  (or install to a separate --code dir)"
+}
+
 # --- 3. Code ------------------------------------------------------------------------------------
 if [ "$(realpath -m "$CODE")" = "$REPO" ]; then
     say "code already in place: $CODE"
+    warn_loose_code
 else
     say "copying the code to $CODE"
     run install -d -m 0755 "$CODE"
@@ -226,8 +301,12 @@ else
         if [ -e "$d" ] || [ -L "$d" ]; then run rm -rf "$d"; fi
     done
     run install -d -m 0755 "$NEW_DIR" "$OLD_DIR"
-    run cp -a "${PRODUCT[@]/#/$REPO/}" "$NEW_DIR/" || {
+    warn_uncommitted
+    stage_code "$NEW_DIR" || {
         echo "install.sh: copying the code failed; $CODE is unchanged" >&2; exit 1; }
+    # D-AM-9: root-owned, never group/other-writable: the agent account must not rewrite what runs as root
+    run chown -R root:root "$NEW_DIR" || { echo "install.sh: cannot make the new code root-owned; $CODE is unchanged" >&2; exit 1; }
+    run chmod -R go-w "$NEW_DIR" || { echo "install.sh: cannot make the new code read-only; $CODE is unchanged" >&2; exit 1; }
     for e in "${PRODUCT[@]}"; do
         if [ -e "$CODE/$e" ] || [ -L "$CODE/$e" ]; then
             run mv "$CODE/$e" "$OLD_DIR/$e" || { echo "install.sh: cannot move $CODE/$e aside" >&2; exit 1; }
@@ -241,21 +320,40 @@ fi
 
 # --- 4. State directory and the one config file --------------------------------------------------
 say "state directory $STATE"
-for d in "$STATE" "$STATE/jobs.d" "$STATE/bridges.d" "$STATE/pauses" "$STATE/snapshots" "$STATE/runtime"; do
-    run install -d -m 0750 -o "$AUSER" -g "$AGROUP" "$d"
+run install -d -m 0750 -o "$AUSER" -g "$AGROUP" "$STATE"
+# D-AM-9: the atlas account owns the state dir and can plant a symlink or hand over a directory; as root, install -d
+# and the later writes would chown or write through it. A subdir that is a symlink or not owned by it is skipped.
+SKIPPED=()
+safe_subdir() {   # $1 path: true when it is absent or a real directory owned by the atlas user
+    if [ -L "$1" ] || { [ -e "$1" ] && [ "$(stat -c %U "$1" 2>/dev/null)" != "$AUSER" ]; }; then
+        warn "skipping $1: it is a symlink or not owned by $AUSER; left as it is, nothing is changed through it"
+        SKIPPED+=("$1"); return 1
+    fi
+}
+for d in jobs.d bridges.d pauses snapshots runtime; do
+    safe_subdir "$STATE/$d" && run install -d -m 0750 -o "$AUSER" -g "$AGROUP" "$STATE/$d"
 done
 # State files are never group/other-writable (cron used to create them 0664 under a 002 umask). Regular files only,
 # same filesystem, symlinks not followed.
 loose=0
-[ -d "$STATE" ] && loose=$(find "$STATE" -xdev -type f -perm /022 | wc -l)
+[ -d "$STATE" ] && loose=$(find "$STATE" -xdev -type f ! -type l -perm /022 | wc -l)
 if [ "$DRY" -eq 1 ]; then
     say "state files made non-group-writable: would fix $loose (dry run)"
 else
     say "state files made non-group-writable: $loose"
 fi
-run find "$STATE" -xdev -type f -perm /022 -exec chmod go-w {} +
+# D-AM-9: skipped subdirs are pruned, symlinks are never touched
+prune=()
+for d in "${SKIPPED[@]}"; do prune+=(-path "$d" -o); done
+if [ "${#prune[@]}" -gt 0 ]; then
+    run find "$STATE" -xdev \( "${prune[@]}" -false \) -prune -o -type f ! -type l -perm /022 -exec chmod go-w {} +
+else
+    run find "$STATE" -xdev -type f ! -type l -perm /022 -exec chmod go-w {} +
+fi
 install_if_absent() {   # $1 source  $2 destination  $3 mode
-    if [ -e "$2" ]; then
+    if [ -L "$2" ]; then
+        warn "skipping $2: it is a symlink"
+    elif [ -e "$2" ]; then
         say "keeping existing $2"
     else
         run install -m "$3" -o "$AUSER" -g "$AGROUP" "$1" "$2"
@@ -269,7 +367,9 @@ is_example "$STATE/known-ips.txt" "$REPO/examples/known-ips.txt" && FRESH_IPS=1 
 is_example "$STATE/http-expected.json" "$REPO/examples/http-expected.json" && FRESH_HTTP=1 || FRESH_HTTP=0
 install_if_absent "$REPO/examples/known-ips.txt" "$STATE/known-ips.txt" 0640
 install_if_absent "$REPO/examples/http-expected.json" "$STATE/http-expected.json" 0640
-install_if_absent "$REPO/atlas/pauses/README.md" "$STATE/pauses/README.md" 0640
+if [[ " ${SKIPPED[*]} " != *" $STATE/pauses "* ]]; then
+    install_if_absent "$REPO/atlas/pauses/README.md" "$STATE/pauses/README.md" 0640
+fi
 
 # Runtime state used to live in a world-writable directory (default /var/tmp/sentinel). Move it into
 # $STATE/runtime once, but only a real directory (not a symlink) that the Atlas user owns: anyone else could have
@@ -285,6 +385,8 @@ overlaps() {   # $1 $2 real paths: equal, or one inside the other
 }
 if [ -e "$LEGACY" ] && { overlaps "$RLEGACY" "$RSTATE" || overlaps "$RLEGACY" "$RCODE"; }; then
     warn "legacy state $LEGACY overlaps the state dir $STATE or the code dir $CODE; not migrated and never removed"
+elif [[ " ${SKIPPED[*]} " == *" $STATE/runtime "* ]] && [ -e "$LEGACY" ]; then
+    warn "legacy state $LEGACY not migrated: $STATE/runtime was skipped (symlink or foreign owner)"
 elif [ -d "$LEGACY" ] && [ ! -L "$LEGACY" ] && [ "$(stat -c %U "$LEGACY")" = "$AUSER" ]; then
     say "migrating the legacy runtime state $LEGACY -> $STATE/runtime"
     migrated=1

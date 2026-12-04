@@ -147,9 +147,7 @@ class InstallUpgrade(unittest.TestCase):
         pauses = "%s/pauses" % self.state
         for ln in r.stdout.splitlines():
             if ln.startswith("[dry-run] install"):
-                self.assertNotIn(
-                    pauses, ln
-                )  # no install -d, no README.md write through the link
+                self.assertNotIn(pauses, ln)  # no install -d, no README.md write through the link
         self.assertIn("skipping %s" % pauses, r.stderr)
 
     def test_state_subdir_owned_by_another_user_is_skipped_with_a_warning(self):
@@ -178,11 +176,7 @@ class InstallUpgrade(unittest.TestCase):
     def test_ownership_fix_step_never_follows_symlinks(self):
         r = self.dry(user=ME)
         self.assertEqual(r.returncode, 0, r.stderr)
-        fix = [
-            ln
-            for ln in r.stdout.splitlines()
-            if ln.startswith("[dry-run] find") and "chmod" in ln
-        ]
+        fix = [ln for ln in r.stdout.splitlines() if ln.startswith("[dry-run] find") and "chmod" in ln]
         self.assertEqual(len(fix), 1, r.stdout)
         self.assertIn("-type l", fix[0])
 
