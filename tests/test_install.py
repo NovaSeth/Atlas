@@ -275,6 +275,7 @@ class InstallDryRun(unittest.TestCase):
         # seen on the test VM: a second `install.sh --yes` silently accepted the current state (with
         # any drift, an intruder's account included) as the new baseline
         self.state.mkdir()
+        (self.state / "sentinel.env").write_text("")  # D-AM-9: an upgrade target always has one
         (self.state / "baseline.json").write_text("{}")
         out = self.run_install("--yes")
         plan = "\n".join(self.planned(out))
@@ -593,6 +594,26 @@ class InstallHardening(unittest.TestCase):
             next(ln for ln in self.plan_lines(self.dry(co)) if " archive " in ln),
         )
 
+    def test_git_checkout_that_cannot_be_read_as_its_owner_is_refused(self):
+        """Fix round 2 F3: no runuser/setpriv in a git checkout: die, never fall back to the working tree."""
+        co = self.checkout(git=True)
+        bindir = Path(tempfile.mkdtemp(dir=self.tmp))
+        for tool in ("bash", "env", "git", "stat", "id", "realpath", "dirname", "ls", "sed", "tr", "cat", "mktemp",
+                     "rm", "head", "find", "tar", "install", "readlink", "mkdir", "cmp", "grep", "sort", "date",
+                     "uname", "tee", "wc", "basename", "cut", "awk", "hostname", "sleep", "touch", "cp", "mv"):
+            real = shutil.which(tool)
+            if real:
+                (bindir / tool).symlink_to(real)
+        env = dict(os.environ, ATLAS_INSTALL_FAKE_ROOT="1", PATH=str(bindir))
+        r = subprocess.run(
+            ["bash", str(co / "install.sh"), "--dry-run", "--code", str(self.tmp / "code"), "--state",
+             str(self.state), "--user", "atlas-test-nobody"],
+            capture_output=True, text=True, timeout=120, env=env,
+        )
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("util-linux", r.stderr)
+        self.assertNotIn("filtered copy", r.stdout)
+
     def test_staging_mode_is_said(self):
         self.assertIn("staging: git archive HEAD", self.dry(self.checkout(git=True)).stdout)
         self.assertIn(
@@ -671,6 +692,13 @@ class InstallHardening(unittest.TestCase):
         (self.state / "something").write_text("x")
         r = self.assert_state_refused(self.state)
         self.assertIn("state", r.stderr)
+
+    def test_foreign_state_with_only_a_baseline_is_refused(self):
+        """Fix round 2 F2 (D-AM-9): only sentinel.env marks an upgrade target of a foreign-owned dir."""
+        self.state.mkdir()
+        for f in ("baseline.json", "known-ips.txt", "http-expected.json"):
+            (self.state / f).write_text("{}")
+        self.assert_state_refused(self.state)
 
     def test_state_with_sentinel_env_is_accepted(self):
         self.state.mkdir()
