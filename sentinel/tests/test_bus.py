@@ -157,5 +157,106 @@ class FollowTests(BusBase):
         self.assertRegex(l2, r"^\d\d:\d\d CRITICAL a\.b: third \[dup:2\]$")
 
 
+class ReplayRotation(BusBase):
+    """T-AM-3 criterion 4: replay follows the inode chain across a rotation (D-AM-7), like follow_events."""
+
+    def replay(self, off, ino):
+        env = dict(self.env, SENTINEL_STATE_DIR=str(self.d / "state"), SENTINEL_WAKE_MAX_PER_HOUR="0")
+        seen = self.d / "seen"
+        seen.write_text("")
+        return subprocess.run(
+            [sys.executable, str(BUS_PY), "replay", str(self.d / "events.jsonl"), str(off), str(ino), str(seen)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        ).stdout.splitlines()
+
+    def ev(self, name):
+        bus.emit(make_event(sensor="atlas.patrol", what="thing %s" % name, fingerprint="t:%s" % name))
+
+    def rotate(self):
+        os.rename(self.d / "events.jsonl", self.d / "events.jsonl.1")
+
+    def test_4_events_written_to_the_old_generation_are_replayed_then_the_live_file(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = (path.stat().st_size, path.stat().st_ino)
+        self.ev("B")
+        self.rotate()
+        self.ev("C")
+        out = self.replay(*mark)
+        self.assertEqual(len(out), 2, out)
+        self.assertIn("thing B", out[0])
+        self.assertIn("thing C", out[1])
+
+    def test_4_two_rotations_replay_every_newer_generation_in_order(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = (path.stat().st_size, path.stat().st_ino)
+        self.ev("B")
+        self.rotate()
+        self.ev("C")
+        os.rename(path, self.d / "events.jsonl.1.new")
+        os.rename(self.d / "events.jsonl.1", self.d / "events.jsonl.2")
+        os.rename(self.d / "events.jsonl.1.new", self.d / "events.jsonl.1")
+        self.ev("D")
+        out = self.replay(*mark)
+        self.assertEqual(len(out), 3, out)
+        for name, line in zip("BCD", out, strict=True):
+            self.assertIn("thing %s" % name, line)
+
+    def test_4_the_marked_generation_is_gone_says_so_and_reads_the_live_file(self):
+        path = self.d / "events.jsonl"
+        self.ev("A")
+        mark = (path.stat().st_size, path.stat().st_ino)
+        self.ev("B")
+        self.rotate()
+        self.ev("C")
+        (self.d / "events.jsonl.1").unlink()
+        out = self.replay(*mark)
+        self.assertEqual(len(out), 2, out)
+        self.assertEqual(
+            out[0], "ATLAS SENSOR: bus rotated past the mark; events before the rotation were not replayed"
+        )
+        self.assertIn("thing C", out[1])
+
+    def test_2_follower_records_the_key_before_the_line_appears(self):
+        bus.emit(make_event(sensor="atlas.patrol", what="thing R", fingerprint="t:R"))
+        seen = self.d / "seen"
+        env = dict(self.env, SENTINEL_STATE_DIR=str(self.d / "state"), SENTINEL_WAKE_MAX_PER_HOUR="0")
+        p = subprocess.Popen(
+            [sys.executable, str(BUS_PY), "follow", "--seen-file", str(seen)],
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            first = p.stdout.readline()
+            p.kill()
+        finally:
+            p.kill()
+            p.wait()
+        self.assertIn("thing R", first)
+        self.assertRegex(seen.read_text(), r"^\d+ t:R\n$")
+
+    def test_follower_writes_the_mark_and_survives_unwritable_state(self):
+        path = self.d / "events.jsonl"
+        bus.emit(make_event(sensor="atlas.patrol", what="thing M", fingerprint="t:M"))
+        mark = self.d / "mark"
+        env = dict(self.env, SENTINEL_STATE_DIR=str(self.d / "state"), SENTINEL_WAKE_MAX_PER_HOUR="0")
+        args = ["follow", "--seen-file", str(self.d / "nodir" / "seen"), "--mark-file", str(mark)]
+        p = subprocess.Popen([sys.executable, str(BUS_PY), *args], env=env, stdout=subprocess.PIPE, text=True)
+        try:
+            lines = [p.stdout.readline(), p.stdout.readline()]
+            self.assertTrue(wait_for(lambda: mark.exists()))
+        finally:
+            p.kill()
+            p.wait()
+        self.assertEqual(lines[0].strip(), "ATLAS SENSOR: sensor state not saved (FileNotFoundError)")
+        self.assertIn("thing M", lines[1])
+        self.assertEqual(mark.read_text().split(), [str(path.stat().st_size), str(path.stat().st_ino)])
+
+
 if __name__ == "__main__":
     unittest.main()
