@@ -248,6 +248,33 @@ class State(Base):
         self.assertEqual(len(self.notices()), 1)
         self.assertTrue(all(re.fullmatch(r"[a-p]{12}", k) for k in json.loads(self.state_file().read_text())["sent"]))
 
+    def test_huge_and_mistyped_values_never_crash_the_loader(self):  # fix r1 F1
+        now = time.time()
+        good = bus.fp_digest("x")
+        big = "1" + "0" * 400  # a valid JSON integer too large for a float
+        raw = {
+            "last-mail-huge": '{"sent": {}, "last_mail": %s}' % big,
+            "sent-huge": '{"sent": {"%s": %s}, "last_mail": 0}' % (good, big),
+            "sent-string": '{"sent": {"%s": "12"}, "last_mail": 0}' % good,
+            "sent-list": '{"sent": {"%s": [1]}, "last_mail": 0}' % good,
+        }
+        for name, text in raw.items():
+            p = self.d / ("s-%s.json" % name)
+            p.write_text(text)
+            state, problem = bus_alerts.load_state(p, now)
+            self.assertTrue(problem, name)
+            self.assertEqual(state["sent"], {}, name)
+            self.assertEqual(state["last_mail"], 0.0, name)
+            self.state_file().write_text(text)
+            self.calls.unlink(missing_ok=True)
+            self.add(fp="auth.sudo.command:%s" % name)
+            rc, out = self.send()
+            self.assertEqual(rc, 0, name)
+            self.assertIn("state unreadable", out)
+            self.assertEqual(len(self.notices()), 1, name)
+        (self.state / "router-sent.json").write_text('{"a": %s, "b": "x", "c": 5}' % big)
+        self.assertEqual(bus_alerts._router_sent(self.state), {"c": 5.0})
+
     def test_state_file_mode_and_no_temp_left(self):
         self.add()
         self.send()
