@@ -84,6 +84,9 @@ DENY_TEXT = (
 AGENT_TAINT_MAX = 200  # subagents remembered per session; a full map gates every new subagent
 
 
+AGENT_SEEN_MAX = 200  # subagent ids remembered per session (FIFO); an evicted id is judged again, which is stricter
+
+
 SUBAGENT_DENY_TEXT = (
     "TAINT GATE: this subagent read untrusted data ({source}, {since}). Privileged or writing "
     "actions stay denied for the rest of its run; hand your findings back to the main session."

@@ -249,6 +249,28 @@ def mark_agent(state, aid, source):
     return state.update(agent_taint=m)
 
 
+def inherit_parent_taint(state, aid, agent_type):
+    """D-AM-22 (AG-4b): the first call of an unknown subagent reads the parent's record under the lock; a
+    gated parent marks the subagent (`parent-tainted`), so a later human clear of the parent does not
+    release it. The reader keys on the harness-set agent_type. Decided before the seen-map write, so a
+    failing write cannot skip it. True = marked now."""
+    if state.path is None or state.unknown is not None:
+        return False  # an unknown state gates every subagent already (agent_tainted)
+    with state:
+        seen = state.data.get("agent_seen")
+        seen = dict(seen) if isinstance(seen, dict) else {}
+        if aid in seen or state.unknown is not None:
+            return False
+        marked = False
+        if state.gated and agent_type != tg_core.READER_AGENT:
+            marked = mark_agent(state, aid, "parent-tainted") or _touch_agent_flag(state, aid)
+        seen[aid] = tg_core.now_iso()
+        while len(seen) > tg_core.AGENT_SEEN_MAX:
+            seen.pop(next(iter(seen)))
+        state.update(agent_seen=seen)
+    return marked
+
+
 def subagent_pre_tool_use(data, tool, ti, cwd):
     """A subagent that read untrusted data is gated like a tainted session for the rest of its run (also
     after a resume); its reads are remembered for its parent. A clean subagent is not gated."""
@@ -256,6 +278,8 @@ def subagent_pre_tool_use(data, tool, ti, cwd):
     agent_id = tg_state.safe_token(data.get("agent_id"), 64)
     state = tg_state.State(sid)
     bad = not isinstance(ti, dict)
+    if inherit_parent_taint(state, agent_id, data.get("agent_type")):
+        tg_state.log(sid, "PreToolUse", tool, "agent-inherit", "parent-tainted")
     tainted = agent_tainted(state, agent_id)
     if tainted is not None:
         if not (tool in tg_core.ALWAYS_READ_ONLY if bad else tg_classify.tainted_allows(tool, ti)):
