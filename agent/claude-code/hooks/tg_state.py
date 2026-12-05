@@ -123,6 +123,9 @@ _ARTIFACTS_FULL = False
 _ARTIFACTS_BAD = False
 
 
+REGISTRY_ENTRY_MAX = 4096
+
+
 def _read_registry(name):
     """(paths or None, full flag, bad): None with bad False = no registry file yet (the normal case)."""
     directory = os.environ.get("TAINT_STATE_DIR") or tg_core.STATE_DIR
@@ -139,7 +142,15 @@ def _read_registry(name):
         return None, False, True
     if not (isinstance(d, dict) and isinstance(d.get("paths"), list)):
         return None, False, True
-    return tuple(x for x in d["paths"] if isinstance(x, str) and x.startswith("/")), d.get("full") is True, False
+    full = d.get("full", False)
+    # D-AM-22 (fix r2): one entry that is not what add_artifacts writes (an absolute string, no NUL, bounded)
+    # or a non-bool flag makes the whole registry unreadable; dropping it would lose recorded copies
+    if not isinstance(full, bool) or not all(
+        isinstance(x, str) and x.startswith("/") and "\x00" not in x and len(x) <= REGISTRY_ENTRY_MAX
+        for x in d["paths"]
+    ):
+        return None, False, True
+    return tuple(d["paths"]), full, False
 
 
 def artifact_paths():
