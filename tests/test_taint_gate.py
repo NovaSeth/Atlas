@@ -2730,3 +2730,43 @@ def test_switch_env_needs_the_test_marker(monkeypatch):
     assert mod.switch_path() == "/etc/claude-taint-gate.off"
     monkeypatch.setenv("TAINT_GATE_TEST", "1")
     assert mod.switch_path() == "/etc/hostname"
+
+
+def _break_registry(gate, name, how):
+    gate.state_dir.mkdir(mode=0o700, exist_ok=True)
+    target = gate.state_dir / name
+    if how == "directory":
+        target.mkdir()
+    else:
+        target.write_text(how)
+    return target
+
+
+@pytest.mark.parametrize("how", ["directory", '{"paths": [', '{"paths": "x"}', "[]"])
+def test_unreadable_registry_taints_every_read(gate, how):
+    """AG-5a (D-AM-22): a registry that cannot be read must not read as empty (copies could be anywhere)."""
+    _break_registry(gate, "artifacts.json", how)
+    assert gate.tool("Read", {"file_path": "/home/tester/project/README.md"}) == "allow"
+    assert gate.state()["source"] == "registry-unreadable"
+    assert "registry-unreadable" in gate.log_text()
+
+
+def test_unreadable_latent_registry_taints_commands(gate):
+    _break_registry(gate, "latent.json", '{"paths": [')
+    assert gate.bash("uptime") == "allow"
+    assert gate.state()["source"] == "registry-unreadable"
+
+
+def test_missing_registry_is_normal_and_clean(gate):
+    assert gate.tool("Read", {"file_path": "/home/tester/project/README.md"}) == "allow"
+    assert gate.state() is None
+
+
+def test_unreadable_registry_is_never_rewritten(gate):
+    """AG-5a: no copy can be recorded into an unreadable registry, so the copy is denied; the file stays as it is."""
+    target = _break_registry(gate, "artifacts.json", '{"paths": [')
+    assert gate.bash("cp /var/log/auth.log /srv/x") == "deny"
+    assert target.read_bytes() == b'{"paths": ['
+    gate.prompt("Alice: ok")
+    assert gate.bash("tee /srv/y < /var/log/auth.log") == "deny"
+    assert target.read_bytes() == b'{"paths": ['
