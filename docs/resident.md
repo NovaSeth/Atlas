@@ -20,7 +20,7 @@ sudo usermod -aG atlas ops                 # read ALERT, events.jsonl, drift.log
 # state changes (bless, ack, delivered) are made as the atlas user, for example (the full /usr/bin/python3: the sudoers rule accepts only that path):
 sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py bless
 sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py ack
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered <sha256>   # from: sha256sum /var/lib/atlas/REPORT-TO-SEND, taken before delivering it
 ```
 
 Give the agent its instructions: point it at `/opt/atlas/AGENTS.md` (or paste the example block in section 8).
@@ -309,8 +309,8 @@ The full procedure is in `AGENTS.md` (and in the plugin's skill). In short:
 4. Decide: an explained change is blessed (`atlas.py bless`) and acknowledged (`atlas.py ack`); a real
    fault inside its mandate is fixed and verified; anything unexplained is reported as a possible intrusion and
    left unacknowledged, so escalation still reaches the human.
-5. Report: verdict, evidence, what it did, what it did not do. Deliver `REPORT-TO-SEND`, then run `atlas.py delivered` as the atlas user
-   (it deletes the file, appends a line to `drift.log` and emits an `atlas.report-delivered` event).
+5. Report: verdict, evidence, what it did, what it did not do. Deliver `REPORT-TO-SEND`, then run `atlas.py delivered <sha256>` as the atlas user with the `sha256sum` of the report you delivered
+   (it deletes the file only while it still has that sha256, appends a line to `drift.log` and emits an `atlas.report-delivered` event).
 
 `atlas.py ack` records the SHA-256 of the current ALERT content in `ALERT.acked` and tells the human who acknowledged it
 (the same trail as `bless`). Creating the file by hand is not recorded: escalation sends an "ack-unrecorded" notice for it.
