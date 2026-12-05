@@ -4,9 +4,59 @@ All notable changes to Atlas are listed here, one section per release tag
 ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style). The release number is the `VERSION` file;
 `python3 atlas/atlas.py --version` prints it. The bracketed IDs name the work item behind each line.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-05
 
-Nothing yet.
+### Added
+
+- [T-AM-8] SE-8: the LLM-free escalation mails alert-level bus events nobody handled, as one `bus-alert` notice (new `sentinel/bus_alerts.py`, state `runtime/bus-alerts.json` and `.lock`). Without a responsive resident (not configured, `RESIDENT-OFF`, `resident-dead`, `resident-unresponsive`) every `alert` or `critical` event of the last 6 h is due at once, also on a host that never had a resident; with a resident present an event is due after `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45, `0` = off) unless the resident re-armed its sensor or ran `ack` or `bless` after it. At most one notice per 30 minutes and 20 lines; at-least-once delivery (D-AM-20, D-AM-28).
+- [T-AM-8] `SENTINEL_BUS_ALERT_MAX_AGE` in `docs/configuration.md` and `examples/sentinel.env`; the log lines `bus alerts: ...`, `skipped: <step> (run budget spent, retried next run)`, `MAIL FAILED: <kind>` and `resident sensor: start time not readable` (D-AM-20).
+- [T-AM-12] `atlas.py delivered` deletes `REPORT-TO-SEND` after the resident delivered it (re-reads mtime and bytes right before the unlink, exit 3 when the patrol rewrote it, exit 1 when there is no file), appends a `drift.log` line and emits the `atlas.report-delivered` bus event; the resident sudoers alternation is `(show|check|bless|ack|delivered)` (AG-9; D-AM-23).
+- [T-AM-10] The snapshot gains the `groups` and `persist_files` sections: group membership including primary-gid members and gid-0 groups, and mode, owner and hash of the files in `sshd_config.d`, `profile.d`, `cron.hourly`, `cron.daily`, `cron.weekly`, `cron.monthly` and of `/etc/crontab`; unit drop-ins are hashed and symlinked units recorded; keys in `authorized_keys2` are merged into the account's fingerprints (AT-7, AT-8; D-AM-24, D-AM-27, D-AM-30).
+- [T-AM-11] The taint gate treats mail spools, container logs (`docker`, `podman`, `nerdctl`, `kubectl`, `crictl`, `ctr`, compose, `docker cp` out) and mail readers as untrusted sources; it tracks background Bash by task id, output file and notification; `dpkg-query -W` read-only forms are allowed while tainted (AG-3, AG-6, AG-9; D-AM-22, D-AM-29).
+- [T-AM-13] README, architecture, security, quickstart and compatibility docs describe all of the above; a test requires the `[0.5.0]` section to carry upgrade notes (D-AM-3).
+
+### Changed
+
+- [T-AM-8] The escalation steps run in a fixed order (checks, alarms, acknowledgement notice, bus alerts, drain, digest, result) and each retry-safe step gets `min(cap, rest of the 240 s run budget)` or is skipped; `TimeoutStartSec` of `sentinel-escalation.service` is `300` (was `120`); the heartbeat GET runs before the `ok (` line, which stays the last line of a clean run (D-AM-20).
+- [T-AM-9] The installer fails closed: every system change goes through one wrapper, the first failed step stops the run with `install: step <name> failed (exit <n>); changed so far: <list>` on stderr and exit 1 (2 stays for usage errors). The sudoers drop-in is staged, validated with `visudo -cf` and renamed; a template that renders empty or leaves a placeholder stops the install; `--with-apache` needs `a2disconf` and a passing `apache2ctl configtest` before it starts and disables the snippet again when the test fails afterwards (IN-5, B-AM-5; D-AM-25, D-AM-26).
+- [T-AM-9] A re-run with a kept `/etc/atlas/resident.env` reports the values of the file (last assignment wins, as the launcher reads it) and lists explicit flags that differ as ignored; the heading and the bypass warning follow the file (IN-8; D-AM-26).
+- [T-AM-10] The `ssh_logins` sensor reads the journal units `ssh` and `sshd`; the `silent` verdict looks only at lines whose source is `systemd[1]:`; an error in `persist_files` makes only that path UNKNOWN (error key `section:path`), the rest of the diff is still shown (AT-4b, AT-8; D-AM-24, D-AM-27).
+- [T-AM-10] The sudoers example: three lines changed (`journalctl -u ssh -u sshd`, `test -s` and `ssh-keygen -lf` accept `authorized_keys2`), one added (`sha256sum` for the six persistence directories and `/etc/crontab`, used only after a permission error) (D-AM-24).
+- [T-AM-11] While tainted, only the subagent `atlas-resident:log-reader` may be launched (a bare `log-reader` is denied) and `TaskStop` is denied; a subagent first seen under a tainted parent starts tainted (AG-4, AG-12; D-AM-22, D-AM-29).
+- [T-AM-11] The gate follows `cd` (not `CDPATH`) and the directory options `env -C`, `sudo -D`, `--chdir`, and joins backslash-newline before it classifies (AG-10; D-AM-22).
+- [T-AM-12] The alert procedure texts (skill, `AGENTS.md`, `docs/resident.md`) name `atlas-resident:log-reader`, use `untrusted-export` instead of a grep in the main session, say how `REPORT-TO-SEND` is deleted and say that an unhandled alert-level event is mailed after `SENTINEL_BUS_ALERT_MAX_AGE` minutes (AG-9; D-AM-23).
+- [T-AM-12] The live stream reads `ssh.service` and `sshd.service`; an `Accepted` line from either unit gives the same event (AT-8; D-AM-24).
+- [T-AM-13] Documented: the HTTP probes alarm on the first failed patrol, there is no hysteresis (D-AM-21; no code changed).
+
+### Fixed
+
+- [T-AM-9] A `crontab -l` that fails for any reason other than "no crontab for the user" never rewrites the crontab, and `uninstall.sh` reads the crontab once and exits 1 instead of printing `done` when it could not handle it (IN-5; D-AM-25).
+- [T-AM-9] A failed `useradd`, `daemon-reload` or unit render no longer ends in a `done` and a green summary; the summary lists only steps that completed (IN-5; D-AM-25).
+- [T-AM-8] A state or router value too large for a float no longer crashes the bus alert state loader; a router entry dated in the future cannot silence a `critical` (D-AM-28).
+- [T-AM-11] `taint-registry remove` no longer follows a symlink, keeps the owner and mode of the registry and exits 1 when the lock file is missing; a registry that cannot be read, or holds an invalid entry, taints every read instead of being treated as empty (AG-5; D-AM-22).
+- [T-AM-11] `start-resident.sh` compares the screen session name as a string (AG-17; D-AM-22).
+- [T-AM-10] The `groups` section lists a user whose primary group has the user's name (D-AM-30).
+
+### Security
+
+- [T-AM-11] The `TAINT_SWITCH` override of the emergency switch file is honoured only with `TAINT_GATE_TEST=1`; in production only `/etc/claude-taint-gate.off` counts (AG-13; D-AM-22).
+- [T-AM-8] Bus text in the `bus-alert` mail is cleaned and bounded (200 characters per line), never reaches the subject, and the state is keyed by a digest of the fingerprint, never by text (D-AM-20).
+- [T-AM-9] A sudoers file that fails validation is never installed and the staged `.atlas.new` is removed (D-AM-25).
+- [T-AM-10] The persistence files are read without sudo (`lstat`, `O_NOFOLLOW` open) and `sudo sha256sum` is used only after a permission error and only for a path that matches the sudoers pattern (D-AM-24, D-AM-27).
+- [T-AM-12] The resident account can delete a delivered report without write access to the state directory, through one fixed sudoers alternation (D-AM-23).
+
+### Upgrade notes
+
+- Run from the new checkout of the tag (verify it first, see the README): `sudo ./install.sh --with-apache --install-cron`. Re-running `install.sh` is required: it re-renders the escalation unit (`TimeoutStartSec=300`, then `daemon-reload`), installs the new `sentinel/bus_alerts.py` with the code, and installs the sudoers drop-in with **3 lines changed and 1 added** (verbatim in `examples/sudoers.d/atlas`). The installer now stops at the first failed step and prints the step and the list of changes: fix the cause and run it again. It writes a `visudo -cf`-validated file or nothing.
+- The first `atlas.py check` after the upgrade shows drift once: `+ ADDED groups`, `+ ADDED persist_files`, `accounts.<user>.keys ... [authorized_keys2]` on a host that has that file, plus the changed escalation unit file and the sudoers drop-in. Review it with `atlas.py show`, then `bless` once.
+- The first escalation run after the upgrade can send one `bus-alert` notice that lists the unhandled alert-level events of the last 6 hours (at most 20 lines; the rest follows later). On a host without a resident every such event is listed.
+- Restart the resident session (`sudo systemctl restart atlas-resident.service`) to load plugin 0.5.0 (the gate and the skill changed).
+- A copy of the reader under the bare name `log-reader` no longer works while the session is tainted: use the plugin's `atlas-resident:log-reader`.
+- If `gate.log` shows `registry-unreadable`, the copy registry is unreadable or root-owned (an older `taint-registry remove` run as root left it so): `chown` `~/.claude/taint/artifacts.json` and `~/.claude/taint/.lock` to the account that runs the gate. `taint-registry remove` needs the `.lock` file to exist.
+- `--with-apache` now needs `a2disconf` (the package that has `a2enconf`) and a passing `apache2ctl configtest` before the install starts.
+- Optional: `SENTINEL_BUS_ALERT_MAX_AGE` in `sentinel.env` (minutes an alert-level event may wait for the resident; default 45, `0` = the age rule is off and only a missing or unresponsive resident triggers the notice).
+- `REPORT-TO-SEND` is deleted with `/usr/bin/python3 <code>/atlas/atlas.py delivered` (run as the Atlas user through sudo, like `ack`): re-install your resident sudoers drop-in from `examples/sudoers.d/atlas-resident`, whose alternation is now `(show|check|bless|ack|delivered)`.
+- Hosts without a resident now get alert-level notices too: with no resident configured or responsive the notice is sent whatever `SENTINEL_BUS_ALERT_MAX_AGE` says.
 
 ## [0.4.0] - 2026-12-05
 

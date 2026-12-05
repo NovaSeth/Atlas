@@ -67,7 +67,7 @@ C4Container
         Container(outbox, "runtime/outbox", "files", "Notices waiting for delivery")
         Container(patrol, "patrol.sh", "cron, 30 min", "Sensors and ALERT")
         Container(alert, "ALERT", "file", "Current findings, ack, episode")
-        Container(esc, "escalation.sh", "systemd timer, 10 min", "Heartbeat checks, mail, drain outbox, digest")
+        Container(esc, "escalation.sh", "systemd timer, 10 min", "Heartbeat checks, mail, unhandled alert events, drain outbox, digest")
         Container(sensor, "session-sensor.sh", "background command of the agent", "One redacted line per change")
     }
     Boundary(agentz, "AI agent session (optional)") {
@@ -86,6 +86,7 @@ C4Container
     Rel(patrol, sudo, "measurements")
     Rel(alert, esc, "age, ack")
     Rel(bus, router, "critical events")
+    Rel(bus, esc, "alert events nobody handled")
     Rel(router, outbox, "when no channel accepts")
     Rel(outbox, esc, "drain")
     Rel(esc, mta, "mail")
@@ -127,6 +128,20 @@ language setting. Everything inside a section comes from the message catalog (`i
 The patrol also runs every executable `bridges.d/*` (report bridges, see configuration). It never changes the
 baseline: only `atlas.py bless` does, run deliberately by a human or the resident after a change is understood.
 
+### The snapshot sections
+
+`atlas.py snap` measures the machine's identity in sections; `check` diffs each against `baseline.json`. Two sections were added in 0.5.0:
+
+- `groups`: every group that has a member (the member list of `/etc/group` plus every user whose primary gid is the group's, whether or not the user name equals the group name) and every group with gid 0. An unreadable `/etc/group` or `/etc/passwd`, or a malformed line, is a section error.
+- `persist_files`: for the files in `sshd_config.d`, `profile.d`, `cron.hourly`, `cron.daily`, `cron.weekly`, `cron.monthly` (dotfiles included, not recursive) and for `/etc/crontab`: mode, owner and a hash, never a size or a time (`vitals` is the only section with volatile numbers). More than 500 entries in one directory gives the fixed text `more than 500 entries, not hashed` (equal on every run); a file over 64 MiB is UNKNOWN for that path. Unit drop-ins (`<unit>.d/*.conf`) are hashed with the units; a symlinked `.d` directory or unit is recorded as a link with its owner.
+
+Files are read without `sudo` when the Atlas account may read them (`lstat`, then an `O_NOFOLLOW` open and a check that the opened file is the one `lstat` saw). Only on a permission error, and only when the path matches the sudoers pattern, `sudo sha256sum <path>` is used. An error is kept per path: the error key is `section:path` (for example `persist_files:/etc/cron.d/x`), so one unreadable file makes that path UNKNOWN, not the whole section; the rest of the diff is still printed, exit 2, and `bless` stays refused.
+The first `check` after an upgrade shows `+ ADDED groups` and `+ ADDED persist_files` (and `[authorized_keys2]` fingerprints on hosts that have that file); review and `bless` once. A symlink swapped in between the `lstat` and the `sudo sha256sum` is a known time-of-check gap: only 16 hex characters of the hash are kept. Not covered: per-connection `sshd@<n>.service` units, a custom `AuthorizedKeysFile`, groups from NSS.
+
+The `silent` verdict (a timer-started service that ended in error) reads only journal lines whose source is `systemd[1]:`: a line the service itself printed (stdout) can never make a verdict. `ssh_logins` reads the journal units `ssh` and `sshd`.
+
+HTTP probes alarm on the first failed patrol, by design (D-AM-21): there is no hysteresis. The owner prefers an outage reported at once to fewer wakes; the cost is one wake per transient probe failure.
+
 The `services.running` list leaves out `user@<uid>.service` (uid 0 to 4294967294), the per-login systemd user manager that
 starts at a user's first login and stops at the last logout; otherwise every SSH session would show as drift. A
 baseline recorded before this rule that still lists the unit does not drift: `check` ignores it on both sides.
@@ -153,19 +168,26 @@ Every sensor obeys all of this; code that does not is a script that sometimes sa
   alert whose text changes every run still escalates.
 - `ALERT.acked` acknowledges: valid only while it is at least as new as `ALERT`. New content needs a new ack. Create it with `/usr/bin/python3 atlas/atlas.py ack` (records who and when); a bare `touch` still works but triggers one "ack-unrecorded" notice.
 - A clean run removes `ALERT` and ends the episode: an alarm must be able to go out on its own.
+- `REPORT-TO-SEND` (the bridges' sections) is written by the patrol as the Atlas user. The resident cannot delete a file in that directory, so after delivering it runs `atlas.py delivered` (through the resident sudoers rule, like `ack`): it compares the file's mtime and bytes again right before the unlink (a patrol that rewrote it in between wins: the file stays, exit 3), deletes it, appends a `report delivered by <who>: <bridge names> (sha256 <12 hex>)` line to `drift.log` and emits the `atlas.report-delivered` bus event (who, up to 20 bridge names, sha256). No file: exit 1. It never mails (D-AM-23).
 
 ## The real-time layer (`sentinel/`)
 
-- `stream.py` (systemd, `Type=notify`, watchdog) follows `journalctl -f` for `ssh.service`, `sudo`, PID 1 and the
+- `stream.py` (systemd, `Type=notify`, watchdog) follows `journalctl -f` for `ssh.service` and `sshd.service` (the unit is named differently on different distributions; an `Accepted` line from either gives the same event), `sudo`, PID 1 and the
   kernel, and `tail -F` on the Apache sensitive-path log. A `2xx` answer for a sensitive path is `critical`, or `warning` with `fallback` evidence when it looks like a catch-all page (`text/html` on a path that is not HTML by nature, or a body size already seen for two or more distinct sensitive paths on the vhost within 24 h; the memory is in-process). The snippet logs `"%{Content-Type}o"`; operators redeploy it (`a2enconf sentinel-sensitive`, `apache2ctl configtest`, `systemctl reload apache2`), the old format keeps working with the size rule only. It requires journald's trusted fields (`_SYSTEMD_UNIT`,
   `_PID`, `_TRANSPORT`), so a user cannot forge an alert by logging a look-alike line. A source unreadable for more
   than 5 minutes raises an `alert` with confidence `unknown`: a dead follower must never look like silence.
 - `router.py` (inside the daemon) handles `critical` events: when the resident is absent - not alive, switched off
   with `RESIDENT-OFF`, or not configured at all - it notifies the human at once, at most once per fingerprint per 6 h.
   A failed delivery is not recorded, so the next event retries.
-- `escalation.sh` (systemd timer, every 10 minutes, no LLM) reports six kinds of problem: `patrol-missing` and `patrol-silent` (no patrol heartbeat, or older than 45 minutes), `stream-silent` (stream heartbeat missing or older than 5 minutes), `resident-dead` (configured but not alive), `resident-unresponsive` (unit active, no `session-sensor.sh` in its cgroup for `SENTINEL_RESIDENT_SENSOR_MAX_AGE` minutes; the router then treats the resident as absent) and `alert-unacked` (an alert unacknowledged for more than 45 minutes). Exit codes: **1 = a problem was reported** (the unit sets `SuccessExitStatus=1`, so a working alarm is not a failed unit), **2 = it could not do its job** (no recipient, or an unsafe state directory), any signal is a failure. One mail per kind per 6 hours; a marker lives only while its kind is a
-  problem. With no recipient configured (neither a mail address nor a notify command) it exits 2 and says so in its
+- `escalation.sh` (systemd timer, every 10 minutes, no LLM) runs its steps in a fixed order: the checks, the alarms (markers cleaned, mails sent), the acknowledgement notice, the bus alerts, the outbox drain, the daily digest, and last the result line (`ok (` on a clean run, after the optional heartbeat GET). Every step that can be retried safely gets `min(its cap, what is left of the run budget)` seconds or is skipped with `skipped: <step> (run budget spent, retried next run)`: the caps are mail 30 s, notify 20 s, probe 10 s, ping 20 s, drain, digest and bus alerts 60 s each, the run budget 240 s and the smallest slice 10 s; the unit allows `TimeoutStartSec=300`, still below the 10-minute timer (D-AM-20). It reports six kinds of problem: `patrol-missing` and `patrol-silent` (no patrol heartbeat, or older than 45 minutes), `stream-silent` (stream heartbeat missing or older than 5 minutes), `resident-dead` (configured but not alive), `resident-unresponsive` (unit active, no `session-sensor.sh` in its cgroup for `SENTINEL_RESIDENT_SENSOR_MAX_AGE` minutes; the router then treats the resident as absent) and `alert-unacked` (an alert unacknowledged for more than 45 minutes). Exit codes: **1 = a problem was reported** (the unit sets `SuccessExitStatus=1`, so a working alarm is not a failed unit), **2 = it could not do its job** (no recipient, or an unsafe state directory), any signal is a failure. One mail per kind per 6 hours; a marker lives only while its kind is a
+  problem. A mail that could not be sent is logged as `MAIL FAILED: <kind>`. With no recipient configured (neither a mail address nor a notify command) it exits 2 and says so in its
   log: never "ok".
+- **Bus alerts** (`sentinel/bus_alerts.py`, called once per run, D-AM-20). The router mails only `critical` events; an `alert` event reached a live session only. This step reads the bus (the live file and the three rotated generations, only lines that can matter) for `alert` and `critical` events of the last 6 hours, except the patrol's own (`atlas.patrol`; ALERT and `alert-unacked` cover it) and a `critical` the router already mailed. With the resident absent (not configured, `RESIDENT-OFF`, `resident-dead` or `resident-unresponsive` this run) every such event is due; with a resident present an event is due when it is older than `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45, `0` = never) and not handled: handled means the resident's session sensor started after the event (measured from `/proc` when the sensor check runs; otherwise only the age rule applies) or an `atlas.ack` or `atlas.bless` event is at or after it. One `bus-alert` notice (severity `alert`) lists at most 20 events; the rest is counted (`more N`), not recorded, and comes in a later notice; one notice per 30 minutes; one mention per fingerprint per 6 hours. Without a recipient the step does not run. A lost delivery exits 1 and records nothing; a kill between the send and the save of the state re-sends once (at-least-once). The event text is cleaned and bounded (200 characters), never reaches the subject, and the state is keyed by a digest of the fingerprint, never by text.
+
+  | State file | Content |
+  |---|---|
+  | `runtime/bus-alerts.json` | the digests already mentioned (at most 5000, entries older than 6 h pruned) and the time of the last notice; read strictly (a hostile or unreadable file gives a fresh state, a problem text in the notice and a notice anyway); written as a temp file and renamed, mode 0640 |
+  | `runtime/bus-alerts.lock` | the lock that keeps two runs apart (a second run waits at most 5 s, then prints `bus alerts: busy (another run)`) |
 - `session-sensor.sh --once` runs as a background command of the AI agent (Claude Code: Bash with
   `run_in_background`; `--reset` on the first arm of a session) and prints the first burst, then exits, which wakes
   the agent: one turn per event, zero on a quiet day. It remembers what it printed, so a re-arm without `--reset`
@@ -186,7 +208,7 @@ One JSON object per line in `$SENTINEL_ATLAS/events.jsonl`, appended under `floc
 | Field | Rule |
 |---|---|
 | `sensor`, `what`, `fingerprint` | required, non-empty strings |
-| `severity` | `info` · `warning` · `alert` · `critical`. Only `alert`+ wakes the resident; only `critical` can reach the human directly |
+| `severity` | `info` · `warning` · `alert` · `critical`. Only `alert`+ wakes the resident; only `critical` reaches the human directly, an `alert` that nobody handled reaches the human through the escalation (`bus-alert` notice) |
 | `confidence` | `measured` · `inferred` · `unknown` |
 | `fingerprint` | names **what** happened, never **when**: the validator rejects anything that looks like a date, a clock time or an epoch, so repeats deduplicate |
 | `message` | optional sentence for the human, from the catalog. The older name `message_pl` is still accepted for one release |
@@ -259,7 +281,7 @@ text. The alerting path itself stays LLM-free, so a manipulated agent cannot sto
 | one sensor | the patrol: exit 2 or time limit | an `UNKNOWN: <sensor>` section in ALERT |
 | the patrol or cron | escalation: heartbeat older than 45 min | mail (and notify command) |
 | the stream daemon | systemd watchdog restarts it; escalation: heartbeat older than 5 min | restart, then mail |
-| the resident | router (critical events) and escalation (`resident-dead`, `resident-unresponsive`, or `alert-unacked`) | notify / mail the human |
+| the resident | router (critical events) and escalation (`resident-dead`, `resident-unresponsive`, `alert-unacked`, and the `bus-alert` notice for alert-level events nobody handled) | notify / mail the human |
 | the escalation run itself | systemd: exit 1 is a reported problem (success), exit 2 or a signal is a failure | the unit shows `failed`; the cause is in the escalation log |
 | the escalation timer | nothing on this host, unless you opt in: with `SENTINEL_HEARTBEAT_URL` set, every clean escalation run makes one GET to that URL (empty by default, nothing is sent) | configure a dead-man check at the receiver that alarms when the GET stops arriving |
 | the whole machine | nothing on this host | out of scope: a host cannot report its own death; an intruder who edits or deletes local files is not stopped either, so forward the logs below |

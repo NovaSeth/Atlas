@@ -24,9 +24,9 @@ Read by `taint_gate.py` and its `tg_*.py` modules (events `PreToolUse`, `PostToo
 | `tool_name` | which tool is about to run or has run |
 | `tool_input` | the command, path or sub-agent type being judged |
 | `tool_use_id` | pairing a tool call with its result |
-| `tool_response` | the result of a tool, to decide whether untrusted data was read |
+| `tool_response` | the result of a tool, to decide whether untrusted data was read. For a Bash call with `run_in_background` the gate looks for `backgroundTaskId` (a field of the tool result in the session transcript; **not yet confirmed in a hook payload**: when it is missing the gate cannot track the task and refuses further untrusted background launches) |
 | `agent_id` | present inside a sub-agent: its taint is tracked apart from the parent's |
-| `agent_type` | which sub-agent (the quarantined reader is allowed) |
+| `agent_type` | which sub-agent: only the plugin's reader, `atlas-resident:log-reader` (namespaced), is allowed while tainted; a bare `log-reader` is not. The namespaced value is the one the plugin manifest and the agent file give; it was seen in a subagent's transcript record, not yet in a hook payload (the fallback is harmless: the reader's tools are all allowed while tainted) |
 | `prompt` | the text of a submitted prompt, matched against the transcript |
 | `prompt_id` | links the prompt to its transcript record |
 | `transcript_path` | the session transcript, read to prove a prompt came from a person |
@@ -42,7 +42,11 @@ record, newest first, the last 200 lines are probed for shape):
 | `type: user` | `promptId`, `promptSource` (`typed` or `queued`), `origin` (absent, `"human"` or `{"kind": "human"}`), `message.content` (text and image blocks only), `timestamp`, `sessionId` | a prompt typed by a person |
 | `attachment` of type `queued_command` | `prompt`, `humanTurn` (must be true), `origin` (`"human"` or `{"kind": "human"}`), `delivery_id`, `commandMode` (`prompt`), `timestamp` | a message typed while the agent was busy |
 | `queue-operation` with `operation: remove` | `deliveryId`, `timestamp` | the moment a queued message was handed to the model (must be within 10 s) |
-| `<task-notification>` envelope in the prompt text | `<task-id>` | a background-task notice: never counts as human, even when it looks like one |
+| `<task-notification>` envelope in the prompt text | `<task-id>` | a background-task notice: never counts as human, even when it looks like one. Its head (the task id and the output file) is also how the gate learns that a background task has finished and where its output is |
+
+## Background tasks and their output
+
+Background Bash is tracked by `backgroundTaskId` (from the result of the launching call), the task's output file and the task notification. The field names of the output-reading tools are **unverified**: the gate tries `task_id` for `TaskOutput` and `bash_id` for `BashOutput`; when it finds no usable id while a background task is tracked, it taints the read. A harness that renames these fields therefore makes the gate stricter, never looser.
 
 ## What happens when a field changes
 
@@ -76,7 +80,7 @@ process, not by the message, so a user cannot forge them.
 
 | Field | Used for | Debian 13 (measured 2026-10-29) |
 |---|---|---|
-| `_SYSTEMD_UNIT` | selects `ssh.service` | present |
+| `_SYSTEMD_UNIT` | selects `ssh.service` and `sshd.service` (the name differs between distributions) | present |
 | `_PID` | PID 1 = systemd failures | present |
 | `_TRANSPORT` | `kernel` messages | present |
 | `_UID` | sudo sender must be the invoking user | present |

@@ -115,6 +115,16 @@ the real run with the defaults (code in `/opt/atlas`, state in `/var/lib/atlas`,
 sudo ./install.sh --install-cron
 ```
 
+The installer stops at the **first step that fails**. It then prints one block on stderr and exits with 1:
+
+```
+install: step <name> failed (exit <n>); changed so far: <list of the steps that had already changed something>
+```
+
+The exit codes: `0` the install finished (`done` is the last line), `1` a step failed (the block names it and lists what had changed), `2` you gave an option it refuses, so nothing was done. **Fix the cause and run the same command again**: every step can be repeated, and the list shows what the first run left behind. Two things it never does after a failure: install a sudoers file that fails `visudo -cf`, and overwrite a crontab it could not read.
+
+If you add `--with-apache` (the Apache snippet for the sensitive-path sensor), the installer first needs `a2disconf` (the same package as `a2enconf`) and a passing `sudo apache2ctl configtest`; without them it stops before it changes anything. If the configuration test fails after the snippet was enabled, the installer disables the snippet again and does not reload Apache.
+
 At the end the installer takes a first snapshot of the machine and asks:
 
 ```
