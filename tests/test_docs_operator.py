@@ -91,3 +91,40 @@ class OperatorDocs(unittest.TestCase):
         self.assertIn("verify-tag", r)
         self.assertIn("Conventional Commits", r)
         self.assertNotIn("Subagent calls are not gated", r)
+
+
+class ProcedureTexts(unittest.TestCase):
+    """D-AM-23, D-AM-24 and T-AM-8: the three procedure texts name the real tools and the whole escalation rule."""
+
+    NAMES = ("AGENTS.md", "docs/resident.md", "agent/claude-code/skills/atlas-resident/SKILL.md")
+
+    def test_texts_name_the_quarantined_reader_the_export_tool_and_the_delivered_verb(self):
+        for name in self.NAMES:
+            text = DOCS[name]
+            self.assertIn("atlas-resident:log-reader", text, name)
+            self.assertIn("untrusted-export", text, name)
+            self.assertIn("atlas.py delivered", text, name)
+
+    def test_no_bare_reader_name_in_a_command_or_subagent_position(self):
+        for name in self.NAMES:
+            self.assertNotRegex(DOCS[name], r"`log-reader`", name)
+            self.assertNotRegex(DOCS[name], r"(?<!atlas-resident:)log-reader subagent", name)
+
+    def test_no_grep_of_a_log_in_the_main_session_and_no_delete_by_hand(self):
+        for name in self.NAMES:
+            self.assertNotIn("grep -F", DOCS[name], name)
+            self.assertNotIn("then delete it", DOCS[name], name)
+        for name in ("README.md", "docs/configuration.md", "examples/bridges.d/README.md"):
+            text = (ROOT / name).read_text()
+            self.assertNotRegex(text, r"delete (it )?after delivering|then delete it|and then\s+deletes", name)
+
+    def test_resident_doc_names_the_once_sensor_not_a_monitor_tool(self):
+        self.assertNotIn("its Monitor tool", DOCS["docs/resident.md"])
+        self.assertIn("--once", DOCS["docs/resident.md"].split("## 1.", 1)[0])
+
+    def test_unhandled_bus_alert_sentence_is_in_all_three(self):
+        for name in self.NAMES:
+            text = " ".join(DOCS[name].split())
+            self.assertIn("SENTINEL_BUS_ALERT_MAX_AGE", text, name)
+            self.assertIn("45 minutes", text, name)
+            self.assertIn("mailed at once", text, name)
