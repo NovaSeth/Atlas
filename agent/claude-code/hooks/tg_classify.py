@@ -238,7 +238,23 @@ READERS = frozenset(
 WRAPPERS = frozenset({"sudo", "doas", "env", "nice", "nohup", "timeout", "stdbuf", "ionice", "command", "exec", "time"})
 
 
-WRAPPER_VALUE_OPTS = frozenset({"-u", "-g", "-h", "-p", "-C", "-D", "-r", "-t", "-U", "-n", "-s", "-k", "-c"})
+# D-AM-12: a per-wrapper table; an option takes a value only where that wrapper's option really does.
+# Flags such as `sudo -n`, `sudo -E`, `time -p`, `command -p` take none. An unknown option is a flag: a wrong guess
+# can only make the effective program look different, and every non-exempt command is scanned word by word anyway.
+WRAPPER_VALUE_OPTS = {
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-R", "-T"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S"}),
+    "nice": frozenset({"-n"}),
+    "timeout": frozenset({"-k", "-s"}),
+    "stdbuf": frozenset({"-i", "-o", "-e"}),
+    "ionice": frozenset({"-c", "-n", "-p", "-P", "-u"}),
+    "exec": frozenset({"-a"}),
+    "time": frozenset({"-f", "-o"}),
+}
+WRAPPER_LONG_VALUE_OPTS = frozenset(
+    {"--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user", "--unset", "--signal"}
+)
 
 
 GLOB_ROOTS = (
@@ -263,8 +279,13 @@ def effective_program(words):
             continue
         if b in WRAPPERS:
             i += 1
+            value_opts = WRAPPER_VALUE_OPTS.get(b, frozenset())
             while i < len(words) and words[i].startswith("-"):
-                i += 2 if words[i] in WRAPPER_VALUE_OPTS else 1
+                if words[i] == "--":
+                    i += 1
+                    break
+                takes = words[i] in value_opts or words[i] in WRAPPER_LONG_VALUE_OPTS
+                i += 2 if takes else 1
             if b == "timeout" and i < len(words):
                 i += 1  # duration
             continue
@@ -511,11 +532,17 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
         or _dests_blocked(toks, cwd)
         or not exempt_ok
     )  # R1, R5
-    for seg, sep in tg_lexer.segments_with_sep(toks):
-        pairs = _seg_words(seg)[:WORDS_PER_SEGMENT_MAX]
+    seg_list = list(tg_lexer.segments_with_sep(toks))
+    # S-F3 (D-AM-12): the name-argument exemption needs ONE simple command with no code-running construct
+    simple = len(seg_list) == 1 and not _code_runs_in(cmd) and "\n" not in cmd
+    for seg, sep in seg_list:
+        all_pairs = _seg_words(seg)
+        pairs = all_pairs[:WORDS_PER_SEGMENT_MAX]
         wobjs = [w for w, _ in pairs]
         if not wobjs:
             continue
+        # D-AM-14: the exemption needs every word literal (single quotes are data) and none cut off by the limit
+        plain = simple and len(all_pairs) <= WORDS_PER_SEGMENT_MAX and all(_plain_word(w) for w in wobjs)
         words = [w.text() for w in wobjs]
         pi, prog = effective_program(words)
         data_seg = _is_data_segment(
@@ -534,7 +561,7 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
                             return src
         if prog == "untrusted-export":
             continue
-        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok)
+        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, plain)
         if src:
             return src
     return None
@@ -559,10 +586,190 @@ def _data_words(pairs, words, pi, prog, seg, cwd, data_seg, latent):
     return data_seg, text_only
 
 
-def _program_source(words, text_only, cwd, depth, latent, exempt_ok):
-    for idx, w in enumerate(words):
+# D-AM-12 (supersedes D-AM-6): every word of a command is a candidate program (a wrapper, `find -exec`, `ssh host cmd`
+# or any unlisted runner can start it), EXCEPT when the effective program takes only names, never programs to run.
+# Shell keywords may precede it (`if curl x; then`); they are skipped to find the program.
+SHELL_KEYWORDS = frozenset({"if", "then", "elif", "else", "do", "while", "until", "!", "{", "(", "time"})
+
+# Name-argument programs (D-AM-14): name -> (data-only subcommands or None, data-only options or ALL). The exemption
+# holds only when the first non-option word is a listed subcommand and EVERY option word is listed: an unlisted option
+# (`dpkg --pre-invoke CMD`, `apt -o Key=CMD`) can run a program, so then every word is scanned. apt-get and apt-mark
+# are not listed (no read-only form worth the risk). The remaining arguments are names or paths (path rules apply).
+ALL = "ALL"  # every option of the program takes data only
+_DATA_FILES = (None, ALL)
+_WHATIS = (None, frozenset("-b -m -s -u -B -M -S -f -l".split()))
+NAME_ARG_TABLE = {
+    "dpkg": (
+        None,
+        frozenset(
+            "-s --status -l --list -L --listfiles -S --search -p --print-avail -I --info -c --contents -V --verify".split()
+        ),
+    ),
+    "dpkg-query": (
+        None,
+        frozenset(
+            "-W --show -l --list -s --status -L --listfiles -S --search -f --showformat -p --print-avail".split()
+        ),
+    ),
+    "apt": (
+        frozenset("list show policy search depends rdepends".split()),
+        frozenset("--installed --upgradable --all-versions -a --names-only -n".split()),
+    ),
+    "apt-cache": (
+        frozenset("policy show search madison showpkg depends rdepends pkgnames".split()),
+        frozenset("--names-only -n --full -f".split()),
+    ),
+    "which": (None, frozenset({"-a", "-s", "--skip-alias"})),
+    "type": (None, frozenset({"-a", "-t", "-p", "-P"})),
+    "whatis": _WHATIS,
+    "whereis": _WHATIS,
+    "apropos": _WHATIS,
+    "systemctl": (
+        frozenset("status show is-active is-failed cat list-units list-timers list-unit-files".split()),
+        frozenset("--no-pager --lines -n --value -p --property --all -a --type -t --state --full -l".split()),
+    ),
+    **dict.fromkeys(
+        "grep egrep fgrep ls stat file md5sum sha1sum sha256sum sha512sum cat head tail wc".split(), _DATA_FILES
+    ),
+}
+
+
+def _option_ok(word, opts):
+    """`--long[=value]` must be listed exactly (no abbreviation: `--stat` could mean `--status-logger`); `-abc` must
+    list each letter, so an attached value (`-n0`, `-pX`) is not parsed and fails closed."""
+    if opts is ALL or word in ("-", "--"):
+        return True
+    if word.startswith("--"):
+        return word.split("=", 1)[0] in opts
+    return all("-" + ch in opts for ch in word[1:])
+
+
+def name_arg_exempt(prog, args):
+    """True when `prog args` only reads names (D-AM-14: data-only options, data-only subcommand)."""
+    entry = NAME_ARG_TABLE.get(prog)
+    if entry is None:
+        return False
+    subs, opts = entry
+    if not all(_option_ok(a, opts) for a in args if a.startswith("-")):
+        return False
+    return subs is None or next((a for a in args if not a.startswith("-")), None) in subs
+
+
+def _plain_word(wobj):
+    """A word that cannot run code or name a program: no expansion, substitution, redirection or separator outside
+    single quotes (single-quoted text reaches the program as a literal: `dpkg-query -f '${Version}'`)."""
+    return not wobj.expands and wobj.heredoc is None and not any(c in wobj.raw_unquoted() for c in "$`(<>|;&\n")
+
+
+# D-AM-14: option values dpkg and apt run as a command line (`sh -c`): each is classified as a command of its own.
+# dpkg matches long options exactly; apt's `-o`/`--option` takes `Key=Value` (any key: fails closed).
+DPKG_COMMAND_OPTS = frozenset({"--pre-invoke", "--post-invoke", "--status-logger"})
+APT_PROGRAMS = frozenset({"apt", "apt-get", "apt-cache", "apt-mark", "aptitude"})
+
+
+def command_option_values(prog, args):
+    """`dpkg --pre-invoke CMD`, `--post-invoke=CMD`, `--status-logger CMD`; apt `-o Key=CMD`, `-oKey=CMD`,
+    `--option Key=CMD`, `--option=Key=CMD`."""
+    out = []
+    for i, a in enumerate(args):
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        name, eq, val = a.partition("=")
+        if prog == "dpkg" and name in DPKG_COMMAND_OPTS:
+            out.append(val if eq else nxt)
+        elif prog in APT_PROGRAMS and long_opt(a, ("option",)):
+            out.append((val if eq else nxt).partition("=")[2])
+        elif prog in APT_PROGRAMS and short_cluster(a, "o"):
+            rest = a[a.index("o", 1) + 1 :]
+            out.append((rest or nxt).partition("=")[2])
+    return [v for v in out if v]
+
+
+# Programs with a file-list option (their data comes from files the gate never sees).
+FILES_FROM_PROGRAMS = frozenset(
+    {
+        "tar",
+        "rsync",
+        "cpio",
+        "du",
+        "sort",
+        "wc",
+        "md5sum",
+        "sha1sum",
+        "sha224sum",
+        "sha256sum",
+        "sha384sum",
+        "sha512sum",
+        "b2sum",
+        "cksum",
+    }
+)
+
+
+def _files_from_opt(arg, prog):
+    """--files-from / --files0-from (or an abbreviation of 5+ letters) and tar's -T; never `--file`."""
+    if arg.startswith("--"):
+        name = arg[2:].split("=", 1)[0]
+        return len(name) >= 5 and long_opt(arg, ("files0-from", "files-from"))
+    return prog == "tar" and short_cluster(arg, "T")
+
+
+def _candidate_indexes(words, pi, prog, simple=False):
+    """Indexes of words that can be the program run: all of them, except for a name-argument program,
+    where only the program itself is matched."""
+    if pi is None:
+        return []
+    while prog in SHELL_KEYWORDS:
+        k, prog = effective_program(words[pi + 1 :])
+        if k is None:
+            return []
+        pi += 1 + k
+    if simple and name_arg_exempt(prog, words[pi + 1 :]):
+        return [pi]
+    return list(range(len(words)))
+
+
+# D-AM-12: programs that run a command given as ONE word (`script -c 'curl x'`, `su -c`, `ssh host 'cmd'`):
+# every later word with a blank in it is classified as a command line of its own.
+RUN_STRING_PROGRAMS = frozenset(
+    {"man", "script", "su", "runuser", "sg", "watch", "ssh", "eval", "at", "screen", "tmux"}
+)
+
+
+def _shell_command_string(rest):
+    """The word a shell runs after its options (C-F1): `-c` alone or the last letter of a cluster (`-lc`, `-ec`),
+    `-o <option>` takes a value. Fails closed: a bare `-c` anywhere still counts."""
+    has_c = False
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a == "--":
+            i += 1
+            break
+        if len(a) < 2 or a[0] not in "-+":
+            break
+        letters = a[1:]
+        if a[0] == "-" and not a.startswith("--") and letters.isalpha():
+            has_c = has_c or "c" in letters
+            i += 2 if letters.endswith("o") else 1
+        elif a in ("--rcfile", "--init-file"):
+            i += 2
+        elif a[0] == "+" and letters.isalpha():
+            i += 2 if letters.endswith("o") else 1
+        else:
+            i += 1
+    if has_c and i < len(rest):
+        return rest[i]
+    if "-c" in rest:
+        k = rest.index("-c")
+        return rest[k + 1] if k + 1 < len(rest) else None
+    return None
+
+
+def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, prog=None, simple=False):
+    for idx in _candidate_indexes(words, pi, prog, simple):
         if idx in text_only:
             continue
+        w = words[idx]
         b = os.path.basename(w)
         if b in PROGRAM_SOURCES:
             return PROGRAM_SOURCES[b]
@@ -572,19 +779,30 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok):
             rest = words[idx + 1 : idx + 3]
             if rest[0] == "api" or (rest[0] in ("pr", "issue") and "view" in rest):
                 return "gh"
-        if b in SHELLS and depth < 3 and "-c" in words[idx + 1 :]:
-            k = words.index("-c", idx + 1)
-            if k + 1 < len(words):
-                src = _classify(words[k + 1], cwd, depth + 1, latent, exempt_ok)
+        if b in RUN_STRING_PROGRAMS and depth < 3:
+            for w in words[idx + 1 :]:
+                if " " in w:
+                    src = _classify(w, cwd, depth + 1, latent, exempt_ok)
+                    if src:
+                        return src
+        if depth < 3:  # D-AM-14: dpkg/apt hook options run their value as a command line
+            for w in command_option_values(b, words[idx + 1 :]):
+                src = _classify(w, cwd, depth + 1, latent, exempt_ok)
                 if src:
                     return src
-        if b == "xargs" or long_opt(w, ("files0-from", "files-from")):
+        if b in SHELLS and depth < 3:
+            cmd = _shell_command_string(words[idx + 1 :])
+            if cmd is not None:
+                src = _classify(cmd, cwd, depth + 1, latent, exempt_ok)
+                if src:
+                    return src
+        if b == "xargs" or (b in FILES_FROM_PROGRAMS and any(_files_from_opt(a, b) for a in words[idx + 1 :])):
             return "indirect-input"  # the files read are named by data the gate never sees
     return None
 
 
-def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok):
-    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok)
+def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, simple=False):
+    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi, prog, simple)
     if src:
         return src
     exempt = prog in PATH_EXEMPT_PROGRAMS
@@ -1240,5 +1458,8 @@ def tainted_allows(tool, ti):
         cmd = ti.get("command")
         return isinstance(cmd, str) and cmd.strip() in tg_state.monitor_commands()
     if tool == "Bash":
-        return bash_allowed(ti.get("command"))
+        cmd = ti.get("command")
+        if isinstance(cmd, str) and cmd.strip() in tg_core.SENSOR_ONCE_COMMANDS:
+            return True  # D-AM-11: re-arming the sensor must work while tainted
+        return bash_allowed(cmd)
     return False

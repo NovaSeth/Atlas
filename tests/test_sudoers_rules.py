@@ -81,6 +81,38 @@ class ResidentExample(unittest.TestCase):
     def test_atlas_commands_run_as_the_atlas_user_only(self):
         self.assertRegex(rules(RESIDENT), r"(?m)^@RESIDENT_USER@ ALL=\(@ATLAS_USER@\) NOPASSWD: RESIDENT_ATLAS$")
 
+    def atlas_rule_regex(self):
+        m = re.search(r"(?m)^Cmnd_Alias RESIDENT_ATLAS = /usr/bin/env \^(.*)\$$", self.rendered())
+        self.assertIsNotNone(m)
+        return m.group(1)
+
+    def documented_atlas_commands(self):
+        text = (ROOT / "AGENTS.md").read_text()
+        cmds = re.findall(r"`sudo -u atlas env (SENTINEL_ATLAS=\S+ /usr/bin/python3 \S+atlas\.py (?:bless|ack))`", text)
+        self.assertEqual(len(cmds), 2, cmds)
+        return cmds
+
+    def test_documented_bless_and_ack_lines_match_the_rule(self):
+        # D-AM-13 (A43, supersedes D-AM-11): only `/usr/bin/python3` is accepted and documented.
+        rx = self.atlas_rule_regex()
+        for cmd in self.documented_atlas_commands():
+            self.assertIsNotNone(re.fullmatch(rx, cmd), cmd)
+            self.assertIsNone(re.fullmatch(rx, cmd.replace(" /usr/bin/python3 ", " python3 ")), cmd)
+
+    def test_rule_refuses_extra_arguments_and_other_interpreters(self):
+        rx = self.atlas_rule_regex()
+        base = "SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py"
+        for bad in (
+            base + " bless --force",
+            base + " ack extra",
+            base + " bless ",
+            base.replace("/usr/bin/python3", "python3") + " bless",  # D-AM-13: env would search PATH
+            base.replace("/usr/bin/python3", "/tmp/python3") + " bless",
+            base.replace("/usr/bin/python3", "/usr/bin/python3.12") + " bless",
+            base.replace("/var/lib/atlas", "/tmp/x") + " bless",
+        ):
+            self.assertIsNone(re.fullmatch(rx, bad), bad)
+
     @unittest.skipUnless(visudo(), "visudo not installed")
     def test_rendered_example_parses(self):
         d = Path(tempfile.mkdtemp(prefix="sudoers-res-"))
