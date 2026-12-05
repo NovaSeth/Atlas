@@ -1453,7 +1453,7 @@ def tainted_allows(tool, ti):
     if tool in tg_core.TAINTED_TOOL_ALLOW:
         return True
     if tool == "Agent":
-        return ti.get("subagent_type") in ("log-reader", "atlas-resident:log-reader")
+        return ti.get("subagent_type") == tg_core.READER_AGENT  # D-AM-22: never a bare name
     if tool == "Monitor":
         cmd = ti.get("command")
         return isinstance(cmd, str) and cmd.strip() in tg_state.monitor_commands()

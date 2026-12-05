@@ -56,6 +56,17 @@ ALWAYS_READ_ONLY = frozenset({"Read", "Grep", "Glob"})
 TAINTED_TOOL_ALLOW = frozenset({"Read", "Grep", "Glob", "ToolSearch"})
 
 
+# D-AM-22: hard-coded (no I/O on the hot path); a layout test pins it to plugin.json name + agents/log-reader.md name.
+# A bare "log-reader" can resolve to any user agent of that name, with any tools.
+READER_AGENT = "atlas-resident:log-reader"
+
+
+READER_DENY_TEXT = (
+    "TAINT GATE: while untrusted data is in this session only the quarantined reader may be started: "
+    'subagent_type "atlas-resident:log-reader" (a bare name can resolve to any agent).'
+)
+
+
 MONITOR_DENY_TEXT = (
     "TAINT GATE: this Monitor would stream untrusted data (logs/journal) into the "
     "session, and every event would arrive after any human message. Export a slice "

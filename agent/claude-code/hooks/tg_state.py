@@ -16,7 +16,8 @@ CONFIG_KEYS = ("extra_untrusted_tools", "extra_monitor_commands", "extra_untrust
 DEFAULT_SUBAGENT_ALLOWLIST = ()  # flip to ("log-reader",) here to restrict launches by default (plan P12)
 
 
-FAIL_CLOSED_ALLOWLIST = ("log-reader",)  # an invalid config that names the key: the one tightening key fails closed
+# an invalid config that names the key: the one tightening key fails closed; D-AM-22: namespaced reader only
+FAIL_CLOSED_ALLOWLIST = (tg_core.READER_AGENT,)
 
 
 def _config_problem(path, why):
