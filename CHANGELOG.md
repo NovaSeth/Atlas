@@ -4,6 +4,10 @@ All notable changes to Atlas are listed here, one section per release tag
 ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style). The release number is the `VERSION` file;
 `python3 atlas/atlas.py --version` prints it. The bracketed IDs name the work item behind each line.
 
+## [Unreleased]
+
+Nothing yet.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
