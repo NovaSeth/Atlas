@@ -109,18 +109,111 @@ def pre_tool_use(data):
     if not allowed:
         deny_gated(state, tool, ti, sid)
         return
-    latent = []
-    source = tg_classify.tool_source(tool, ti, cwd, latent)
-    if latent and state.path is not None:
-        with state:
-            if not state.add_latent(latent):
-                source = source or "latent-unrecorded"  # a script we cannot remember: treat it as a read
+    source = _source_of(state, tool, ti, cwd)
     if source:
         _mark_source(state, sid, tool, ti, cwd, tuid, source)
         return
     after_allowed_call(state, data, tool, ti, cwd)
     if state.gated:
         tg_state.log(sid, "PreToolUse", tool, "allow", "allowlisted")
+
+
+def _source_of(state, tool, ti, cwd):
+    """The untrusted source a call reads, or None: what the call names, scripts written from data (latent) and,
+    for TaskOutput/BashOutput, the background task whose output it fetches."""
+    latent = []
+    source = tg_classify.tool_source(tool, ti, cwd, latent)
+    if latent and state.path is not None:
+        with state:
+            if not state.add_latent(latent):
+                source = source or "latent-unrecorded"  # a script we cannot remember: treat it as a read
+    return source or background_output_source(state, tool, ti)
+
+
+def background_refusal(state, ti, source):
+    """D-AM-22 (AG-3): why an untrusted background Bash is refused, or None. Its output can only be followed by
+    task id; once a launch was untracked, or the map is full, the next one is refused (B1 fallback)."""
+    if not (source and isinstance(ti, dict) and ti.get("run_in_background") is True):
+        return None
+    if state.data.get("bg_untracked") is True:
+        return "untracked launch earlier in this session"
+    tasks = state.data.get("bg_tasks")
+    if isinstance(tasks, dict) and len(tasks) >= tg_core.BG_TASKS_MAX:
+        return "background task map full"
+    return None
+
+
+def background_output_source(state, tool, ti):
+    """D-AM-22 (AG-3): TaskOutput/BashOutput fetches the output of a background task: it taints with that task's
+    source. With an untracked launch, or a tracked map and no usable id field (U3: field names unverified), every
+    fetch taints."""
+    if tool not in ("TaskOutput", "BashOutput") or not isinstance(ti, dict):
+        return None
+    tasks = state.data.get("bg_tasks")
+    tasks = tasks if isinstance(tasks, dict) else {}
+    if state.data.get("bg_untracked") is True:
+        return "background-output"
+    tid = ti.get("task_id") if isinstance(ti.get("task_id"), str) else ti.get("bash_id")
+    if isinstance(tid, str):
+        return tg_state.safe_token(tasks.get(tid), 32) if tid in tasks else None
+    return "background-output" if tasks else None
+
+
+BACKGROUND_OUTPUT = tg_core.Lazy(r"/[^\s\"'<>\x00-\x1f]{1,4095}\.output")
+
+
+def _response_strings(obj, depth=0):
+    if isinstance(obj, str):
+        yield obj
+    elif depth < 4 and isinstance(obj, dict):
+        for v in list(obj.values())[:50]:
+            yield from _response_strings(v, depth + 1)
+    elif depth < 4 and isinstance(obj, list):
+        for v in obj[:50]:
+            yield from _response_strings(v, depth + 1)
+
+
+def record_background(state, data, ti, source):
+    """D-AM-22 (AG-3), inside `with state:` at PostToolUse of an untrusted background Bash: bind the harness task id
+    and the output file(s) so the output taints when it arrives after a human clear. No usable id = the next
+    untrusted background launch is refused (`bg_untracked`). The record keeps ids and fixed codes only."""
+    if data.get("tool_name") != "Bash" or not (isinstance(ti, dict) and ti.get("run_in_background") is True and source):
+        return
+    sid = data.get("session_id")
+    resp = data.get("tool_response")
+    paths = []
+    for text in _response_strings(resp):
+        paths += [os.path.normpath(m.group(0)) for m in BACKGROUND_OUTPUT.finditer(text)]
+    if paths:
+        state.add_artifacts(paths[:4])
+    tid = resp.get("backgroundTaskId") if isinstance(resp, dict) else None
+    tasks = state.data.get("bg_tasks")
+    tasks = dict(tasks) if isinstance(tasks, dict) else {}
+    if isinstance(tid, str) and AGENT_ID.fullmatch(tid) and len(tasks) < tg_core.BG_TASKS_MAX:
+        tasks[tid] = tg_state.safe_token(source, 32)
+        if state.update(bg_tasks=tasks):
+            tg_state.log(sid, "PostToolUse", "Bash", "bg-tracked", "bg-tracked")
+            return
+    state.update(bg_untracked=True)
+    tg_state.log(sid, "PostToolUse", "Bash", "bg-untracked", "bg-untracked")
+
+
+def judge_background(state, sid, tid, out_file, event):
+    """D-AM-22 (AG-3), inside `with state:`: the completion notice of a tracked background task delivers its output
+    into the session: taint it and remember the output file. False = not a tracked task."""
+    tasks = state.data.get("bg_tasks")
+    if not (isinstance(tasks, dict) and tid in tasks):
+        return False
+    ok = state.mark("background-output")
+    if out_file:
+        state.add_artifacts([out_file])
+    tg_state.log(sid, event, "Bash", "taint" if ok else "taint-failed", "background-output")
+    return True
+
+
+def _judge_notification(state, sid, tid, out_file):
+    if not judge_background(state, sid, tid, out_file, "UserPromptSubmit"):
+        judge_agent_result(state, sid, tid, out_file, "UserPromptSubmit")
 
 
 def _resolve_pending(state, sid, event):
@@ -147,6 +240,11 @@ def _record_copies(state, tool, ti, cwd):
 
 
 def _mark_source(state, sid, tool, ti, cwd, tuid, source):
+    refusal = background_refusal(state, ti, source) if tool == "Bash" else None
+    if refusal:
+        tg_state.log(sid, "PreToolUse", tool, "deny", "bg-refused")
+        deny(tg_core.BACKGROUND_DENY_TEXT.format(why=refusal))
+        return
     with state:
         ok = state.mark(source, pending_id=tuid)
         unrecorded = ok and _record_copies(state, tool, ti, cwd)
@@ -192,6 +290,7 @@ def post_tool_use(data):
         if src:
             ok = state.mark(src, settle_id=tuid)
             tg_state.log(sid, "PostToolUse", tool, "retaint" if ok else "taint-failed", src)
+            record_background(state, data, ti, src)
         post_bookkeeping(state, data, tool, ti)
 
 
@@ -409,7 +508,7 @@ def user_prompt_submit(data):
     aid, out_file = notification_agent(prompt) if isinstance(prompt, str) else (None, None)
     if aid and state.path is not None:
         with state:
-            judge_agent_result(state, sid, aid, out_file, "UserPromptSubmit")
+            _judge_notification(state, sid, aid, out_file)
     if not state.gated:
         _consume_clean_prompt(state, data, prompt, aid)
         return
