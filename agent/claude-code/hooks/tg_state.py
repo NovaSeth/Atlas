@@ -481,9 +481,17 @@ def log(session_id, event, tool, decision, reason):
         pass
 
 
+def switch_path():
+    """D-AM-22: the environment may name the switch only together with the test marker; otherwise the
+    fixed /etc path, so a variable in the hook's environment cannot turn the gate off in production."""
+    if os.environ.get(tg_core.TEST_MARKER_ENV) == "1":
+        return os.environ.get("TAINT_SWITCH") or tg_core.SWITCH_PATH
+    return tg_core.SWITCH_PATH
+
+
 def switch_on():
     """The switch counts only as a root-owned regular file under /etc (G3)."""
-    path = os.environ.get("TAINT_SWITCH") or tg_core.SWITCH_PATH
+    path = switch_path()
     if not path.startswith("/etc/") or ".." in path.split("/"):
         return False
     try:

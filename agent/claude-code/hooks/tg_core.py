@@ -10,6 +10,9 @@ HOME = os.path.expanduser("~")
 SWITCH_PATH = "/etc/claude-taint-gate.off"
 
 
+TEST_MARKER_ENV = "TAINT_GATE_TEST"  # D-AM-22: the TAINT_SWITCH override exists for the test suite only
+
+
 STATE_DIR = os.path.join(HOME, ".claude", "taint")
 
 
