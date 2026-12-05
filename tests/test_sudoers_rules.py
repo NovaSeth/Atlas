@@ -187,3 +187,23 @@ class AtlasCommandsAllowed(unittest.TestCase):
             self.assertTrue(sudo_allows(ATLAS, cmd), cmd)
         for cmd in self.BAD:
             self.assertFalse(sudo_allows(ATLAS, cmd), cmd)
+
+
+class DeliveredRule(unittest.TestCase):
+    """D-AM-23: the fifth verb. The alternation is pinned; arguments and other verbs stay refused."""
+
+    BASE = "SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py"
+
+    def rx(self):
+        return ResidentExample("rendered").atlas_rule_regex()
+
+    def test_five_verbs_are_pinned(self):
+        self.assertIn("(show|check|bless|ack|delivered)$", RESIDENT.read_text())
+
+    def test_delivered_is_allowed_and_extras_are_refused(self):
+        rx = self.rx()
+        self.assertIsNotNone(re.fullmatch(rx, self.BASE + " delivered"))
+        for verb in ("show", "check", "bless", "ack"):
+            self.assertIsNotNone(re.fullmatch(rx, self.BASE + " " + verb), verb)
+        for bad in (" delivered x", " delivered ", " rm", " deliver", " delivered;rm"):
+            self.assertIsNone(re.fullmatch(rx, self.BASE + bad), bad)

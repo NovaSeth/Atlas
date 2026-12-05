@@ -826,5 +826,27 @@ class SpaFallbackTests(unittest.TestCase):
         self.assertEqual(ev["evidence"]["path"], "/.env")
 
 
+
+
+class SshdUnitTests(unittest.TestCase):
+    """D-AM-24: hosts whose unit is sshd.service get the same live login event as ssh.service ones."""
+
+    def setUp(self):
+        stream._SIZE_SEEN.clear()
+        self.d = tmpdir(self)
+        self.known = self.d / "known-ips.txt"
+        self.known.write_text("")
+
+    def test_sshd_service_accepted_login_equals_ssh_service(self):
+        a = stream.classify_journal(SSH_NEW_IP, known_ips_path=self.known)
+        b = stream.classify_journal(dict(SSH_NEW_IP, _SYSTEMD_UNIT="sshd.service"), known_ips_path=self.known)
+        self.assertIsNotNone(b)
+        self.assertEqual(b, a)
+        self.assertEqual(b["sensor"], "auth.ssh.accepted-login")
+
+    def test_journal_filter_names_both_units(self):
+        self.assertIn("_SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service", stream.JOURNAL_CMD)
+
+
 if __name__ == "__main__":
     unittest.main()
