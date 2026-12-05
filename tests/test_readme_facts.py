@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """README.md states facts that are cheap to check against the repository."""
 
+import json
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -74,6 +77,47 @@ class ReadmeFacts(unittest.TestCase):
         self.assertIn("RESIDENT_MCP_CONFIG", README)
         self.assertIn("/etc/atlas/resident.env", README)
         self.assertIn("RESIDENT_NOTES_DIR", README)
+
+
+class VersionAgreement(unittest.TestCase):
+    """D-AM-3: one release number in four places, and a changelog section for it."""
+
+    def version(self):
+        return (ROOT / "VERSION").read_text().strip()
+
+    def test_version_file_plugin_readme_and_cli_agree(self):
+        v = self.version()
+        self.assertRegex(v, r"^\d+\.\d+\.\d+$")
+        plugin = json.loads((ROOT / "agent/claude-code/.claude-plugin/plugin.json").read_text())
+        self.assertEqual(plugin["version"], v)
+        self.assertEqual(re.findall(r"(?m)^git checkout v(\S+)$", README), [v])
+        self.assertIn("verify-tag v" + v, README)
+        r = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "atlas" / "atlas.py"), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, v), r.stderr)
+
+    def test_changelog_has_the_release_section_naming_every_task(self):
+        text = (ROOT / "CHANGELOG.md").read_text()
+        self.assertIn("## [%s] - " % self.version(), text)
+        section = text.split("## [%s]" % self.version(), 1)[1].split("\n## [", 1)[0]
+        for n in range(1, 7):
+            self.assertIn("[T-AM-%d]" % n, section)
+        for part in (
+            "### Added",
+            "### Changed",
+            "### Fixed",
+            "### Security",
+            "### Upgrade notes",
+        ):
+            self.assertIn(part, section)
+
+    def test_no_stale_release_number_in_the_docs(self):
+        for rel in ["README.md"] + sorted(str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")):
+            self.assertNotRegex((ROOT / rel).read_text(), r"v0\.3\.", rel)
 
 
 if __name__ == "__main__":
