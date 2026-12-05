@@ -18,6 +18,8 @@ def path_source(path):
         return "var-log"
     if path == tg_core.QUARANTINE_DIR or path.startswith(tg_core.QUARANTINE_DIR + "/"):
         return "quarantine"
+    if any(path == m or path.startswith(m + "/") for m in tg_core.MAIL_SPOOLS):
+        return "mail-spool"
     if path.startswith(tg_core.ATLAS_STATE + "/"):
         rest = path[len(tg_core.ATLAS_STATE) + 1 :]
         if rest.startswith("events.jsonl"):
@@ -44,10 +46,14 @@ def ancestor_source(path):
     if path == "/":
         return "var-log"
     for root, code in (
-        ("/var/log", "var-log"),
-        (tg_core.QUARANTINE_DIR, "quarantine"),
-        (tg_core.ATLAS_STATE, "atlas-events"),
-    ) + tuple((r, "extra-path") for r in tg_state.config()["extra_untrusted_paths"]):
+        (
+            ("/var/log", "var-log"),
+            (tg_core.QUARANTINE_DIR, "quarantine"),
+            (tg_core.ATLAS_STATE, "atlas-events"),
+        )
+        + tuple((m, "mail-spool") for m in tg_core.MAIL_SPOOLS)
+        + tuple((r, "extra-path") for r in tg_state.config()["extra_untrusted_paths"])
+    ):
         if root.startswith(path.rstrip("/") + "/"):
             return code
     return None
@@ -96,7 +102,21 @@ def file_tool_source(tool, ti, cwd):
     return None
 
 
-PROGRAM_SOURCES = {"journalctl": "journalctl", "curl": "curl", "wget": "wget"}
+PROGRAM_SOURCES = {
+    "journalctl": "journalctl",
+    "curl": "curl",
+    "wget": "wget",
+    # D-AM-22 (AG-6): mail readers open the spool themselves (plain `mail` is only matched as the effective program)
+    **dict.fromkeys(("mutt", "neomutt", "mailx", "s-nail", "bsd-mailx"), "mail-spool"),
+}
+
+
+# D-AM-22 (AG-6): a container tool followed anywhere later by one of these verbs prints logs (it fails closed on
+# global options: `docker -H x logs`, `docker --context c container logs`)
+CONTAINER_LOG_PROGRAMS = frozenset({"docker", "podman", "nerdctl", "docker-compose", "podman-compose", "kubectl"})
+
+
+CONTAINER_LOG_VERBS = frozenset({"logs", "attach"})
 
 
 SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
@@ -113,6 +133,10 @@ RAW_PATH_MARKERS = (
     (tg_core.Lazy(re.escape(tg_core.QUARANTINE_DIR)), "quarantine"),
     (tg_core.Lazy(r"atlas-state/events\.jsonl|" + re.escape(tg_core.ATLAS_STATE) + r"/events\.jsonl"), "atlas-events"),
     (tg_core.Lazy(r"atlas-state/drift\.log|" + re.escape(tg_core.ATLAS_STATE) + r"/drift\.log"), "atlas-drift"),
+    (
+        tg_core.Lazy(r"/var/(?:spool/)?mail(?![\w.-])|" + re.escape(tg_core.MAIL_SPOOLS[2]) + r"(?![\w.-])"),
+        "mail-spool",
+    ),
 )
 
 
@@ -122,6 +146,8 @@ RAW_PROGRAM_MARKERS = (
     (tg_core.Lazy(r"\bwget\b"), "wget"),
     (tg_core.Lazy(r"\bgh\s+(api|pr\s+view|issue\s+view)\b"), "gh"),
     (tg_core.Lazy(r"\bsystemctl\b[^;&|]*\bstatus\b"), "systemctl-status"),
+    (tg_core.Lazy(r"\b(docker|podman|nerdctl|kubectl)(-compose)?\b[^;&|\n]*\b(logs|attach)\b"), "container-logs"),
+    (tg_core.Lazy(r"\b(mutt|neomutt|mailx|s-nail|bsd-mailx)\b"), "mail-spool"),
 )
 
 
@@ -264,6 +290,7 @@ GLOB_ROOTS = (
     (tg_core.QUARANTINE_DIR, "quarantine"),
     (tg_core.ATLAS_STATE + "/events.jsonl*", "atlas-events"),
     (tg_core.ATLAS_STATE + "/drift.log", "atlas-drift"),
+    *((m, "mail-spool") for m in tg_core.MAIL_SPOOLS),
 )
 
 
@@ -717,19 +744,36 @@ def _files_from_opt(arg, prog):
     return prog == "tar" and short_cluster(arg, "T")
 
 
-def _candidate_indexes(words, pi, prog, simple=False):
-    """Indexes of words that can be the program run: all of them, except for a name-argument program,
-    where only the program itself is matched."""
+def _program_index(words, pi, prog):
+    """(index, name) of the program after shell keywords (`if curl x; then`), or (None, None)."""
     if pi is None:
-        return []
+        return None, None
     while prog in SHELL_KEYWORDS:
         k, prog = effective_program(words[pi + 1 :])
         if k is None:
-            return []
+            return None, None
         pi += 1 + k
+    return pi, prog
+
+
+def _candidate_indexes(words, pi, prog, simple=False):
+    """Indexes of words that can be the program run: all of them, except for a name-argument program,
+    where only the program itself is matched."""
+    pi, prog = _program_index(words, pi, prog)
+    if pi is None:
+        return []
     if simple and name_arg_exempt(prog, words[pi + 1 :]):
         return [pi]
     return list(range(len(words)))
+
+
+def _mail_container_source(words, idx, b, eff):
+    """D-AM-22 (AG-6): `mail` as the effective program only (a common word); container tools with a log verb."""
+    if b == "mail" and idx == eff:
+        return "mail-spool"
+    if b in CONTAINER_LOG_PROGRAMS and any(w in CONTAINER_LOG_VERBS for w in words[idx + 1 :]):
+        return "container-logs"
+    return None
 
 
 # D-AM-12: programs that run a command given as ONE word (`script -c 'curl x'`, `su -c`, `ssh host 'cmd'`):
@@ -770,6 +814,7 @@ def _shell_command_string(rest):
 
 
 def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, prog=None, simple=False):
+    eff = _program_index(words, pi, prog)[0]
     for idx in _candidate_indexes(words, pi, prog, simple):
         if idx in text_only:
             continue
@@ -777,6 +822,9 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, pr
         b = os.path.basename(w)
         if b in PROGRAM_SOURCES:
             return PROGRAM_SOURCES[b]
+        src = _mail_container_source(words, idx, b, eff)
+        if src:
+            return src
         if b == "systemctl" and systemctl_status_tail(words[idx + 1 :]):
             return "systemctl-status"
         if b == "gh" and len(words) > idx + 1:
