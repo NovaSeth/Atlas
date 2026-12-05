@@ -27,7 +27,7 @@ READ_ONLY = [
     ("Grep", {"pattern": "x", "path": "/tmp"}),
     ("Bash", {"command": "ls /"}),
     ("Bash", {"command": "uptime"}),
-    ("Agent", {"subagent_type": "log-reader", "prompt": "x"}),
+    ("Agent", {"subagent_type": "atlas-resident:log-reader", "prompt": "x"}),  # D-AM-22: namespaced only
 ]
 
 
@@ -154,3 +154,10 @@ def test_failed_agent_taint_write_still_gates_the_subagent(gate, monkeypatch, ca
     mod.subagent_pre_tool_use(dict(base), "Bash", {"command": "sudo id"}, base["cwd"])
     out = capsys.readouterr().out
     assert '"permissionDecision": "deny"' in out and "this subagent read untrusted data" in out
+
+
+def test_broken_config_admits_only_the_namespaced_reader(gate):
+    """AG-4a' (D-AM-22): the fail-closed allowlist names the plugin's reader, not a bare name."""
+    write_config(gate, '{"subagent_allowlist": "log-reader"', raw=True)
+    assert gate.tool("Agent", {"subagent_type": "log-reader", "prompt": "x"}) == "deny"
+    assert gate.tool("Agent", {"subagent_type": "atlas-resident:log-reader", "prompt": "x"}) == "allow"

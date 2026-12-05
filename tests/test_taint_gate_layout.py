@@ -101,3 +101,17 @@ def test_broken_submodule_fails_closed(tmp_path, module, broken, tool):
         )
         assert repaired.returncode == 0, repaired.stderr
         assert json.loads(repaired.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_reader_agent_matches_plugin_manifest():
+    """AG-4a (D-AM-22): READER_AGENT is hard-coded (no I/O on the hot path); this pins it to the two names."""
+    plugin = HOOKS.parent
+    plugin_name = json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["name"]
+    agent_name = next(
+        line.split(":", 1)[1].strip()
+        for line in (plugin / "agents" / "log-reader.md").read_text().splitlines()
+        if line.startswith("name:")
+    )
+    mod = load_hook_module()
+    assert mod.READER_AGENT == plugin_name + ":" + agent_name
+    assert mod.FAIL_CLOSED_ALLOWLIST == (mod.READER_AGENT,)
