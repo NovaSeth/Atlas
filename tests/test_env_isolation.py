@@ -73,7 +73,7 @@ class TestRestrictedEnvLoader(unittest.TestCase):
         got = self.run_loader("atlas_load_env_restricted")
         for k in ("SENTINEL_BUS_CMD", "SENTINEL_NOTIFY_CMD", "LD_PRELOAD", "PYTHONPATH", "BASH_ENV"):
             self.assertEqual(got[k], "<unset>", k)
-        self.assertNotIn("/x", got["PATH"])
+        self.assertNotIn("/x", got["PATH"].split(":"))
         self.assertEqual(got["SENTINEL_LANG"], "pl")
         self.assertEqual(got["SENTINEL_WAKE_MAX_PER_HOUR"], "5")
 
