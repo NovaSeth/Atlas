@@ -2041,6 +2041,7 @@ def _load_registry_cli():
 
 def _write_registry(gate, paths):
     gate.state_dir.mkdir(mode=0o700, exist_ok=True)
+    (gate.state_dir / ".lock").touch()  # D-AM-22: `remove` never creates the lock file (the hook did once)
     (gate.state_dir / "artifacts.json").write_text(json.dumps({"paths": paths}))
 
 
@@ -2098,6 +2099,7 @@ def test_registry_cli_removed_path_no_longer_taints(gate, monkeypatch):
 def test_registry_cli_keeps_full_flag(gate, monkeypatch):
     cli = _load_registry_cli()
     gate.state_dir.mkdir(mode=0o700, exist_ok=True)
+    (gate.state_dir / ".lock").touch()  # D-AM-22: `remove` never creates the lock file
     (gate.state_dir / "artifacts.json").write_text(json.dumps({"paths": ["/srv/a"], "full": True}))
     monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
     monkeypatch.setenv("TAINT_STATE_DIR", str(gate.state_dir))
@@ -2206,6 +2208,7 @@ def test_full_latent_registry_stops_the_exemption(gate):
 def test_latent_registry_cli(gate, monkeypatch):
     cli = _load_registry_cli()
     gate.state_dir.mkdir(mode=0o700, exist_ok=True)
+    (gate.state_dir / ".lock").touch()  # D-AM-22: `remove` never creates the lock file
     (gate.state_dir / "latent.json").write_text(json.dumps({"paths": ["/srv/s1", "/srv/s2"]}))
     p = _cli(gate, "list", "--latent")
     assert p.returncode == 0 and p.stdout.split() == ["/srv/s1", "/srv/s2"]
@@ -2770,3 +2773,60 @@ def test_unreadable_registry_is_never_rewritten(gate):
     gate.prompt("Alice: ok")
     assert gate.bash("tee /srv/y < /var/log/auth.log") == "deny"
     assert target.read_bytes() == b'{"paths": ['
+
+
+def _as_root(cli, gate, monkeypatch):
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    monkeypatch.setenv("TAINT_STATE_DIR", str(gate.state_dir))
+
+
+def test_registry_cli_remove_keeps_owner_and_mode(gate, monkeypatch):
+    """AG-5b (D-AM-22): run as root, the rewritten registry must stay readable by the hook's user."""
+    cli = _load_registry_cli()
+    _write_registry(gate, ["/srv/a", "/srv/b"])
+    reg = gate.state_dir / "artifacts.json"
+    reg.chmod(0o640)
+    old = reg.stat()
+    chowned = []
+    monkeypatch.setattr(cli.os, "fchown", lambda fd, uid, gid: chowned.append((uid, gid)))
+    _as_root(cli, gate, monkeypatch)
+    assert cli.main(["remove", "/srv/a"]) == 0
+    assert chowned == [(old.st_uid, old.st_gid)]
+    assert stat.S_IMODE(reg.stat().st_mode) == 0o640
+    assert json.loads(reg.read_text())["paths"] == ["/srv/b"]
+    assert not list(gate.state_dir.glob("*.tmp"))
+
+
+def test_registry_cli_remove_does_not_follow_a_planted_temp(gate, monkeypatch):
+    cli = _load_registry_cli()
+    _write_registry(gate, ["/srv/a", "/srv/b"])
+    victim = gate.tmp / "victim"
+    victim.write_text("precious")
+    monkeypatch.setattr(cli.os, "getpid", lambda: 4242)
+    (gate.state_dir / "artifacts.json.4242.tmp").symlink_to(victim)
+    _as_root(cli, gate, monkeypatch)
+    cli.main(["remove", "/srv/a"])
+    assert victim.read_text() == "precious"
+    assert json.loads((gate.state_dir / "artifacts.json").read_text())["paths"] == ["/srv/b"]
+
+
+def test_registry_cli_remove_refuses_a_symlinked_registry(gate, monkeypatch):
+    cli = _load_registry_cli()
+    gate.state_dir.mkdir(mode=0o700, exist_ok=True)
+    (gate.state_dir / ".lock").touch()
+    real = gate.tmp / "elsewhere.json"
+    real.write_text(json.dumps({"paths": ["/srv/a"]}))
+    (gate.state_dir / "artifacts.json").symlink_to(real)
+    _as_root(cli, gate, monkeypatch)
+    assert cli.main(["remove", "/srv/a"]) == 1
+    assert json.loads(real.read_text())["paths"] == ["/srv/a"]
+
+
+def test_registry_cli_remove_needs_an_existing_lock_file(gate, monkeypatch, capsys):
+    cli = _load_registry_cli()
+    _write_registry(gate, ["/srv/a"])
+    (gate.state_dir / ".lock").unlink()
+    _as_root(cli, gate, monkeypatch)
+    assert cli.main(["remove", "/srv/a"]) == 1
+    assert not (gate.state_dir / ".lock").exists()  # a root-owned lock would lock the hook out
+    assert "lock" in capsys.readouterr().err
