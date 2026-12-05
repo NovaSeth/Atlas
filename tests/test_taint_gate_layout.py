@@ -66,7 +66,12 @@ def test_broken_submodule_fails_closed(tmp_path, module, broken, tool):
         input=json.dumps(payload),
         text=True,
         capture_output=True,
-        env=dict(os.environ, TAINT_STATE_DIR=str(state), TAINT_SWITCH=str(tmp_path / "no-switch")),
+        env=dict(
+            os.environ,
+            TAINT_STATE_DIR=str(state),
+            TAINT_SWITCH=str(tmp_path / "no-switch"),
+            TAINT_GATE_TEST="1",  # D-AM-22: the switch override needs the test marker
+        ),
         timeout=10,
     )
     assert result.returncode == 0, result.stderr
@@ -86,7 +91,12 @@ def test_broken_submodule_fails_closed(tmp_path, module, broken, tool):
             input=json.dumps(payload),
             text=True,
             capture_output=True,
-            env=dict(os.environ, TAINT_STATE_DIR=str(state), TAINT_SWITCH=str(tmp_path / "no-switch")),
+            env=dict(
+                os.environ,
+                TAINT_STATE_DIR=str(state),
+                TAINT_SWITCH=str(tmp_path / "no-switch"),
+                TAINT_GATE_TEST="1",  # D-AM-22: the switch override needs the test marker
+            ),
             timeout=10,
         )
         assert repaired.returncode == 0, repaired.stderr

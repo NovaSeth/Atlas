@@ -57,6 +57,7 @@ class Gate:
             "TAINT_STATE_DIR": str(self.state_dir),
             "TAINT_LOG": str(self.log),
             "TAINT_SWITCH": str(self.switch),
+            "TAINT_GATE_TEST": "1",  # D-AM-22: the switch override is honoured only with this marker
             "TAINT_TRANSCRIPT_ROOT": str(self.projects),
             "TAINT_WRITE_TEXT_EXEMPTION": os.environ.get("TAINT_WRITE_TEXT_EXEMPTION", ""),
             **self.extra_env,
@@ -2469,6 +2470,7 @@ def test_default_paths_are_derived_from_home(tmp_path):
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
         "TAINT_SWITCH": str(tmp_path / "no-switch"),
+        "TAINT_GATE_TEST": "1",  # D-AM-22: the switch override is honoured only with this marker
     }
     # run the hook with only HOME set: state, log, transcripts, quarantine and Atlas state follow it
     payload = {
