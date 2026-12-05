@@ -2965,3 +2965,103 @@ def test_copy_after_cd_is_recorded(gate):
 def test_copy_with_an_unresolvable_cd_is_denied(gate):
     assert gate.bash('cd "$D" && journalctl > out.txt') == "deny"
     assert gate.tainted()
+
+
+BG_LAUNCH = {"command": "cat /var/log/syslog", "run_in_background": True, "description": "x"}
+BG_RESPONSE = {"backgroundTaskId": "bgtask01", "stdout": "Output is being written to: /tmp/tasks/bgtask01.output"}
+
+
+def bg_notification(task_id="bgtask01", out="/tmp/tasks/bgtask01.output"):
+    return (
+        "<task-notification>\n<task-id>%s</task-id>\n<tool-use-id>t-bg</tool-use-id>\n"
+        "<output-file>%s</output-file>\n<status>completed</status>\n<summary>done</summary>\n"
+        "</task-notification>" % (task_id, out)
+    )
+
+
+def launch_background(gate):
+    assert gate.tool("Bash", BG_LAUNCH, tool_use_id="t-bg") == "allow"
+    gate.post("Bash", BG_LAUNCH, tool_use_id="t-bg", tool_response=BG_RESPONSE)
+    gate.prompt("Alice: ok")  # a human clears the launch taint; the output arrives later
+    assert not gate.tainted()
+
+
+def test_background_launch_is_tracked_by_task_id_and_output_file(gate):
+    launch_background(gate)
+    assert gate.state()["bg_tasks"] == {"bgtask01": "var-log"}
+    assert "bg-tracked" in gate.log_text()
+    gate.prompt("Alice: next")  # a clear keeps the map
+    assert gate.state()["bg_tasks"] == {"bgtask01": "var-log"}
+
+
+@pytest.mark.parametrize("how", ["notification", "read-output-file", "task-output", "bash-output"])
+def test_background_untrusted_output_taints_after_clear(gate, how):
+    """AG-3 (D-AM-22): the output of a background command on a source reaches a clean session three ways."""
+    launch_background(gate)
+    if how == "notification":
+        gate.prompt(bg_notification())
+        assert gate.tainted() and gate.state()["source"] == "background-output"
+        assert "background-output" in gate.log_text()
+    elif how == "read-output-file":
+        assert gate.tool("Read", {"file_path": "/tmp/tasks/bgtask01.output"}) == "allow"
+        assert gate.tainted()
+    elif how == "task-output":
+        assert gate.tool("TaskOutput", {"task_id": "bgtask01", "block": False}) == "allow"
+        assert gate.tainted() and gate.state()["source"] == "var-log"
+    else:
+        assert gate.tool("BashOutput", {"bash_id": "bgtask01"}) == "allow"
+        assert gate.tainted()
+    assert gate.bash("sudo id") == "deny"
+
+
+def test_notification_records_its_output_file(gate):
+    launch_background(gate)
+    gate.prompt(bg_notification(out="/tmp/other/place.output"))
+    gate.prompt("Alice: ok")
+    assert not gate.tainted()
+    assert gate.tool("Read", {"file_path": "/tmp/other/place.output"}) == "allow"
+    assert gate.tainted()
+
+
+def test_unrelated_task_output_and_notification_stay_clean(gate):
+    launch_background(gate)
+    assert gate.tool("TaskOutput", {"task_id": "someoneelse"}) == "allow"
+    gate.prompt(bg_notification("someoneelse", "/tmp/tasks/someoneelse.output"))
+    assert not gate.tainted()
+
+
+def test_task_output_without_an_id_field_taints_when_tasks_are_tracked(gate):
+    launch_background(gate)
+    assert gate.tool("TaskOutput", {"block": False}) == "allow"
+    assert gate.tainted()
+
+
+def test_untracked_background_refuses_the_next_untrusted_launch(gate):
+    """AG-3 fallback: no task id in the response means the output cannot be followed."""
+    assert gate.tool("Bash", BG_LAUNCH, tool_use_id="t-bg") == "allow"
+    gate.post("Bash", BG_LAUNCH, tool_use_id="t-bg", tool_response={"stdout": "started"})
+    gate.prompt("Alice: ok")
+    assert gate.state()["bg_untracked"] is True and "bg-untracked" in gate.log_text()
+    d, reason = gate.tool("Bash", dict(BG_LAUNCH, command="journalctl -n 5"), reason=True)
+    assert d == "deny" and "untracked launch earlier in this session" in reason
+    assert "bg-refused" in gate.log_text()
+    assert gate.tool("Bash", {"command": "cat /var/log/syslog"}) == "allow"  # the foreground form still works
+    gate.prompt("Alice: ok")
+    assert gate.tool("TaskOutput", {"task_id": "anything"}) == "allow" and gate.tainted()  # untracked: all taint
+
+
+def test_full_background_map_refuses_the_next_untrusted_launch(gate):
+    gate.state_dir.mkdir(parents=True, exist_ok=True)
+    tasks = {"task%03d" % i: "var-log" for i in range(200)}
+    gate.state_file().write_text(json.dumps({"tainted": False, "bg_tasks": tasks}))
+    d, reason = gate.tool("Bash", BG_LAUNCH, reason=True)
+    assert d == "deny" and "background task map full" in reason
+
+
+def test_clean_background_command_is_not_tracked(gate):
+    ti = {"command": "sleep 5", "run_in_background": True}
+    assert gate.tool("Bash", ti, tool_use_id="t-sl") == "allow"
+    gate.post("Bash", ti, tool_use_id="t-sl", tool_response={"backgroundTaskId": "sleep001"})
+    assert "bg_tasks" not in (gate.state() or {})
+    assert gate.tool("TaskOutput", {"task_id": "sleep001"}) == "allow"
+    assert not gate.tainted()
