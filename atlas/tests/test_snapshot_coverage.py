@@ -74,7 +74,7 @@ class Groups(Base):
 
     def test_user_named_like_a_privileged_group_is_a_member(self):
         # D-AM-30: a user called `sudo` with primary gid 27 must not hide behind the group's name
-        res, _ = self.collect("sudo:x:27:\n", "sudo:x:1000:27::/home/sudo:/bin/bash\n")
+        res, _ = self.collect("sudo:x:27:\n", "sudo:x:1000:27::/home/tester:/bin/bash\n")
         self.assertEqual(res["sudo"], {"gid": 27, "members": ["sudo"]})
 
     def test_user_private_group_is_listed(self):
