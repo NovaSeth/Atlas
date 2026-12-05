@@ -2716,3 +2716,17 @@ def test_bare_log_reader_denied_while_tainted(tainted):
     d, reason = tainted.tool("Agent", ti, reason=True, **sub)
     assert d == "deny" and "atlas-resident:log-reader" in reason
     assert "reader-only" in tainted.log_text()
+
+
+def test_switch_env_needs_the_test_marker(monkeypatch):
+    """AG-13 (D-AM-22): TAINT_SWITCH is a test override; in production only the /etc file path counts.
+    Host-independent: it inspects the chosen path, not whether a switch file exists on this host."""
+    mod = load_hook_module()
+    assert mod.TEST_MARKER_ENV == "TAINT_GATE_TEST"
+    monkeypatch.setenv("TAINT_SWITCH", "/etc/hostname")
+    monkeypatch.delenv("TAINT_GATE_TEST", raising=False)
+    assert mod.switch_path() == "/etc/claude-taint-gate.off"
+    monkeypatch.setenv("TAINT_GATE_TEST", "0")
+    assert mod.switch_path() == "/etc/claude-taint-gate.off"
+    monkeypatch.setenv("TAINT_GATE_TEST", "1")
+    assert mod.switch_path() == "/etc/hostname"
