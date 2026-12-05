@@ -554,8 +554,37 @@ step stream-start systemctl try-restart sentinel-stream.service
 # --- 5b. AI resident (optional): files only, never enabled or started here -----------------------
 # D-AM-25 (IN-8): an existing resident.env is never overwritten, so it, not the flags, decides what the summary
 # reports. EFF_* = what is (or will be) on disk; a differing explicit flag is listed as ignored.
-renv() {   # $1 key of the root-owned resident.env; printable characters only
-    sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$ETC_DIR/resident.env" | head -n 1 | tr -cd '[:print:]'
+declare -A RENV=()
+RENV_BAD=''
+renv_load() {   # parse $ETC_DIR/resident.env into RENV; never executed or sourced (D-AM-25 fix r1, F1)
+    # Reference: the env-file parser of examples/resident/start-resident.sh, whose rules are mirrored here: lines are
+    # trimmed; blank and whole-line # comments skipped; every other line must be KEY=VALUE (key [A-Z_][A-Z0-9_]*) with a
+    # bare word or a "double-quoted string" without $ ` \ or inner quote; the LAST assignment of a key wins. A line the
+    # launcher would refuse sets RENV_BAD (the launcher exits on it), an unknown key included. Not mirrored: its
+    # ownership/mode check of the file and the ~ expansion of path keys (irrelevant to the keys reported here).
+    local line key val n=0
+    RENV=() RENV_BAD=''
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        line="${line%"${line##*[![:space:]]}"}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in '' | '#'*) continue ;; esac
+        if [[ ! $line =~ ^([A-Z_][A-Z0-9_]*)=(.*)$ ]]; then RENV_BAD=$n; return 0; fi
+        key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+        case $key in   # the launcher's list of known keys; any other key refuses the file there
+            RESIDENT_DIR | RESIDENT_SESSION | RESIDENT_NAME | RESIDENT_PERMISSION_MODE | RESIDENT_CLAUDE | SENTINEL_ATLAS | ATLAS_CODE | RESIDENT_EXTRA_ARGS | RESIDENT_AUTH_CHECKS | RESIDENT_MODEL | RESIDENT_EFFORT | RESIDENT_NOTES_DIR | RESIDENT_PLUGINS | RESIDENT_MCP_CONFIG) ;;
+            *) RENV_BAD=$n; return 0 ;;
+        esac
+        if [[ $val =~ ^\"([^\"\$\`\\]*)\"$ ]]; then
+            val=${BASH_REMATCH[1]}
+        elif [[ ! $val =~ ^[^[:space:]\$\`\\\;\|\&\<\>\(\)\"\']*$ ]]; then
+            RENV_BAD=$n; return 0
+        fi
+        RENV[$key]=$val
+    done < "$ETC_DIR/resident.env"
+}
+renv() {   # $1 key: its value after renv_load, printable characters only
+    printf '%s' "${RENV[$1]:-}" | tr -cd '[:print:]'
 }
 ignored_flag() {   # $1 flag  $2 value given  $3 value in the file
     IGNORED+="${IGNORED:+, }$1 $2 (file: $3)"
@@ -564,7 +593,9 @@ if [ -n "$RUSER" ]; then
     KEPT=0 IGNORED='' EFF_MODE=$PMODE EFF_MODEL=$RMODEL EFF_EFFORT=$REFFORT FROM=''
     if [ -e "$ETC_DIR/resident.env" ]; then
         KEPT=1 FROM=', from the existing resident.env'
-        if [ -r "$ETC_DIR/resident.env" ]; then
+        if [ -r "$ETC_DIR/resident.env" ] && renv_load && [ -n "$RENV_BAD" ]; then
+            EFF_MODE='invalid (the launcher refuses this file)' EFF_MODEL=$EFF_MODE EFF_EFFORT=$EFF_MODE FILE_NAME=$EFF_MODE
+        elif [ -r "$ETC_DIR/resident.env" ]; then
             EFF_MODE=$(renv RESIDENT_PERMISSION_MODE); EFF_MODE=${EFF_MODE:-not set}
             EFF_MODEL=$(renv RESIDENT_MODEL); EFF_EFFORT=$(renv RESIDENT_EFFORT); FILE_NAME=$(renv RESIDENT_NAME)
         else
@@ -814,6 +845,8 @@ if [ -n "$RUSER" ]; then
     say "    (screen must be installed: sudo apt-get install -y screen; details in docs/quickstart.md step 9)"
 elif [ -r "$ETC_DIR/resident.env" ]; then
     # An upgrade run without --resident-user: report what is configured, never touch the file.
+    renv_load
+    if [ -n "$RENV_BAD" ]; then RENV=([RESIDENT_PERMISSION_MODE]='invalid (the launcher refuses this file)'); fi
     cm=$(renv RESIDENT_PERMISSION_MODE); cmodel=$(renv RESIDENT_MODEL); ceffort=$(renv RESIDENT_EFFORT)
     say "AI resident: configured (trust level ${cm:-not set}, model ${cmodel:-account default}, effort ${ceffort:-account default}); edit $ETC_DIR/resident.env to change"
 else
