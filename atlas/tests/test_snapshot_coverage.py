@@ -472,5 +472,35 @@ class CheckPerPath(CheckBase):
         self.assertIn("ATLAS OK", out)
 
 
+class SilentVerdict(Base):
+    """D-AM-24 (AT-4b): only systemd's own journal lines are a verdict, never a service's stdout."""
+
+    FAIL = "2026-12-01T03:00:00+0000 h systemd[1]: certbot.service: Failed with result 'exit-code'.\n"
+
+    def verdicts(self, journal):
+        a = self.answers
+        a["systemctl list-timers --all --no-legend --plain"] = (
+            0,
+            "x 1h left y 1h ago certbot.timer certbot.service",
+            "",
+        )
+        a["sudo journalctl -u certbot.service --since -14d -o short-iso --no-pager"] = (0, journal, "")
+        a["sudo journalctl -u certbot.service --since -7d --no-pager"] = (0, journal, "")
+        res, unknown = self.m.silent_failures_checked()
+        self.assertEqual(unknown, {})
+        return res
+
+    def test_service_stdout_is_not_a_verdict(self):
+        stdout = "2026-12-02T03:00:00+0000 h certbot[42]: systemd[1]: Finished x\n"
+        self.assertIn("certbot.service", self.verdicts(self.FAIL + stdout))
+
+    def test_a_real_systemd_success_after_a_failure_clears_it(self):
+        ok = "2026-12-02T03:00:00+0000 h systemd[1]: Finished certbot.service - Certbot.\n"
+        self.assertEqual(self.verdicts(self.FAIL + ok), {})
+
+    def test_a_real_systemd_failure_is_a_verdict(self):
+        self.assertIn("certbot.service", self.verdicts(self.FAIL))
+
+
 if __name__ == "__main__":
     unittest.main()
