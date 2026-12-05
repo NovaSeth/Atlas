@@ -131,29 +131,32 @@ def _resolve_pending(state, sid, event):
             tg_provenance.resolve_pending_human(state, sid, event)
 
 
+def _record_copies(state, tool, ti, cwd):
+    """Remember where a command that read untrusted data copied it (inside `with state:`). True when some
+    destination cannot be recorded: the registry is full or unreadable, or a relative destination followed a
+    `cd` that cannot be resolved (D-AM-22)."""
+    if tool not in ("Bash", "Monitor"):
+        return False
+    targets, unresolved = tg_classify.write_targets_ex(ti.get("command") or "", cwd)
+    if targets:
+        state.add_artifacts(targets)
+    return unresolved or any(
+        tg_classify.is_artifact(os.path.realpath(t)) != "artifact" and tg_classify.is_artifact(t) != "artifact"
+        for t in targets
+    )
+
+
 def _mark_source(state, sid, tool, ti, cwd, tuid, source):
-    unrecorded = []
     with state:
         ok = state.mark(source, pending_id=tuid)
-        if ok and tool in ("Bash", "Monitor"):
-            targets = tg_classify.write_targets(ti.get("command") or "", cwd)
-            if targets:
-                state.add_artifacts(targets)
-                unrecorded = [
-                    t
-                    for t in targets
-                    if tg_classify.is_artifact(os.path.realpath(t)) != "artifact"
-                    and tg_classify.is_artifact(t) != "artifact"
-                ]
+        unrecorded = ok and _record_copies(state, tool, ti, cwd)
     if ok and unrecorded:
         # a copy of untrusted data whose destination cannot be remembered would lose its provenance
-        tg_state.log(
-            sid,
-            "PreToolUse",
-            tool,
-            "deny",
-            "registry-unreadable" if tg_state.registry_unreadable() else "artifact-registry-full",
-        )
+        if tg_state.registry_unreadable():
+            why = "registry-unreadable"
+        else:
+            why = "artifact-registry-full" if tg_state._ARTIFACTS_FULL else "copy-unresolved"
+        tg_state.log(sid, "PreToolUse", tool, "deny", why)
         deny(
             tg_core.DENY_TEXT.format(source=source + " (copy destination cannot be recorded)", since=tg_core.now_iso())
         )
