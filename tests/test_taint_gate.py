@@ -3139,3 +3139,40 @@ def test_valid_registry_with_a_false_full_flag_is_readable(gate):
     _break_registry(gate, "artifacts.json", '{"paths":["/ok"],"full":false}')
     assert gate.tool("Read", {"file_path": "/home/tester/project/README.md"}) == "allow"
     assert gate.state() is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -C /var/log cat syslog",
+        "sudo -D /var/log cat syslog",
+        "sudo --chdir=/var/log cat syslog",
+        "env --chdir /var/log cat syslog",
+    ],
+)
+def test_wrapper_directory_options_resolve_relative_paths(hook_mod, cmd):
+    """Security review F2 (fix r2): env -C and sudo -D/--chdir change the directory like cd."""
+    assert hook_mod.bash_source(cmd, "/home/tester/project") == "var-log"
+
+
+@pytest.mark.parametrize("cmd", ["env -C /tmp cat syslog", "sudo -D /tmp cat README.md"])
+def test_wrapper_directory_options_control_stays_clean(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None
+
+
+def test_wrapper_directory_option_with_an_expansion_is_unresolved(hook_mod):
+    assert hook_mod.bash_source('env -C "$D" cat syslog', "/home/tester/project") == "unresolved-path"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    ["crictl logs c", "ctr tasks logs x", "ctr task logs x", "docker cp c:/var/log/x /tmp/y", "podman cp web:/etc/x ."],
+)
+def test_more_container_log_forms_taint(hook_mod, cmd):
+    """Security review F3 (fix r2)."""
+    assert hook_mod.bash_source(cmd, "/home/tester/project") == "container-logs"
+
+
+@pytest.mark.parametrize("cmd", ["docker cp /tmp/x c:/tmp/y", "docker cp ./a ./b", "crictl ps"])
+def test_container_copy_into_a_container_is_clean(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None
