@@ -12,7 +12,7 @@ Cmnd_Alias RESIDENT_CLEAN = /usr/bin/find ^/var/cache/example-app -mindepth 1 -m
 # sudoers requires the equals sign in command arguments to be escaped with one backslash.
 # D-AM-13: only /usr/bin/python3 is accepted. With a bare `python3`, env would search PATH, which a sudo without
 # secure_path lets the resident account plant; the documented commands spell the full path.
-Cmnd_Alias RESIDENT_ATLAS = /usr/bin/env ^SENTINEL_ATLAS\=@ATLAS_STATE@ /usr/bin/python3 @ATLAS_CODE@/atlas/atlas[.]py (show|check|bless|ack)$
+Cmnd_Alias RESIDENT_ATLAS = /usr/bin/env ^SENTINEL_ATLAS\=@ATLAS_STATE@ /usr/bin/python3 @ATLAS_CODE@/atlas/atlas[.]py (show|check|bless|ack|delivered)$
 
 @RESIDENT_USER@ ALL=(root) NOPASSWD: RESIDENT_RESTART, RESIDENT_PROBE, RESIDENT_CLEAN
 @RESIDENT_USER@ ALL=(@ATLAS_USER@) NOPASSWD: RESIDENT_ATLAS

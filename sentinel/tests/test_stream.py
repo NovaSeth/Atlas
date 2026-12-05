@@ -826,8 +826,6 @@ class SpaFallbackTests(unittest.TestCase):
         self.assertEqual(ev["evidence"]["path"], "/.env")
 
 
-
-
 class SshdUnitTests(unittest.TestCase):
     """D-AM-24: hosts whose unit is sshd.service get the same live login event as ssh.service ones."""
 
