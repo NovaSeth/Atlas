@@ -982,6 +982,9 @@ ALLOWLISTED = [
     "sort -t: -k3 -n /etc/passwd",
     "uniq -c f",
     "grep -r x . 2>&1 | head",
+    "dpkg-query -W",  # AG-9 (D-AM-22): read-only listing forms of dpkg-query
+    "dpkg-query -W curl",
+    "dpkg-query -s openssh-server",
 ]
 
 
@@ -3065,3 +3068,22 @@ def test_clean_background_command_is_not_tracked(gate):
     assert "bg_tasks" not in (gate.state() or {})
     assert gate.tool("TaskOutput", {"task_id": "sleep001"}) == "allow"
     assert not gate.tainted()
+
+
+UNSAFE_DPKG_QUERY = [
+    "dpkg-query --admindir=/tmp/x -W",
+    "dpkg-query --admindir /tmp/x -W",
+    "dpkg-query --root=/tmp/x -W",
+    "dpkg-query -W -f='${Version}' curl",
+    "dpkg-query -W -f x curl",
+    "dpkg-query -W --showformat=x curl",
+    "dpkg-query -Wf x",
+    "dpkg-query curl",
+    "dpkg-query",
+]
+
+
+@pytest.mark.parametrize("cmd", UNSAFE_DPKG_QUERY, ids=["bad-%02d" % i for i in range(len(UNSAFE_DPKG_QUERY))])
+def test_dpkg_query_unsafe_forms_denied_while_tainted(tainted, cmd):
+    """AG-9 (D-AM-22): only the read-only listing options pass; format, admin dir and root options do not."""
+    assert tainted.bash(cmd) == "deny"
