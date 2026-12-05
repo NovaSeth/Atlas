@@ -67,10 +67,19 @@ class Groups(Base):
         res, errors = self.collect("root:x:0:\nsudo:x:27:ops\nops:x:1000:\nempty:x:999:\n")
         self.assertEqual(errors, {})
         self.assertEqual(res["sudo"], {"gid": 27, "members": ["mallory", "ops"]})
-        # every gid-0 group is kept even when empty; empty non-root groups and user-private groups are not
-        self.assertEqual(res["root"], {"gid": 0, "members": []})
+        # D-AM-30: primary gid always counts, so a user-private group lists its user; empty non-root groups stay out
+        self.assertEqual(res["root"], {"gid": 0, "members": ["root"]})
         self.assertNotIn("empty", res)
-        self.assertNotIn("ops", res)
+        self.assertEqual(res["ops"], {"gid": 1000, "members": ["ops"]})
+
+    def test_user_named_like_a_privileged_group_is_a_member(self):
+        # D-AM-30: a user called `sudo` with primary gid 27 must not hide behind the group's name
+        res, _ = self.collect("sudo:x:27:\n", "sudo:x:1000:27::/home/sudo:/bin/bash\n")
+        self.assertEqual(res["sudo"], {"gid": 27, "members": ["sudo"]})
+
+    def test_user_private_group_is_listed(self):
+        res, _ = self.collect("ops:x:1001:\n", "ops:x:1001:1001::/home/ops:/bin/bash\n")
+        self.assertEqual(res["ops"]["members"], ["ops"])
 
     def test_member_field_is_sorted_and_deduplicated(self):
         res, _ = self.collect("adm:x:4:zed,ann,zed\n")
