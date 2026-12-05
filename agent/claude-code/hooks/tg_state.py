@@ -118,21 +118,38 @@ _ARTIFACTS = None
 _ARTIFACTS_FULL = False
 
 
+# D-AM-22 (AG-5a): a registry that exists but cannot be read (directory, no access, malformed, wrong shape) is not an
+# empty one: every path then counts as a possible copy, and the file is never rewritten from the empty list.
+_ARTIFACTS_BAD = False
+
+
+def _read_registry(name):
+    """(paths or None, full flag, bad): None with bad False = no registry file yet (the normal case)."""
+    directory = os.environ.get("TAINT_STATE_DIR") or tg_core.STATE_DIR
+    try:
+        with open(os.path.join(directory, name), encoding="utf-8") as f:
+            d = json.loads(f.read(4 << 20))
+    except FileNotFoundError:
+        return None, False, False
+    except OSError:
+        # an unusable state dir is already "state unknown" (every session gated): only a registry that cannot be
+        # read inside a usable dir (a directory, a root-owned file) counts as unreadable
+        return None, False, os.path.isdir(directory) and os.access(directory, os.R_OK | os.X_OK)
+    except ValueError:
+        return None, False, True
+    if not (isinstance(d, dict) and isinstance(d.get("paths"), list)):
+        return None, False, True
+    return tuple(x for x in d["paths"] if isinstance(x, str) and x.startswith("/")), d.get("full") is True, False
+
+
 def artifact_paths():
     """Destinations that received copies of untrusted content; global, all sessions,
-    never evicted. Sets _ARTIFACTS_FULL when recording has stopped."""
-    global _ARTIFACTS, _ARTIFACTS_FULL
+    never evicted. Sets _ARTIFACTS_FULL when recording has stopped, _ARTIFACTS_BAD when it cannot be read."""
+    global _ARTIFACTS, _ARTIFACTS_FULL, _ARTIFACTS_BAD
     if _ARTIFACTS is None:
-        _ARTIFACTS = ()
-        path = os.path.join(os.environ.get("TAINT_STATE_DIR") or tg_core.STATE_DIR, ARTIFACTS_FILE)
-        try:
-            with open(path, encoding="utf-8") as f:
-                d = json.loads(f.read(4 << 20))
-            if isinstance(d, dict) and isinstance(d.get("paths"), list):
-                _ARTIFACTS = tuple(x for x in d["paths"] if isinstance(x, str) and x.startswith("/"))
-                _ARTIFACTS_FULL = d.get("full") is True
-        except (OSError, ValueError):
-            pass
+        paths, full, _ARTIFACTS_BAD = _read_registry(ARTIFACTS_FILE)
+        _ARTIFACTS = paths or ()
+        _ARTIFACTS_FULL = full
     return _ARTIFACTS
 
 
@@ -148,21 +165,23 @@ _LATENT = None
 _LATENT_FULL = False
 
 
+_LATENT_BAD = False  # D-AM-22 (AG-5a): same rule as _ARTIFACTS_BAD
+
+
 def latent_paths():
     """Scripts written from data text that contains a source marker (write now, execute later)."""
-    global _LATENT, _LATENT_FULL
+    global _LATENT, _LATENT_FULL, _LATENT_BAD
     if _LATENT is None:
-        _LATENT = ()
-        path = os.path.join(os.environ.get("TAINT_STATE_DIR") or tg_core.STATE_DIR, LATENT_FILE)
-        try:
-            with open(path, encoding="utf-8") as f:
-                d = json.loads(f.read(4 << 20))
-            if isinstance(d, dict) and isinstance(d.get("paths"), list):
-                _LATENT = tuple(x for x in d["paths"] if isinstance(x, str) and x.startswith("/"))
-                _LATENT_FULL = d.get("full") is True or len(_LATENT) >= LATENT_MAX
-        except (OSError, ValueError):
-            pass
+        paths, full, _LATENT_BAD = _read_registry(LATENT_FILE)
+        _LATENT = paths or ()
+        _LATENT_FULL = full or len(_LATENT) >= LATENT_MAX
     return _LATENT
+
+
+def registry_unreadable(latent=False):
+    """D-AM-22: True when the artifact (or latent) registry exists but cannot be read."""
+    (latent_paths if latent else artifact_paths)()
+    return _LATENT_BAD if latent else _ARTIFACTS_BAD
 
 
 def latent_full():
@@ -358,6 +377,8 @@ class State:
         global _ARTIFACTS, _ARTIFACTS_FULL
         _ARTIFACTS = None
         cur = list(artifact_paths())
+        if _ARTIFACTS_BAD:
+            return False  # D-AM-22: rewriting would destroy what could not be read
         full = _ARTIFACTS_FULL
         known = set(cur)
         for p in want:
@@ -398,6 +419,8 @@ class State:
             return False
         _LATENT = None
         cur = list(latent_paths())
+        if _LATENT_BAD:
+            return False  # D-AM-22: rewriting would destroy what could not be read
         known = set(cur)
         for p in want:
             if p in known:

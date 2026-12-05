@@ -28,7 +28,9 @@ def path_source(path):
 
 
 def is_artifact(path):
-    """'artifact', 'artifact-registry-full' or None."""
+    """'artifact', 'artifact-registry-full', 'registry-unreadable' or None."""
+    if tg_state.registry_unreadable():
+        return "registry-unreadable"  # D-AM-22: an unreadable registry is no empty one; any path may be a copy
     for a in tg_state.artifact_paths():
         if path == a or path.startswith(a.rstrip("/") + "/"):
             return "artifact"
@@ -504,6 +506,8 @@ def bash_source(cmd, cwd, depth=0, latent=None):
     """Best-effort classification of an honest command (the model is trusted before taint).
     `latent`: a list that receives the destinations of exempted data text containing a source marker.
     R2: a command that names a latent script and contains an executing word runs it (reading it does not taint)."""
+    if tg_state.registry_unreadable(latent=True):
+        return "registry-unreadable"  # D-AM-22: scripts written from data may exist that we cannot see
     try:
         toks = tg_lexer.tokenize(cmd)
     except tg_core.ParseError:
