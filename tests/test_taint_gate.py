@@ -998,7 +998,11 @@ def test_allowlisted_readonly_passes_while_tainted(tainted, cmd):
         ("Glob", {"pattern": "**/*"}),
         # D-AM-22: TaskStop moved to test_taskstop_denied_while_tainted (a steered model could stop the sensor)
         ("ToolSearch", {"query": "x"}),
-        ("Agent", {"subagent_type": "log-reader", "prompt": "summarize /var/log/x", "description": "x"}),
+        # D-AM-22: the namespaced reader only (a bare name can resolve to any agent)
+        (
+            "Agent",
+            {"subagent_type": "atlas-resident:log-reader", "prompt": "summarize /var/log/x", "description": "x"},
+        ),
         (
             "Monitor",
             {"command": "SENTINEL_ATLAS=/home/tester/atlas-state @ATLAS@/sentinel/session-sensor.sh", "timeout_ms": 1},
@@ -2696,3 +2700,18 @@ def test_non_data_invocations_are_not_exempt(hook_mod, cmd):
 )
 def test_data_only_name_arguments_stay_exempt(hook_mod, cmd):
     assert hook_mod.bash_source(cmd, "/home/tester/project") is None, cmd
+
+
+def test_bare_log_reader_denied_while_tainted(tainted):
+    """AG-4a (D-AM-22): a bare name resolves to any user agent of that name; only the plugin's reader passes."""
+    ti = {"subagent_type": "log-reader", "prompt": "summarize /var/log/x", "description": "x"}
+    d, reason = tainted.tool("Agent", ti, reason=True)
+    assert d == "deny" and "atlas-resident:log-reader" in reason
+    assert "subagent_type" in reason and "bare" in reason
+    assert tainted.tool("Agent", dict(ti, subagent_type="atlas-resident:log-reader")) == "allow"
+    assert tainted.tool("Agent", dict(ti, subagent_type="general-purpose")) == "deny"
+    sub = {"agent_id": "sub0000000000009", "agent_type": "general-purpose"}
+    assert tainted.tool("Read", {"file_path": "/var/log/auth.log"}, **sub) == "allow"
+    d, reason = tainted.tool("Agent", ti, reason=True, **sub)
+    assert d == "deny" and "atlas-resident:log-reader" in reason
+    assert "reader-only" in tainted.log_text()
