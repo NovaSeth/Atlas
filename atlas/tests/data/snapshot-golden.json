@@ -81,8 +81,8 @@
   "/etc/ssh/sshd_config": "0123456789abcdef",
   "/etc/ssh/sshd_config.d/": [],
   "/etc/sudoers.d/": [
-   "one",
-   "two"
+   "README",
+   "ops"
   ],
   "/etc/systemd/system/a.service": "0123456789abcdef",
   "/etc/systemd/system/b.timer": "0123456789abcdef",

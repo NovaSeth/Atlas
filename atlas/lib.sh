@@ -11,6 +11,7 @@
 #                                variable, so the file cannot name a program, a state directory or a file to write
 #   i18n_load                    load the message catalog for SENTINEL_LANG (en default) into I18N
 #   t <key> [name=value ...]     print the message <key> with {name} placeholders filled in
+#   atlas_clean <limit>          filter stdin as untrusted text (printable ASCII, at most <limit> chars)
 ATLAS_LIB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 atlas_load_env() { _atlas_read_env "${1:-.}" 0; }
@@ -44,16 +45,31 @@ i18n_load() {
     done < <(python3 "$ATLAS_LIB_DIR/i18n.py" --dump 2>/dev/null)
 }
 
+# D-AM-10: ONE pass over the template. A value that contains {other} stays text (sequential
+# replacement expanded it with the value of a later key; untrusted job text reaches here).
 t() {
-    local key=$1 tmpl a name
+    local key=$1 tmpl a out="" rest name
+    local -A vals=()
     shift
     [ "${#I18N[@]}" -gt 0 ] || i18n_load
     tmpl=${I18N[$key]:-$key}
-    # bash 5.2 treats & in a substitution replacement as the match; values must stay literal
-    shopt -u patsub_replacement 2>/dev/null || true
-    for a in "$@"; do
-        name=${a%%=*}
-        tmpl=${tmpl//"{$name}"/"${a#*=}"}
+    for a in "$@"; do vals[${a%%=*}]=${a#*=}; done
+    rest=$tmpl
+    while [[ $rest == *"{"* ]]; do
+        out+=${rest%%"{"*}
+        rest=${rest#*"{"}
+        if [[ $rest =~ ^([^{}]*)\} ]] && name=${BASH_REMATCH[1]} && [ -n "${vals[$name]+x}" ]; then
+            out+=${vals[$name]}
+            rest=${rest:$((${#name} + 1))}
+        else
+            out+="{"
+        fi
     done
-    printf '%s' "$tmpl"
+    printf '%s' "$out$rest"
+}
+
+# atlas_clean <limit>: stdin as untrusted text on stdout (printable ASCII, whitespace collapsed, at most
+# <limit> characters). Used for every log line or stderr excerpt that reaches ALERT (D-AM-10).
+atlas_clean() {
+    python3 -I "$ATLAS_LIB_DIR/i18n.py" --clean "${1:-300}"
 }

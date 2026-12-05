@@ -19,6 +19,7 @@ SSH_JOURNAL_CMD, SSH_KNOWN_IPS, SSH_WINDOW_H.
 """
 
 import json
+import math
 import os
 import re
 import shlex
@@ -33,13 +34,25 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(BASE)), "sentine
 import envfile  # noqa: E402
 from untrusted import clean  # noqa: E402
 
-from i18n import t  # noqa: E402
+from i18n import crash_guard, t  # noqa: E402
 
 envfile.load(os.environ.get("SENTINEL_ATLAS") or os.path.dirname(BASE))
 KNOWN = os.environ.get(
     "SSH_KNOWN_IPS", os.path.join(os.environ.get("SENTINEL_ATLAS") or os.path.dirname(BASE), "known-ips.txt")
 )
-WINDOW_H = float(os.environ.get("SSH_WINDOW_H", "24"))
+
+
+def window_hours(raw):
+    """The look-back window in hours, or None when it is not a positive finite number (D-AM-10: UNKNOWN, no crash)."""
+    try:
+        hours = float(raw)
+    except ValueError:
+        return None
+    return hours if math.isfinite(hours) and hours > 0 else None
+
+
+WINDOW_RAW = os.environ.get("SSH_WINDOW_H", "24")
+WINDOW_H = window_hours(WINDOW_RAW)
 COMMAND = os.environ.get("SSH_JOURNAL_CMD", "sudo -n journalctl -u ssh --since -24h -o short-iso --no-pager")
 PATTERN = re.compile(r"^(\S+) \S+ \S+: Accepted (\S+) for (\S+) from (\S+) port \d+")
 
@@ -75,6 +88,9 @@ def events(text, known, now):
 
 def main():
     text_mode = "--text" in sys.argv
+    if WINDOW_H is None:
+        print(t("ssh.window_invalid", value=clean(WINDOW_RAW, 40)), file=sys.stderr)
+        return 2
     try:
         known = load_known(KNOWN)
     except OSError as e:
@@ -116,4 +132,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(crash_guard("ssh_logins", main))

@@ -38,7 +38,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(BASE)), "sentine
 import envfile  # noqa: E402
 from untrusted import clean  # noqa: E402
 
-from i18n import t  # noqa: E402
+from i18n import crash_guard, t  # noqa: E402
 
 envfile.load(os.environ.get("SENTINEL_ATLAS") or os.path.dirname(BASE))
 SITES = os.environ.get("HTTP_SITES_DIR") or "/etc/apache2/sites-enabled"
@@ -127,6 +127,9 @@ def main():
     except (OSError, ValueError) as e:
         print(t("http.config_unreadable", error=e), file=sys.stderr)
         return 2
+    if not isinstance(expected, dict):
+        print(t("http.config_unreadable", error="top level must be a JSON object"), file=sys.stderr)
+        return 2
     if not names:
         if glob.glob(os.path.join(SITES, "*")):
             # files were read and none names a host (a fresh Apache: 000-default.conf only): nothing
@@ -146,6 +149,9 @@ def main():
             continue
         if name not in expected:
             events.append(t("http.unknown_expectation", host=clean(name, 80), code=code))
+        elif not isinstance(expected[name], list):
+            # D-AM-10: a malformed expectation is a config problem we cannot judge by, not a crash
+            unknown.append(t("http.expected_not_list", host=clean(name, 80)))
         elif code not in expected[name]:
             events.append(t("http.mismatch", host=clean(name, 80), code=code, expected=expected[name]))
     try:
@@ -160,7 +166,10 @@ def main():
     except (FetchError, subprocess.TimeoutExpired) as e:
         unknown.append("extra: %s" % clean(e, 200))
     if unknown:
-        print("; ".join(unknown + events), file=sys.stderr)  # keep real mismatches visible too
+        # D-AM-10: reasons on stderr, real findings on stdout, both with exit 2 (patrol shows both)
+        print("; ".join(unknown), file=sys.stderr)
+        if events:
+            print("\n".join(events))
         return 2
     if events:
         print("\n".join(events))
@@ -169,4 +178,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(crash_guard("http_probes", main))

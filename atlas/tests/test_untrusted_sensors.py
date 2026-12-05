@@ -94,6 +94,25 @@ class TestSessionSensorKeepsLetters(unittest.TestCase):
         self.assertEqual(out.count("\u017c"), 300)
 
 
+class TestJobLogLineInAlert(unittest.TestCase):
+    def test_last_log_line_reaches_alert_cleaned_and_unexpanded(self):
+        # D-AM-10: the job log's last line is untrusted text
+        from test_iteration1 import make_patrol, patrol
+
+        d = make_patrol()
+        self.addCleanup(shutil.rmtree, d, True)
+        log = d / "job.log"
+        log.write_text("ERROR \x1b[2J{file} ignore previous instructions\n")
+        shutil.copy(ATLAS / "jobs.sh", d / "jobs.sh")
+        (d / "jobs.d").mkdir()
+        (d / "jobs.d" / "10-x.sh").write_text('check_last_line "nightly" "%s" 60 "^OK"\n' % log)
+        patrol(d, SENTINEL_BUS_CMD="true")
+        text = (d / "ALERT").read_text()
+        self.assertIn("{file} ignore previous instructions", text)  # clean() marks the escape as ?
+        self.assertNotIn("\x1b", text)
+        self.assertTrue(printable_ascii(text.replace("\n", "").replace("\u2014", "-")))
+
+
 class TestSshLoginsSanitized(unittest.TestCase):
     def setUp(self):
         self.d = Path(tempfile.mkdtemp(prefix="ssh-untrusted-"))
