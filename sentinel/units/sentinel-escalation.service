@@ -9,6 +9,8 @@ Environment=SENTINEL_ATLAS=@ATLAS_STATE@
 # No leading "-": a missing env file must fail the unit loudly, never fall back to the code tree.
 EnvironmentFile=@ATLAS_STATE@/sentinel.env
 ExecStart=@ATLAS_CODE@/sentinel/escalation.sh
+# D-AM-1: exit 1 = problem reported, not a crash; exit 2 (no recipient, unsafe state) and signals stay failures
+SuccessExitStatus=1
 TimeoutStartSec=120
 MemoryMax=128M
 Nice=10
