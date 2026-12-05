@@ -20,7 +20,8 @@ What the patrol does with non-empty output:
 - writes `REPORT-TO-SEND` (atomically) with a header per bridge,
   `NEW REPORT (<name>) - to be sent to the human:`, followed by the output;
 - the session sensor announces `REPORT waiting to be sent`, and the resident delivers it and then
-  deletes `REPORT-TO-SEND`.
+  runs `sudo -u <atlas user> env SENTINEL_ATLAS=<state> /usr/bin/python3 <code>/atlas/atlas.py delivered`, which deletes
+  `REPORT-TO-SEND` and leaves a trail.
 
 `<name>` is the file name without its extension (`daily-report.sh` -> `daily-report`).
 

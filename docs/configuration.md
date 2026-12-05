@@ -137,7 +137,7 @@ See `atlas/pauses/README.md`.
 - `RESIDENT-OFF` - the resident is off on purpose: escalation does not report it dead, the router notifies the human.
 - `ALERT.acked` - acknowledges the current ALERT content; written by `atlas.py ack` (the SHA-256 of the content, plus a notice
   to the human), not by `touch`.
-- `REPORT-TO-SEND` - delete after delivering it.
+- `REPORT-TO-SEND` - after delivering it, run `atlas.py delivered` as the atlas user (`sudo -u <atlas user> env SENTINEL_ATLAS=<state> /usr/bin/python3 <code>/atlas/atlas.py delivered`); it deletes the file and leaves a trail.
 
 A fresh install has no baseline: `atlas.py check` reports `UNKNOWN` until you have reviewed `atlas.py show` and run
 `atlas.py bless`. `check` never creates a baseline by itself.
