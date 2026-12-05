@@ -3087,3 +3087,21 @@ UNSAFE_DPKG_QUERY = [
 def test_dpkg_query_unsafe_forms_denied_while_tainted(tainted, cmd):
     """AG-9 (D-AM-22): only the read-only listing options pass; format, admin dir and root options do not."""
     assert tainted.bash(cmd) == "deny"
+
+
+def test_untracked_background_notification_with_an_unknown_id_taints(gate):
+    """F1 (T-AM-11 fix r1): after an untracked launch any unknown task id may be the untrusted one."""
+    assert gate.tool("Bash", BG_LAUNCH, tool_use_id="t-bg") == "allow"
+    gate.post("Bash", BG_LAUNCH, tool_use_id="t-bg", tool_response={"stdout": "started"})
+    gate.prompt("Alice: ok")
+    assert not gate.tainted()
+    gate.prompt(bg_notification("whatever9", "/tmp/tasks/whatever9.output"))
+    assert gate.tainted() and gate.state()["source"] == "background-output"
+    gate.prompt("Alice: ok")
+    assert gate.tool("Read", {"file_path": "/tmp/tasks/whatever9.output"}) == "allow"
+    assert gate.tainted()
+
+
+def test_unknown_notification_without_an_untracked_launch_stays_clean(gate):
+    gate.prompt(bg_notification("whatever9", "/tmp/tasks/whatever9.output"))
+    assert not gate.tainted()
