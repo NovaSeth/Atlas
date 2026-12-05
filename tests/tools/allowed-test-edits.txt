@@ -12,3 +12,4 @@ tests/test_taint_gate.py::Gate.env  # D-AM-22
 tests/test_taint_gate.py::test_default_paths_are_derived_from_home  # D-AM-22
 tests/test_taint_gate_layout.py::test_broken_submodule_fails_closed  # D-AM-22
 tests/test_taint_gate.py::test_readonly_tools_pass_while_tainted  # D-AM-22
+tests/test_taint_gate.py::test_subagent_reads_do_not_taint_and_are_not_gated  # D-AM-22

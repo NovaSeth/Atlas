@@ -161,3 +161,41 @@ def test_broken_config_admits_only_the_namespaced_reader(gate):
     write_config(gate, '{"subagent_allowlist": "log-reader"', raw=True)
     assert gate.tool("Agent", {"subagent_type": "log-reader", "prompt": "x"}) == "deny"
     assert gate.tool("Agent", {"subagent_type": "atlas-resident:log-reader", "prompt": "x"}) == "allow"
+
+
+NEW_SUB = {"agent_id": "sub0000000000042", "agent_type": "general-purpose"}
+
+
+def test_subagent_first_seen_while_parent_tainted_starts_tainted(tainted):
+    """AG-4b (D-AM-22): a subagent that starts under a tainted parent inherits the gate for its whole run."""
+    d, reason = tainted.tool("Bash", {"command": "sudo id"}, reason=True, **NEW_SUB)
+    assert d == "deny" and "parent-tainted" in reason
+    assert "agent-inherit" in tainted.log_text()
+    tainted.prompt("Alice: ok, carry on")  # the human clears the parent ...
+    assert not tainted.tainted()
+    assert tainted.bash("sudo id") == "allow"
+    assert tainted.tool("Bash", {"command": "sudo id"}, **NEW_SUB) == "deny"  # ... the subagent stays gated
+    assert tainted.tool("Read", {"file_path": "/home/tester/project/README.md"}, **NEW_SUB) == "allow"
+
+
+def test_reader_is_not_marked_by_inheritance(tainted):
+    """AG-4b: the quarantined reader keys on the harness-set agent_type and is not marked."""
+    reader = {"agent_id": "sub0000000000043", "agent_type": "atlas-resident:log-reader"}
+    assert tainted.tool("Read", {"file_path": "/home/tester/project/README.md"}, **reader) == "allow"
+    assert "sub0000000000043" not in (tainted.state().get("agent_taint") or {})
+    assert "sub0000000000043" in tainted.state()["agent_seen"]
+
+
+def test_subagent_seen_before_parent_taint_stays_clean(gate):
+    assert gate.tool("Bash", {"command": "uptime"}, **NEW_SUB) == "allow"
+    gate.taint()
+    assert gate.tool("Bash", {"command": "sudo id"}, **NEW_SUB) == "allow"
+
+
+def test_agent_seen_map_is_capped_first_in_first_out(gate):
+    gate.state_dir.mkdir(parents=True, exist_ok=True)
+    full = {"old%013d" % i: "2026-12-01T00:00:00Z" for i in range(200)}
+    gate.state_file().write_text(json.dumps({"tainted": False, "agent_seen": full}))
+    assert gate.tool("Bash", {"command": "uptime"}, **NEW_SUB) == "allow"
+    seen = gate.state()["agent_seen"]
+    assert len(seen) == 200 and NEW_SUB["agent_id"] in seen and "old%013d" % 0 not in seen

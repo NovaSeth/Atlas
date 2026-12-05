@@ -387,8 +387,9 @@ def test_subagent_reads_do_not_taint_and_are_not_gated(gate):
     assert gate.tool("Bash", {"command": "journalctl -n 5"}, **sub) == "allow"
     assert not gate.tainted()
     assert gate.state()["agents"] == {"a1b2c3": "var-log"}  # remembered for the parent
-    gate.taint()  # main agent tainted: a subagent call is still not gated (P1)
-    assert gate.tool("Bash", {"command": "sudo systemctl restart x"}, agent_id="z9", agent_type="Explore") == "allow"
+    gate.taint()  # main agent tainted
+    # D-AM-22: a subagent first seen while the parent is gated starts gated (AG-4b); this one was seen before
+    assert gate.tool("Bash", {"command": "sudo systemctl restart x"}, agent_id="z9", agent_type="Explore") == "deny"
 
 
 # ---------------------------------------------------------------- fix round 1: race, lock, persistence
