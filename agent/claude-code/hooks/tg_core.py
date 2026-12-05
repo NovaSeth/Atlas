@@ -52,7 +52,8 @@ class Lazy:
 ALWAYS_READ_ONLY = frozenset({"Read", "Grep", "Glob"})
 
 
-TAINTED_TOOL_ALLOW = frozenset({"Read", "Grep", "Glob", "TaskStop", "ToolSearch"})
+# D-AM-22: TaskStop is no read; a steered model could stop the sensor
+TAINTED_TOOL_ALLOW = frozenset({"Read", "Grep", "Glob", "ToolSearch"})
 
 
 MONITOR_DENY_TEXT = (
