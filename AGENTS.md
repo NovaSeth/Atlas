@@ -25,6 +25,7 @@ reach the human. Never try to "help" by silencing that path.
 The state directory belongs to the `atlas` user. If your account does not own it, run state changes as that user,
 for example `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py bless` and
 `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py ack`.
+Spell the interpreter in full (`/usr/bin/python3`), as above: the sudoers rule accepts only that path.
 Never acknowledge with a bare `touch`: `atlas.py ack` ties the acknowledgement to the ALERT content and tells the human.
 
 ## How you wake up
@@ -42,6 +43,7 @@ SENTINEL_ATLAS=/var/lib/atlas /opt/atlas/sentinel/session-sensor.sh --once
 report, an escalation problem) and exits: one turn per real event, zero on a quiet day. It remembers what it
 printed (key, bus position and seen events in the wake directory, `sensor-key`, `sensor-bus-mark`, `sensor-seen`),
 so a re-arm does not repeat a standing alert and misses nothing in between; `clear` is saved, never printed.
+The sensor runs as your operator account, so it loads only an allowlist of value settings from `sentinel.env`; every path and command setting comes from its own environment. A `critical` event is never dropped by the wake budget, and a re-arm prints nothing it already showed (the mark survives a bus rotation).
 If your harness has no run-until-exit background command, arm your monitor tool on the same command without `--once`
 and `--reset` (one line per **change**, including `clear`) and re-arm it when it expires (Claude Code: after 30
 minutes). Silence costs nothing either way.

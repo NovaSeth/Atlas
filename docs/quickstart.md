@@ -82,13 +82,15 @@ git clone <atlas repository URL> atlas
 cd atlas
 ```
 
+You can clone as any user. The installer runs git as the checkout's owner (a checkout owned by another account than the one running `sudo` needs `runuser` or `setpriv` on the host) and installs the code **root-owned from `git archive HEAD`**: only committed, tracked files, so uncommitted edits are not installed (a warning names them), and ignored files never are.
+
 **Private fork or mirror?** The Atlas repository itself is public and clones without credentials. A private copy needs them, and `git clone` fails otherwise. Either sign in with the GitHub CLI
 (`sudo apt-get install -y gh`, then `gh auth login` and `gh auth setup-git`), or add an SSH key of this server to
 your GitHub account and clone with the SSH address shown on the repository page. Or ask the maintainer for an archive, unpack it, and
 `cd` into it; then skip the verification below.
 
 **Verify the release before you run anything as root.** Releases are signed tags; the repository carries the allowed
-signers in `.github/allowed_signers`. Replace `<tag>` with the release you want (`git tag --list` shows them):
+signers in `.github/allowed_signers`. Replace `<tag>` with the release you want (`git tag --list` shows them; read its section in `CHANGELOG.md` first):
 
 ```bash
 git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag <tag>   # must say: Good "git" signature
@@ -138,8 +140,8 @@ To keep the first minutes quiet, the installer then does three more things:
 Look at what Atlas saw, and accept it if it is right:
 
 ```bash
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py show
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py bless
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py show
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py bless
 ```
 
 `show` prints the machine's identity and vitals. `bless` stores it as the baseline and mails you a notice with the
@@ -427,6 +429,7 @@ If something goes wrong: no session in the list means the process is not running
   is back). Otherwise escalation tells you the resident is dead.
 - Atlas cannot see a `tmux` session. With `SENTINEL_RESIDENT_UNIT` and `SENTINEL_RESIDENT_SCREEN` empty (the default)
   it assumes there is no resident and sends every critical event straight to you as well, which is the safe setting.
+  A manual `screen` session cannot be a substitute: `screen -ls` run as the `atlas` user (escalation and the router) does not list another account's sessions, so prefer the systemd unit.
   The systemd pattern below lets you set `SENTINEL_RESIDENT_UNIT` (see [docs/resident.md](resident.md), section 3).
 
 **Optional: start it at boot with systemd. This is not an official Claude Code feature.** It is a pattern that works
@@ -452,7 +455,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now atlas-resident.service
 ```
 
-`resident.env` is sourced as shell code: it must stay `root:root 0644` (the script refuses otherwise): the human owns the trust level, and the agent account must not be able to raise its own.
+`resident.env` is parsed as plain `KEY=VALUE` lines and never executed as shell code: it must stay `root:root 0644` (the script refuses otherwise): the human owns the trust level, and the agent account must not be able to raise its own.
 **Choose the trust level before the enable line above.** Set `RESIDENT_PERMISSION_MODE` in `/etc/atlas/resident.env` to `default` (asks you before
 risky actions, answered from the Claude app), `acceptEdits`, `plan` or `bypassPermissions` (acts without asking; also
 needs `--allow-dangerously-skip-permissions` in `RESIDENT_EXTRA_ARGS`). It is empty on purpose: the service refuses to
@@ -506,9 +509,9 @@ You should see an `ALERT` file that mentions the package change. Within a minute
 Because you installed the package, accept it. Tell Claude "I installed cowsay, bless it" or do it yourself:
 
 ```bash
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py check
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py bless
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py ack
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py check
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py bless
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py ack
 ```
 
 `check` shows the difference (exit code 1 = changes). `bless` accepts the new state as baseline. `ack` acknowledges
@@ -540,6 +543,5 @@ sudo ./uninstall.sh
 ```
 
 This removes the units, the sudoers drop-in and the crontab lines. The state directory (`/var/lib/atlas`, baseline
-and logs) is kept; add `--purge` to delete it too. The code in `/opt/atlas` and the accounts stay: remove them by
-hand (`sudo rm -r /opt/atlas`, `sudo userdel atlas`) if you want. If you created the systemd unit, delete
-`/etc/systemd/system/atlas-resident.service`.
+and logs) is kept; add `--purge` to delete it too (`--purge` refuses a directory that holds no `sentinel.env`). The code in `/opt/atlas` and the accounts stay: remove them by
+hand (`sudo rm -r /opt/atlas`, `sudo userdel atlas`) if you want. The uninstall step above already removes `atlas-resident.service` and `/etc/atlas/resident.env`.

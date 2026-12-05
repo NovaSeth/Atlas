@@ -12,7 +12,7 @@ controls the Atlas account can run each allowed line with any argument its rule 
   (escalation markers, stream heartbeat, router and digest state; owner and mode are checked at use). Installs from before this layout kept
   it in `/var/tmp/sentinel`; the installer moves it into `runtime/` on upgrade. `runtime/outbox/` holds notices
   that could not be delivered at once, one file each, until the next escalation run delivers them
-  (`notify.py drain`). Atlas never writes into the code directory, `/etc`, or anything it watches.
+  (`notify.py drain`). Atlas never writes into the code directory, `/etc`, or anything it watches; the code directory holds no instance data (the installer stages it from `git archive HEAD`, tracked files only, and a test guards that a test run leaves no state next to the code).
 - It sends mail (`mail`) and runs `SENTINEL_NOTIFY_CMD` if you configure one.
 - **Opt-in heartbeat URL.** When `SENTINEL_HEARTBEAT_URL` is set (empty by default), every clean escalation run makes
   one HTTP GET to that URL (10 s socket timeout, a redirect counts as failure, the URL is never logged). It carries
@@ -21,6 +21,7 @@ controls the Atlas account can run each allowed line with any argument its rule 
   agent you attach sends to its provider is described in *Threat model*; Atlas itself never contacts a provider.
 - The **installer** is the exception: run as root, it creates the user, the state directory, the systemd units,
   the optional Apache snippet, the sudoers drop-in and (on request) the crontab lines. `uninstall.sh` removes them.
+  It installs the code **root-owned from `git archive HEAD`** (never ignored files; uncommitted changes are not installed and a warning names them). The checkout may belong to the agent account, so every git call runs with hooks, fsmonitor and global config off, and as root git runs as the checkout's owner, never as root (a checkout owned by another user needs `runuser` or `setpriv`). State subdirectories and state files are written as the Atlas user; a symlinked or foreign-owned subdirectory is skipped with a warning. `--state` refuses system roots and a non-empty foreign directory without `sentinel.env`; `uninstall.sh --purge` refuses a directory without `sentinel.env`. An in-place install that is not owned by root prints a warning.
 
 ## Threat model
 
@@ -38,10 +39,11 @@ what leaves the host.
   (`SENTINEL_SUDO_EXE`, default `/usr/bin/sudo`) and `_UID` must map to the user named in the message. Only when the
   entry has no `_EXE` does the check fall back to `_COMM` equal to `sudo`, which is weaker (a process can name
   itself `sudo`). A mismatch becomes an `auth.sudo.forged` warning instead of a `sudo` event.
+- *The operator-side session sensor.* It runs as the operator, but `sentinel.env` belongs to the Atlas account. It therefore loads only an allowlist of value settings from it (`SENTINEL_LANG`, `_WAKE_MAX_PER_HOUR`, `_INTERVAL`, `_ONCE_SETTLE`, `_FOLLOW_RETRY`): the file cannot name a program, a state directory or a file to write. `SENTINEL_BUS_CMD` and every other path or command setting is taken from the sensor's own environment only (D-AM-8).
 - *A manipulated or compromised agent.* Text from logs can try to steer an attached AI agent. The alerting path
   contains no model, so the human is told regardless. The agent reads raw logs only through a quarantined reader and
   needs a human message before a privileged action once it has read untrusted text (see
-  [resident.md](resident.md)); its wake-ups are capped (`SENTINEL_WAKE_MAX_PER_HOUR`, default 12); its own `sudo`
+  [resident.md](resident.md); the taint gate recognises programs by name and treats every word of a command as a candidate program, with exemptions only for data-only options of programs that read names); its wake-ups are capped (`SENTINEL_WAKE_MAX_PER_HOUR`, default 12); its own `sudo`
   use (`SENTINEL_AGENT_SUDO_USERS`) is summarised in a daily digest.
 - *Forged log lines.* Covered by the two points above: the trusted journald fields decide, never the message text.
 - *The boot-time agent service.* The optional `atlas-resident` unit starts an AI with shell access at every boot, with
@@ -100,6 +102,8 @@ Without `sudo`: `systemctl` listings, `dpkg-query`, `df`, `free`, `/proc/loadavg
 The Docker socket is never used directly: membership in the `docker` group would be equivalent to root.
 
 ## Why regular expressions in the sudoers file
+
+The resident's own rule (`examples/sudoers.d/atlas-resident`) accepts only the full `/usr/bin/python3` for `atlas.py show|check|bless|ack` (D-AM-13): with a bare `python3`, `env` would search `PATH`, which a sudo without `secure_path` lets the agent account plant.
 
 A `*` in a sudoers argument also matches spaces and `../`, so `cat /etc/apache2/sites-enabled/*` would let the
 account read `/etc/apache2/sites-enabled/../../shadow`. The shipped rules therefore use sudo's `^...$` regular
