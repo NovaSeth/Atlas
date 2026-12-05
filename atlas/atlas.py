@@ -20,6 +20,7 @@ Volatile numbers (disk, RAM, load, ban counts) live under "vitals" and are never
 """
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ import pwd
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -66,6 +68,7 @@ PASSWD = "/etc/passwd"
 GROUP_FILE = "/etc/group"
 KEY_CLEAN_LIMIT = 64  # characters of a hostile name kept in a snapshot key
 KEY_TAG_LEN = 8  # hex characters of the hash that keeps two cleaned names apart
+LINK_LIMIT = 160  # characters of a symlink target kept in a snapshot
 
 # A command is a string split into an argument list and run WITHOUT a shell: these tokens (and any token
 # made only of shell punctuation, or starting a substitution) are refused instead of being interpreted.
@@ -752,6 +755,171 @@ def host_key_fingerprints(errors=None):
     return sorted(keys)
 
 
+# D-AM-24: persistence places whose CONTENT is watched, not only their names. Every entry of these directories
+# (dotfiles included, not recursive) and these single files are hashed; the unit directories add the `*.d`
+# drop-ins and top-level symlinked units (`systemctl link`, masks), which `unit_hashes` does not see.
+PERSIST_DIRS = (
+    "/etc/ssh/sshd_config.d",
+    "/etc/profile.d",
+    "/etc/cron.hourly",
+    "/etc/cron.daily",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+)
+PERSIST_SINGLE = ("/etc/crontab",)
+MAX_DIR_ENTRIES = 500  # a directory with more entries is UNKNOWN (no count in the text: D-AM-2)
+MAX_HASH_BYTES = 64 * 1024 * 1024  # a larger regular file is UNKNOWN for that path
+HASH_CHUNK = 1024 * 1024
+DIR_TOO_BIG = f"more than {MAX_DIR_ENTRIES} entries, not hashed"
+FILE_TOO_BIG = "larger than 64 MiB, not hashed"
+# The names the sample sudoers rules for `sha256sum` accept (examples/sudoers.d/atlas); a name outside this class is
+# never handed to sudo. D-AM-24: sudo only on EACCES, only for these paths.
+SUDO_NAME = r"[A-Za-z0-9@_+-][A-Za-z0-9@._+-]*"
+SUDO_HASH_RE = re.compile(
+    rf"/etc/(crontab|(ssh/sshd_config\.d|profile\.d|cron\.(hourly|daily|weekly|monthly))/{SUDO_NAME})"
+    rf"|/(etc/systemd/system|etc/systemd/user|usr/local/lib/systemd/system)/{SUDO_NAME}(/{SUDO_NAME})?"
+)
+PERSIST = "persist_files"
+
+
+def safe_path(path):
+    """`path` with every component through safe_key: the form used in snapshot keys and error keys."""
+    return "/".join(safe_key(p) if p else p for p in path.split("/"))
+
+
+def os_error_text(e):
+    """The reason of an OSError without the path it carries (the path may be hostile text)."""
+    return clean(e.strerror or type(e).__name__, 80)
+
+
+def dir_names(path, section, errors=None):
+    """Sorted entry names of a directory; [] when it is really absent; None plus an error when it cannot be
+    listed or has more than MAX_DIR_ENTRIES entries (the error key is `section:path`, one path)."""
+    key = f"{section}:{safe_path(path)}"
+    try:
+        names = os.listdir(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as e:
+        record(errors, key, f"list {safe_path(path)}: {os_error_text(e)}")
+        return None
+    if len(names) > MAX_DIR_ENTRIES:
+        record(errors, key, DIR_TOO_BIG)
+        return None
+    return sorted(names)
+
+
+def hash_nofollow(path, st):
+    """sha256 prefix of a regular file that is still the file `st` (an lstat) described; OSError otherwise.
+
+    O_NOFOLLOW refuses a symlink swapped in after the lstat, O_NONBLOCK keeps a FIFO from blocking the open
+    and the fstat identity check refuses anything that is not the same regular file.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        now = os.fstat(fd)
+        if not stat.S_ISREG(now.st_mode) or (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(errno.ESTALE, "not the file that was listed")
+        digest, total = hashlib.sha256(), 0
+        while chunk := os.read(fd, HASH_CHUNK):
+            total += len(chunk)
+            if total > MAX_HASH_BYTES:
+                raise OSError(errno.EFBIG, FILE_TOO_BIG)
+            digest.update(chunk)
+        return digest.hexdigest()[:SHA_PREFIX]
+    finally:
+        os.close(fd)
+
+
+def sudo_hash(path, key, errors=None):
+    """sha256 prefix through `sudo sha256sum`, only for a path the sudoers class allows; None plus an error else."""
+    ekey = f"{PERSIST}:{key}"
+    if not SUDO_HASH_RE.fullmatch(path):
+        record(errors, ekey, f"read {key}: Permission denied, not hashed through sudo")
+        return None
+    out = measure(ekey, f"sudo sha256sum {shlex.quote(path)}", errors=errors)
+    if out is None:
+        return None
+    if not re.match(r"[0-9a-f]{64}(\s|$)", out):
+        record(errors, ekey, f"read {key}: unexpected sha256sum output")
+        return None
+    return out[:SHA_PREFIX]
+
+
+def file_entry(path, section, errors=None):
+    """The snapshot entry of one path, read without following symlinks (no mtime, size or other live number).
+
+    regular file {"mode", "owner", "sha"}; symlink {"link", "owner"} (never opened); directory or anything else
+    {"type", "mode", "owner"} (never opened). None when the file vanished or could not be read (recorded as the
+    error key `section:path`: UNKNOWN for that one path).
+    """
+    key = safe_path(path)
+    ekey = f"{section}:{key}"
+    try:
+        st = os.lstat(path)
+        owner = f"{st.st_uid}:{st.st_gid}"
+        mode = f"{stat.S_IMODE(st.st_mode):04o}"
+        if stat.S_ISLNK(st.st_mode):
+            return {"link": clean(os.readlink(path), LINK_LIMIT), "owner": owner}
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        record(errors, ekey, f"read {key}: {os_error_text(e)}")
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return {"type": "dir" if stat.S_ISDIR(st.st_mode) else "other", "mode": mode, "owner": owner}
+    if st.st_size > MAX_HASH_BYTES:
+        record(errors, ekey, FILE_TOO_BIG)
+        return None
+    try:
+        digest = hash_nofollow(path, st)
+    except PermissionError:
+        digest = sudo_hash(path, key, errors)
+    except OSError as e:
+        record(errors, ekey, FILE_TOO_BIG if e.errno == errno.EFBIG else f"read {key}: {os_error_text(e)}")
+        return None
+    return {"mode": mode, "owner": owner, "sha": digest} if digest else None
+
+
+def add_entries(res, directory, errors, wanted=lambda name: True):
+    """Add the entries of `directory` whose name passes `wanted` to `res`."""
+    for name in dir_names(directory, PERSIST, errors) or []:
+        if wanted(name):
+            path = f"{directory}/{name}"
+            entry = file_entry(path, PERSIST, errors)
+            if entry is not None:
+                res[safe_path(path)] = entry
+
+
+def unit_dropins(errors=None):
+    """`<unit>.d/*.conf` drop-ins and top-level symlinked units under UNIT_DIRS (D-AM-24)."""
+    res = {}
+    for d in UNIT_DIRS:
+        for name in dir_names(d, PERSIST, errors) or []:
+            path = f"{d}/{name}"
+            if name.endswith(".d") and os.path.isdir(path) and not os.path.islink(path):
+                add_entries(res, path, errors, lambda child: child.endswith(".conf"))
+            elif name.endswith(".d") or name.endswith(UNIT_SUFFIXES):
+                # a symlinked `.d` or a symlinked unit is recorded as a link; a regular unit is unit_hashes' job
+                entry = file_entry(path, PERSIST, errors) if os.path.islink(path) else None
+                if entry is not None:
+                    res[safe_path(path)] = entry
+    return res
+
+
+def persist_files(errors=None):
+    """Content hashes of the watched persistence places: no sudo while every file is readable."""
+    res = {}
+    for d in PERSIST_DIRS:
+        add_entries(res, d, errors)
+    for f in PERSIST_SINGLE:
+        entry = file_entry(f, PERSIST, errors)
+        if entry is not None:
+            res[safe_path(f)] = entry
+    res.update(unit_dropins(errors))
+    return res
+
+
 def sensitive_files(errors=None):
     """Files an attacker uses to persist - or alters to hide traces.
 
@@ -944,7 +1112,6 @@ SECTIONS = {
     "listeners": listeners,
     "containers": containers,
     "accounts": accounts,
-    "groups": groups,
     "sudoers": sudoers,
     "vhosts": vhosts,
     "crontabs": crontabs,
@@ -953,6 +1120,8 @@ SECTIONS = {
     "sensitive_files": sensitive_files,
     "firewall": firewall,
     "apt_sources": apt_sources,
+    "groups": groups,
+    "persist_files": persist_files,
     "vitals": vitals,
 }
 
@@ -1313,8 +1482,19 @@ def cmd_check():
 
 
 def without_sections(snap, failed):
-    """A copy of a snapshot without the sections whose collector failed (their value is not a measurement)."""
-    return {k: v for k, v in snap.items() if k not in failed}
+    """A copy of a snapshot without what could not be measured (their value is not a measurement).
+
+    An error key `section` drops the whole section. D-AM-24: an error key `section:subkey` drops only
+    `snap[section][subkey]` and every key below it (`subkey/...`), so one unreadable path never hides the
+    drift of the others, and never reads as REMOVED.
+    """
+    whole = {k for k in failed if ":" not in k}
+    res = {k: v for k, v in snap.items() if k not in whole}
+    for key in failed:
+        section, _, sub = key.partition(":")
+        if sub and isinstance(res.get(section), dict):
+            res[section] = {k: v for k, v in res[section].items() if k != sub and not k.startswith(sub + "/")}
+    return res
 
 
 COMMANDS = {

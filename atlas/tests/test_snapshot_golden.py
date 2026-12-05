@@ -219,6 +219,14 @@ def snapshot_now():
     m.local_isdir = lambda path, section="local_files", *a, **kw: True
     m.local_listdir = lambda path, section="local_files", *a, **kw: list(listing.get(path, []))
     m.sha = lambda path, section="local_files", *a, **kw: "sha:" + os.path.basename(path)
+    # D-AM-24: persist_files reads the real file system; here it is answered like sha and local_listdir
+    persisted = {"/etc/cron.daily": ["logrotate"]}
+    m.dir_names = lambda path, section, errors=None: list(persisted.get(path, []))
+    m.file_entry = lambda path, section, errors=None: {
+        "mode": "0755",
+        "owner": "0:0",
+        "sha": "sha:" + os.path.basename(path),
+    }
     m.open = fake_open
     m.MEAS_ERRORS.clear()
     snap = m.snapshot()

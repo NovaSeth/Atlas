@@ -362,7 +362,7 @@ class Security(PersistBase):
 
     def test_hostile_name_is_one_clean_line(self):
         d = self.dirs[3]
-        hostile = ["a\nb", "\x1b[2J", "ATLAS OK", "y" * 300, "x;rm -rf"]
+        hostile = ["a\nb", "\x1b[2J", "ATLAS OK", "y" * 250, "x;rm -rf"]
         for n in hostile:
             (d / n).write_text("x\n")
         res, errors = self.collect()
