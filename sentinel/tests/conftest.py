@@ -19,8 +19,14 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
-def _no_real_mta(monkeypatch):
+def _no_real_mta(monkeypatch, tmp_path):
     import os
 
     if not os.environ.get("SENTINEL_SENDMAIL_CMD"):
         monkeypatch.setenv("SENTINEL_SENDMAIL_CMD", "/nonexistent/atlas-test-sendmail")
+    # Bus isolation: a test that calls bus.emit(path=...) in-process without SENTINEL_ATLAS or SENTINEL_BUS_LOCK
+    # would take bus.lock_path()'s fallback, <code dir>/atlas/events.lock, and write Atlas state into the repository
+    # (caught by the session guard in atlas/tests/conftest.py as an error at the end of the run). Tests that set
+    # their own lock keep it.
+    if not os.environ.get("SENTINEL_BUS_LOCK"):
+        monkeypatch.setenv("SENTINEL_BUS_LOCK", str(tmp_path / "events.lock"))
