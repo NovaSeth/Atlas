@@ -1198,6 +1198,7 @@ CHECKED = frozenset(
         "systemctl",
         "journalctl",
         "dpkg",
+        "dpkg-query",
         "apt",
         "crontab",
         "ssh-keygen",
@@ -1488,6 +1489,18 @@ def check_dpkg(args):
     return bool(opts) and all(a in DPKG_READ for a in opts)
 
 
+# D-AM-22 (AG-9): dpkg-query has no option that runs a command; `--admindir` and `--root` read another package
+# database, and `-f`/`--showformat` is left out (its value needs `${`, which RAW_FORBIDDEN rejects anyway).
+DPKG_QUERY_READ = frozenset(
+    {"-W", "--show", "-l", "--list", "-s", "--status", "-L", "--listfiles", "-S", "--search", "-p", "--print-avail"}
+)
+
+
+def check_dpkg_query(args):
+    opts = [a for a in args if a.startswith("-")]
+    return bool(opts) and all(a in DPKG_QUERY_READ for a in opts)
+
+
 APT_LIST_OPTS = frozenset({"--installed", "--upgradable", "--manual-installed", "-a", "--all-versions", "-q", "-qq"})
 
 
@@ -1543,6 +1556,7 @@ CHECKERS = {
     "systemctl": check_systemctl,
     "journalctl": check_journalctl,
     "dpkg": check_dpkg,
+    "dpkg-query": check_dpkg_query,
     "apt": check_apt,
     "crontab": check_crontab,
     "ssh-keygen": check_ssh_keygen,
