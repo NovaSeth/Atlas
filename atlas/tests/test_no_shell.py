@@ -103,6 +103,9 @@ class NoShell(unittest.TestCase):
                 "sensitive_files",
                 "firewall",
                 "apt_sources",
+                # D-AM-24: two sections for the persistence and membership coverage of A48
+                "groups",
+                "persist_files",
                 "vitals",
             ],
         )
