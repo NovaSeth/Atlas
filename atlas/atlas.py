@@ -350,8 +350,8 @@ def groups(errors=None):
     """Groups with at least one member, plus every gid-0 group: {name: {"gid": n, "members": [...]}}.
 
     D-AM-24: `gpasswd -a x sudo` or a primary gid set to a privileged group is a change of who may do what.
-    Members are the member field plus users whose primary gid is the group's (a user-private group, whose
-    name equals the user's, adds nothing). An empty group added by a package does not drift.
+    Members are the member field plus users whose primary gid is the group's (D-AM-30: always, even when the user is
+    named like the group, so a user-private group lists its user). An empty group added by a package does not drift.
     """
     res = {}
     primary = passwd_primary_members(errors)
@@ -372,7 +372,8 @@ def groups(errors=None):
             continue
         name, gid = fields[0], int(fields[2])
         members = {m for m in fields[3].split(",") if m}
-        members |= {u for u in primary.get(gid, []) if u != name}
+        # D-AM-30: primary gid always counts, also when the user is named like the group
+        members |= set(primary.get(gid, []))
         key = safe_key(name)
         if key in res:
             members |= set(res[key]["members"])

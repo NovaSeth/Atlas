@@ -40,9 +40,23 @@
  },
  "firewall": [],
  "groups": {
+  "daemon": {
+   "gid": 1,
+   "members": [
+    "daemon"
+   ]
+  },
+  "ops": {
+   "gid": 1000,
+   "members": [
+    "ops"
+   ]
+  },
   "root": {
    "gid": 0,
-   "members": []
+   "members": [
+    "root"
+   ]
   },
   "sudo": {
    "gid": 27,
