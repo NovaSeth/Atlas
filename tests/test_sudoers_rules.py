@@ -20,7 +20,8 @@ def rules(path):
 
 
 def ak_patterns():
-    return [m.group(1) for m in re.finditer(r"(\^-[sl]f? /\S*authorized_keys\$)", rules(ATLAS))]
+    # D-AM-24: authorized_keys2 is read by sshd
+    return [m.group(1) for m in re.finditer(r"(\^-[sl]f? /\S*authorized_keys2?\$)", rules(ATLAS))]
 
 
 def visudo():
@@ -121,3 +122,68 @@ class ResidentExample(unittest.TestCase):
         f.write_text(self.rendered())
         r = subprocess.run([visudo(), "-cf", str(f)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+def sudo_rules(path):
+    """[(program, args)] of every Cmnd_Alias entry; args are an exact string or a `^...$` ERE (fullmatch)."""
+    lines = [ln for ln in path.read_text().splitlines() if not ln.lstrip().startswith("#")]
+    text = re.sub(r"\\\n", " ", "\n".join(lines))
+    out = []
+    for body in re.findall(r"(?m)^Cmnd_Alias \w+ = (.*)$", text):
+        for item in re.split(r",\s+", body.strip()):
+            prog, _, args = item.strip().partition(" ")
+            out.append((prog, args))
+    return out
+
+
+def sudo_allows(path, command):
+    prog, _, args = command.partition(" ")
+    for rprog, rargs in sudo_rules(path):
+        if rprog != prog:
+            continue
+        if rargs.startswith("^") and rargs.endswith("$"):
+            if re.fullmatch(rargs[1:-1], args):
+                return True
+        elif rargs == args:
+            return True
+    return False
+
+
+class AtlasCommandsAllowed(unittest.TestCase):
+    """D-AM-24: the new commands of A48 are allowed exactly, and the near misses are not."""
+
+    GOOD = (
+        "/usr/bin/journalctl -u ssh -u sshd --since -24h -o short-iso --no-pager",
+        "/usr/bin/test -s /root/.ssh/authorized_keys2",
+        "/usr/bin/test -s /home/ops/.ssh/authorized_keys2",
+        "/usr/bin/ssh-keygen -lf /root/.ssh/authorized_keys2",
+        "/usr/bin/ssh-keygen -lf /home/ops/.ssh/authorized_keys2",
+        "/usr/bin/test -s /home/ops/.ssh/authorized_keys",
+        "/usr/bin/sha256sum /etc/crontab",
+        "/usr/bin/sha256sum /etc/ssh/sshd_config.d/50-cloud-init.conf",
+        "/usr/bin/sha256sum /etc/profile.d/x.sh",
+        "/usr/bin/sha256sum /etc/cron.hourly/job",
+        "/usr/bin/sha256sum /etc/cron.daily/logrotate",
+        "/usr/bin/sha256sum /etc/cron.weekly/man-db",
+        "/usr/bin/sha256sum /etc/cron.monthly/job",
+        "/usr/bin/sha256sum /etc/systemd/system/a.service.d/override.conf",
+    )
+    BAD = (
+        "/usr/bin/test -s /home/ops/.ssh/authorized_keys22",
+        "/usr/bin/ssh-keygen -lf /home/ops/.ssh/authorized_keys22",
+        "/usr/bin/sha256sum /etc/cron.daily/../shadow",
+        "/usr/bin/sha256sum /etc/cron.daily/.x",
+        "/usr/bin/sha256sum /etc/cron.daily/a b",
+        "/usr/bin/sha256sum /etc/crontab2",
+        "/usr/bin/sha256sum /etc/crontab /etc/shadow",
+        "/usr/bin/sha256sum /etc/cron.daily/a/b",
+        "/usr/bin/journalctl -u sshd --since -24h -o short-iso --no-pager",
+        "/usr/bin/journalctl -u ssh --since -24h -o short-iso --no-pager",
+        "/usr/bin/journalctl -u ssh -u sshd -u cron --since -24h -o short-iso --no-pager",
+    )
+
+    def test_new_commands_allowed_and_bounded(self):
+        for cmd in self.GOOD:
+            self.assertTrue(sudo_allows(ATLAS, cmd), cmd)
+        for cmd in self.BAD:
+            self.assertFalse(sudo_allows(ATLAS, cmd), cmd)
