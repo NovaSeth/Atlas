@@ -90,8 +90,8 @@ class DocsSweepA27(unittest.TestCase):
             self.assertNotIn("must be absent or an object whose", text)
 
     def test_release_example_verifies_and_repo_is_public(self):
-        # D-AM-3: the README example names the release this tree is (v0.4.0)
-        self.assertIn("verify-tag v0.4.0", self._doc("README.md"))
+        # D-AM-3: the README example names the release this tree is (v0.5.0)
+        self.assertIn("verify-tag v0.5.0", self._doc("README.md"))
         self.assertNotIn("**Private repository?**", self._doc("docs", "quickstart.md"))
 
 

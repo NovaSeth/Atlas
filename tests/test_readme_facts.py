@@ -104,7 +104,9 @@ class VersionAgreement(unittest.TestCase):
         text = (ROOT / "CHANGELOG.md").read_text()
         self.assertIn("## [%s] - " % self.version(), text)
         section = text.split("## [%s]" % self.version(), 1)[1].split("\n## [", 1)[0]
-        for n in range(1, 7):
+        # D-AM-3: the release section names the tasks of its own batch (0.5.0: T-AM-8..12);
+        # T-AM-1..6 belong to the 0.4.0 section, which stays in the file
+        for n in range(8, 13):
             self.assertIn("[T-AM-%d]" % n, section)
         for part in (
             "### Added",
@@ -114,6 +116,16 @@ class VersionAgreement(unittest.TestCase):
             "### Upgrade notes",
         ):
             self.assertIn(part, section)
+
+    def test_release_section_has_upgrade_notes_with_the_deploy_steps(self):
+        # D-AM-3: an operator upgrades from the notes; no [Unreleased] heading may be left behind
+        text = (ROOT / "CHANGELOG.md").read_text()
+        self.assertNotIn("## [Unreleased]", text)
+        section = text.split("## [%s]" % self.version(), 1)[1].split("\n## [", 1)[0]
+        self.assertIn("### Upgrade notes", section)
+        notes = section.split("### Upgrade notes", 1)[1]
+        for word in ("install.sh", "TimeoutStartSec=300", "SENTINEL_BUS_ALERT_MAX_AGE", "atlas.py delivered", "bless"):
+            self.assertIn(word, notes, word)
 
     def test_no_stale_release_number_in_the_docs(self):
         for rel in ["README.md"] + sorted(str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")):

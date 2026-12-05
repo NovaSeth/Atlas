@@ -37,7 +37,7 @@ class PluginManifestTests(unittest.TestCase):
         data = json.loads((PLUGIN / ".claude-plugin" / "plugin.json").read_text())
         self.assertEqual(data["name"], "atlas-resident")
         # D-AM-3: the plugin version follows the release (VERSION)
-        self.assertEqual(data["version"], "0.4.0")
+        self.assertEqual(data["version"], "0.5.0")
         self.assertTrue(data.get("description", "").strip())
         self.assertNotIn("@", json.dumps(data.get("author", "")))  # no personal e-mail address
 

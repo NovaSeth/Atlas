@@ -23,6 +23,7 @@ NEW_ENV = (
     "SENTINEL_WAKE_MAX_PER_HOUR",
     "SENTINEL_HEARTBEAT_URL",
     "SENTINEL_RESIDENT_SENSOR_MAX_AGE",
+    "SENTINEL_BUS_ALERT_MAX_AGE",  # D-AM-20: the escalation mails unhandled alert-level bus events
 )
 
 
