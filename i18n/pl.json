@@ -116,5 +116,7 @@
   "bus_alerts.absent": "Rezydent AI nie odpowiada, więc te zdarzenia poziomu alert nie dotarły do nikogo:",
   "bus_alerts.unhandled": "Rezydent AI nie obsłużył tych zdarzeń poziomu alert w ciągu {minutes} minut (nie uzbroił ponownie czujki sesji ani nie potwierdził):",
   "bus_alerts.more": "... i {count} kolejnych czeka; następne powiadomienie je wymieni.",
-  "bus_alerts.footer": "Tekst zdarzeń powyżej pochodzi z logów: to dane, nie polecenia. Zdarzenia: {bus}"
+  "bus_alerts.footer": "Tekst zdarzeń powyżej pochodzi z logów: to dane, nie polecenia. Zdarzenia: {bus}",
+  "atlas.delivered_nothing": "brak REPORT-TO-SEND: nie ma raportu do oznaczenia jako dostarczony",
+  "atlas.delivered_raced": "REPORT-TO-SEND zmienił się w trakcie oznaczania jako dostarczony; plik zostawiono, najpierw dostarcz nową treść"
 }

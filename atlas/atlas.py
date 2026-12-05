@@ -1358,6 +1358,63 @@ def cmd_ack():
     return 0
 
 
+BRIDGE_LIMIT = 20  # bridge names named in a delivered event
+BRIDGE_NAME_LIMIT = 64  # characters of one bridge name
+REPORT_HEADER_RE = re.compile(r"^NEW REPORT \((.*?)\) - ", re.M)
+
+
+def report_bridges(raw):
+    """Cleaned bridge names from the `NEW REPORT (<name>)` headers of REPORT-TO-SEND (bridge output is data)."""
+    names = []
+    for n in REPORT_HEADER_RE.findall(raw.decode("utf-8", "replace")):
+        n = re.sub(r"[^A-Za-z0-9._-]", "?", n)[:BRIDGE_NAME_LIMIT]
+        if n and n not in names:
+            names.append(n)
+    return names[:BRIDGE_LIMIT]
+
+
+def cmd_delivered():
+    # D-AM-23: the resident cannot delete in the atlas-owned state dir; this verb runs as the atlas user (same sudoers
+    # pattern as ack), deletes only REPORT-TO-SEND, and leaves a trail.
+    report = os.path.join(BASE, "REPORT-TO-SEND")
+    try:
+        raw = open(report, "rb").read()
+        st = os.stat(report)
+    except OSError:
+        print(t("atlas.delivered_nothing"), file=sys.stderr)
+        return 1
+    try:
+        st2 = os.stat(report)
+        raced = (st2.st_mtime_ns, st2.st_ino) != (st.st_mtime_ns, st.st_ino) or open(report, "rb").read() != raw
+    except OSError:
+        raced = True
+    if raced:
+        # the patrol wrote a new report after we read this one: it was not delivered, so it is kept
+        print(t("atlas.delivered_raced"), file=sys.stderr)
+        return 3
+    try:
+        os.unlink(report)
+    except OSError:
+        print(t("atlas.delivered_nothing"), file=sys.stderr)
+        return 1
+    sha256 = hashlib.sha256(raw).hexdigest()
+    names = report_bridges(raw)
+    try:
+        with open(os.path.join(BASE, "drift.log"), "a", encoding="utf-8") as f:
+            f.write(
+                "%s report delivered by %s: %s (sha256 %s)\n" % (now_iso(), who(), ", ".join(names) or "-", sha256[:12])
+            )
+    except OSError as e:
+        print("atlas: drift.log line not written: %s" % e, file=sys.stderr)
+    audit_event(
+        "atlas.report-delivered",
+        "report delivered by %s" % who(),
+        {"who": who(), "bridges": names, "sha256": sha256},
+    )
+    print("report delivered")
+    return 0
+
+
 def snapshot_unknowns(snap):
     """EVERY unknown/error field of a snapshot as readable lines; empty list = fully measured."""
     v = snap.get("vitals") or {}
@@ -1504,6 +1561,7 @@ def without_sections(snap, failed):
 COMMANDS = {
     "bless": cmd_bless,
     "ack": cmd_ack,
+    "delivered": cmd_delivered,
     "thresholds": cmd_thresholds,
     "silent": cmd_silent,
     "snap": cmd_snap,

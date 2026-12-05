@@ -65,11 +65,12 @@ PATH_DIGEST_LEN = 12
 
 # Only these journal fields are requested: smaller JSON, less parsing on 1 vCPU.
 JOURNAL_FIELDS = "MESSAGE,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,_PID,UNIT,_TRANSPORT,_UID,_EXE,_COMM"
-# `+` is journalctl's OR between match groups: the kernel ring, PID 1, sudo and ssh.service only.
+# `+` is journalctl's OR between match groups: the kernel ring, PID 1, sudo and the ssh unit only.
+# D-AM-24: Debian names the unit ssh.service, other distributions sshd.service: both are matched.
 JOURNAL_CMD = (
     "journalctl -f -o json -n 0 --output-fields="
     + JOURNAL_FIELDS
-    + " _SYSTEMD_UNIT=ssh.service + SYSLOG_IDENTIFIER=sudo + _PID=1 + _TRANSPORT=kernel"
+    + " _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service + SYSLOG_IDENTIFIER=sudo + _PID=1 + _TRANSPORT=kernel"
 )
 WEB_LOG_DEFAULT = "/var/log/apache2/sentinel-sensitive.log"
 
@@ -337,8 +338,9 @@ _OOM_RE = re.compile(r"Out of memory: Killed process (\d+) \((.*?)\)")
 
 
 def _ssh_event(entry, msg, known_ips_path=None):
-    """The accepted-login event(s), or None when `entry` is not an ssh.service "Accepted " line."""
-    if not (entry.get("_SYSTEMD_UNIT") == "ssh.service" and msg.startswith("Accepted ")):
+    """The accepted-login event(s), or None when `entry` is not an ssh.service/sshd.service "Accepted " line."""
+    # D-AM-24: both unit names, the sensor name and fingerprint stay the same
+    if not (entry.get("_SYSTEMD_UNIT") in ("ssh.service", "sshd.service") and msg.startswith("Accepted ")):
         return None
     # "Accepted " with the capital A and the space: the log line "...PubkeyAcceptedAlgorithms..."
     # contains "Accepted" too and is not a login (the trap that fooled the first draft).
