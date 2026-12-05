@@ -130,7 +130,7 @@ def save_state(path, state):
         raise
 
 
-def _router_sent(runtime):
+def _router_sent(runtime, now=None):
     """The router's {fingerprint: epoch}; unusable or hostile = empty (a possible double mail, never a silent drop)."""
     try:
         with open(Path(runtime) / ROUTER_STATE, "rb") as f:
@@ -139,7 +139,9 @@ def _router_sent(runtime):
         return {}
     if not isinstance(data, dict):
         return {}
-    return {k: float(v) for k, v in data.items() if isinstance(k, str) and _finite(v)}
+    now = time.time() if now is None else now
+    # A future epoch would silence the event for good: dropped like in _checked (toward delivery).
+    return {k: float(v) for k, v in data.items() if isinstance(k, str) and _finite(v) and v <= now + 300}
 
 
 def _epoch(ev):
@@ -256,7 +258,7 @@ def run(args):
             args.resident,
             args.max_age * 60,
             args.sensor_since,
-            _router_sent(bus.runtime_dir()),
+            _router_sent(bus.runtime_dir(), now),
             state["sent"],
         )
         return _deliver(due, args, state, state_path, problem, now) if due else 0
