@@ -939,6 +939,9 @@ def sensitive_files(errors=None):
 # D-AM-10: "Succeeded." is gone since systemd 248, "Finished" is logged for oneshot units only, and a simple
 # or exec unit logs "Deactivated successfully." on every later run
 SILENT_MARKERS = "Failed with result|Succeeded|Finished|Deactivated successfully"
+# D-AM-24: only systemd's own journal lines (short-iso: `<time> <host> systemd[1]: `) are a verdict; a service
+# printing `Finished` on stdout carries its own identifier and `_PID`, so it never matches.
+SYSTEMD_VERDICT_RE = re.compile(r"^\S+ \S+ systemd\[1\]: ")
 
 
 def silent_failures_checked():
@@ -973,7 +976,7 @@ def silent_failures_checked():
         if rc != 0:
             unknown[u] = f"journalctl rc={rc} {jerr or jout}"[:CERT_ERROR_LIMIT]
             continue
-        lines = [ln for ln in jout.splitlines() if re.search(SILENT_MARKERS, ln)]
+        lines = [ln for ln in jout.splitlines() if SYSTEMD_VERDICT_RE.match(ln) and re.search(SILENT_MARKERS, ln)]
         if not lines:
             continue
         last = lines[-1]
