@@ -25,6 +25,8 @@ PASSWD = (
     "daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n"
     "ops:x:1000:1000:ops:/home/ops:/bin/bash\n"
 )
+# D-AM-24: /etc/group is part of the snapshot
+GROUP = "root:x:0:\ndaemon:x:1:\nsudo:x:27:ops\nops:x:1000:\n"
 OS_RELEASE = 'PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nNAME="Debian GNU/Linux"\n'
 LOADAVG = "0.10 0.20 0.30 1/200 1234\n"
 SERVICE_UNIT = "ssh.service loaded active running OpenBSD Secure Shell server"
@@ -99,6 +101,9 @@ def table():
     ok("sudo docker ps --format '{{.Names}}|{{.Image}}|{{.Ports}}'", "web|nginx:1|0.0.0.0:8080->80/tcp\n")
     ok("sudo test -s /root/.ssh/authorized_keys")
     t["sudo test -s /home/ops/.ssh/authorized_keys"] = (1, "", "")
+    # D-AM-24: sshd also reads authorized_keys2
+    t["sudo test -s /root/.ssh/authorized_keys2"] = (1, "", "")
+    t["sudo test -s /home/ops/.ssh/authorized_keys2"] = (1, "", "")
     ok("sudo ssh-keygen -lf /root/.ssh/authorized_keys", "256 SHA256:abc root@box (ED25519)\n")
     ok("sudo sha256sum /etc/sudoers", H)
     for f in ("README", "ops"):
@@ -182,7 +187,7 @@ def stubs():
 
 
 def fake_open(path, *a, **kw):
-    served = {"/etc/passwd": PASSWD, "/etc/os-release": OS_RELEASE, "/proc/loadavg": LOADAVG}
+    served = {"/etc/passwd": PASSWD, "/etc/group": GROUP, "/etc/os-release": OS_RELEASE, "/proc/loadavg": LOADAVG}
     if str(path) in served:
         return io.StringIO(served[str(path)])
     return builtins.open(path, *a, **kw)

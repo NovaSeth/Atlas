@@ -21,7 +21,7 @@ def rules(path):
 
 def ak_patterns():
     # D-AM-24: authorized_keys2 is read by sshd
-    return [m.group(1) for m in re.finditer(r"(\^-[sl]f? /\S*authorized_keys2?\$)", rules(ATLAS))]
+    return [m.group(1) for m in re.finditer(r"(\^-[sl]f? /\S*authorized_keys2\?\$)", rules(ATLAS))]
 
 
 def visudo():

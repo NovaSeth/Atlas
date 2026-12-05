@@ -53,7 +53,7 @@ def window_hours(raw):
 
 WINDOW_RAW = os.environ.get("SSH_WINDOW_H", "24")
 WINDOW_H = window_hours(WINDOW_RAW)
-COMMAND = os.environ.get("SSH_JOURNAL_CMD", "sudo -n journalctl -u ssh --since -24h -o short-iso --no-pager")
+COMMAND = os.environ.get("SSH_JOURNAL_CMD", "sudo -n journalctl -u ssh -u sshd --since -24h -o short-iso --no-pager")
 PATTERN = re.compile(r"^(\S+) \S+ \S+: Accepted (\S+) for (\S+) from (\S+) port \d+")
 
 
@@ -122,7 +122,7 @@ def main():
                         "confidence": "measured",
                         "what": "successful SSH login from an unknown IP",
                         "evidence": {"ip": ip, "user": user, "when": when, "method": method},
-                        "command": "sudo journalctl -u ssh --since -24h | grep 'Accepted '",
+                        "command": "sudo journalctl -u ssh -u sshd --since -24h | grep 'Accepted '",
                         "fingerprint": f"auth.ssh.accepted:{ip}:{user}",
                     },
                     ensure_ascii=False,
