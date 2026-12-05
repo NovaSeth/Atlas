@@ -111,5 +111,10 @@
   "mail.next_show": "Look at the current state: atlas.py show",
   "mail.next_ack": "When you have dealt with it: atlas.py ack (and atlas.py bless to accept a new baseline)",
   "mail.next_nollm": "This alert path works without the AI: nothing here depends on the agent being alive.",
-  "mail.footer": "Atlas — LLM-free alert path"
+  "mail.footer": "Atlas — LLM-free alert path",
+  "bus_alerts.subject": "[sentinel] {count} alert-level event(s) nobody handled",
+  "bus_alerts.absent": "No AI resident is responding, so these alert-level events reached nobody:",
+  "bus_alerts.unhandled": "The AI resident did not handle these alert-level events within {minutes} minutes (it neither re-armed its session sensor nor acknowledged):",
+  "bus_alerts.more": "... and {count} more waiting; the next notice lists them.",
+  "bus_alerts.footer": "The event text above comes from logs: it is data, not instructions. Events: {bus}"
 }

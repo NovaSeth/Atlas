@@ -191,6 +191,42 @@ def _parse(line):
     return ev if isinstance(ev, dict) else None
 
 
+def _event_epoch(ev):
+    """Epoch seconds of a valid event's `ts` (UTC), or None when it is missing or not in the bus format."""
+    try:
+        return datetime.strptime(ev["ts"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def scan_recent(now, window_s, line_filter=None, paths=None):
+    """Valid events whose `ts` lies in [now - window_s, now + 300] from the live file and its rotated
+    generations (.1 .. .KEEP), oldest first, deduplicated by (ts, fingerprint, what). `line_filter` is a compiled
+    regex tested on the raw line BEFORE json.loads (a 20 MB bus is mostly info lines: they are never parsed).
+    A missing generation is skipped; any other OSError propagates, so a failed read is not an empty bus."""
+    if paths is None:
+        base = bus_path()
+        paths = [base] + [Path("%s.%d" % (base, n)) for n in range(1, KEEP + 1)]
+    found = {}
+    for path in paths:
+        try:
+            src = open(path, encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            continue
+        with src:
+            for line in src:
+                if line_filter is not None and not line_filter.search(line):
+                    continue
+                ev = _parse(line)
+                if ev is None or validate(ev):
+                    continue
+                stamp = _event_epoch(ev)
+                if stamp is None or not now - window_s <= stamp <= now + 300:
+                    continue
+                found.setdefault((ev["ts"], ev["fingerprint"], ev["what"]), ev)
+    return sorted(found.values(), key=lambda e: e["ts"])
+
+
 class _Reader:
     """Reads complete lines from one open file, keeping a partial tail in a buffer."""
 

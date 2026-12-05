@@ -111,5 +111,10 @@
   "mail.next_show": "Zobacz aktualny stan: atlas.py show",
   "mail.next_ack": "Gdy sprawa załatwiona: atlas.py ack (a atlas.py bless, by przyjąć nowy wzorzec)",
   "mail.next_nollm": "Ta ścieżka alarmowa działa bez AI: nic tu nie zależy od tego, czy agent żyje.",
-  "mail.footer": "Atlas — ścieżka alarmowa bez LLM"
+  "mail.footer": "Atlas — ścieżka alarmowa bez LLM",
+  "bus_alerts.subject": "[sentinel] {count} zdarzeń poziomu alert, których nikt nie obsłużył",
+  "bus_alerts.absent": "Rezydent AI nie odpowiada, więc te zdarzenia poziomu alert nie dotarły do nikogo:",
+  "bus_alerts.unhandled": "Rezydent AI nie obsłużył tych zdarzeń poziomu alert w ciągu {minutes} minut (nie uzbroił ponownie czujki sesji ani nie potwierdził):",
+  "bus_alerts.more": "... i {count} kolejnych czeka; następne powiadomienie je wymieni.",
+  "bus_alerts.footer": "Tekst zdarzeń powyżej pochodzi z logów: to dane, nie polecenia. Zdarzenia: {bus}"
 }

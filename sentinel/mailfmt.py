@@ -53,6 +53,7 @@ SEVERITY = {
     "stream-silent": "critical",
     "unsafe-state": "critical",
     "alert-unacked": "alert",
+    "bus-alert": "alert",  # D-AM-20
     "ack-unrecorded": "warning",
 }
 # band background, text colour: each cell carries its own colours, so a dark-mode client has nothing to invert wrongly
