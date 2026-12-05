@@ -206,6 +206,29 @@ class InstallResident(unittest.TestCase):
         self.assertIn("--model opus (file: unknown (not readable))", r.stdout)
         self.assertIn("trust level unknown (not readable)", r.stdout)
 
+    def test_kept_env_last_assignment_wins_like_the_launcher(self):
+        # T-AM-9 fix r1 (F1): start-resident.sh applies the LAST assignment of a key, so the report must too
+        text = (
+            "RESIDENT_PERMISSION_MODE=plan\n# RESIDENT_PERMISSION_MODE=default\nRESIDENT_MODEL=opus\n"
+            '  RESIDENT_PERMISSION_MODE="bypassPermissions"  \nRESIDENT_MODEL="claude-opus-5-5"\n'
+        )
+        r = self.kept(text, "--permission-mode", "plan")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("==> AI resident: trust level bypassPermissions, model claude-opus-5-5, effort", r.stdout)
+        self.assertIn("WITHOUT asking", r.stdout + r.stderr)
+        self.assertIn("--permission-mode plan (file: bypassPermissions)", r.stdout)
+
+    def test_kept_env_last_assignment_mirror_case(self):
+        r = self.kept(
+            'RESIDENT_PERMISSION_MODE=bypassPermissions\nRESIDENT_PERMISSION_MODE="plan"\n', "--permission-mode", "plan"
+        )
+        self.assertIn("==> AI resident: trust level plan,", r.stdout)
+        self.assertNotIn("WITHOUT asking", r.stdout + r.stderr)
+
+    def test_kept_env_the_launcher_would_refuse_is_reported_as_invalid(self):
+        r = self.kept("RESIDENT_PERMISSION_MODE=plan\nRESIDENT_MODEL=a b\n", "--permission-mode", "plan")
+        self.assertIn("invalid (the launcher refuses this file)", r.stdout)
+
     def test_kept_bypass_env_still_warns(self):
         r = self.kept("RESIDENT_PERMISSION_MODE=bypassPermissions\n", "--permission-mode", "plan")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
