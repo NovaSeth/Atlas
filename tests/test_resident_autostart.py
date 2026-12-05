@@ -826,6 +826,27 @@ class StartScript(unittest.TestCase):
         ):
             self.assertIn(needle, sec)
 
+    def test_session_name_with_regex_characters_matches_exactly(self):
+        """AG-17 (D-AM-22): the session name is compared as a string, never used as a regex."""
+        self.env_file.write_text(self.env_file.read_text().replace("RESIDENT_SESSION=claude", "RESIDENT_SESSION=a.b"))
+        stub(
+            self.bin / "screen",
+            f'echo "screen $*" >> {self.trace}\n[ "$1" = -ls ] && printf "\\t123.aXb\\t(Detached)\\n"\nexit 0',
+        )
+        r = self.run_script()
+        self.assertNotIn("already exists", r.stderr)
+        self.assertIn("screen -DmS a.b", self.trace.read_text())
+        stub(self.bin / "screen", 'printf "\\t123.a.b\\t(Detached)\\n"; exit 0')
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("already exists", r.stderr)
+
+    def test_session_name_regex_wildcard_does_not_block_every_start(self):
+        self.env_file.write_text(self.env_file.read_text().replace("RESIDENT_SESSION=claude", "RESIDENT_SESSION=.*"))
+        stub(self.bin / "screen", 'printf "\\t123.other\\t(Detached)\\n"; exit 0')
+        r = self.run_script("--dry-run")
+        self.assertNotIn("already exists", r.stderr)
+
 
 class Templates(unittest.TestCase):
     def test_env_template_is_tracked_by_git(self):
