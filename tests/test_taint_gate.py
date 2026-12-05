@@ -996,7 +996,7 @@ def test_allowlisted_readonly_passes_while_tainted(tainted, cmd):
         ("Read", {"file_path": "/var/log/auth.log"}),
         ("Grep", {"pattern": "x", "path": "/"}),
         ("Glob", {"pattern": "**/*"}),
-        ("TaskStop", {"task_id": "t1"}),
+        # D-AM-22: TaskStop moved to test_taskstop_denied_while_tainted (a steered model could stop the sensor)
         ("ToolSearch", {"query": "x"}),
         ("Agent", {"subagent_type": "log-reader", "prompt": "summarize /var/log/x", "description": "x"}),
         (
@@ -1009,6 +1009,11 @@ def test_allowlisted_readonly_passes_while_tainted(tainted, cmd):
 )
 def test_readonly_tools_pass_while_tainted(tainted, name, tool_input):
     assert tainted.tool(name, tool_input) == "allow"
+
+
+def test_taskstop_denied_while_tainted(tainted):
+    """AG-12 (D-AM-22): stopping the sensor or the reader is an action, not a read."""
+    assert tainted.tool("TaskStop", {"task_id": "t1"}) == "deny"
 
 
 SENSOR = "/opt/atlas/sentinel/session-sensor.sh"
