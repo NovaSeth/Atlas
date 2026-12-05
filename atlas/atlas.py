@@ -1250,10 +1250,22 @@ COMMANDS = {
 }
 
 
+def code_version():
+    """D-AM-3: the release number is the VERSION file next to the code dir; `unknown` when it is missing."""
+    try:
+        with open(os.path.join(os.path.dirname(CODE_DIR), "VERSION"), encoding="utf-8") as f:
+            return f.readline().strip() or "unknown"
+    except OSError:
+        return "unknown"
+
+
 def main(argv=None):
     os.umask(0o027)  # state files are never group/other-writable, whatever the caller's umask (T-KR-33)
     argv = sys.argv if argv is None else argv
     cmd = argv[1] if len(argv) > 1 else "check"
+    if cmd in ("--version", "-V"):
+        print(code_version())
+        return 0
     # D-AM-10: an uncaught exception is UNKNOWN (exit 2), never the "findings" exit 1 of a Python traceback
     return crash_guard("atlas", lambda: COMMANDS.get(cmd, COMMANDS["check"])())
 

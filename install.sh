@@ -25,7 +25,8 @@ APACHE_CONF_DIR=${ATLAS_APACHE_CONF_DIR:-/etc/apache2/conf-available}
 UNITS=(sentinel-stream.service sentinel-escalation.service sentinel-escalation.timer)
 # Every top-level entry that belongs to the product (tests/test_install.py checks that nothing tracked is
 # forgotten). A (re)install REPLACES each of them in the code dir, so they must never hold state.
-PRODUCT=(atlas sentinel i18n examples docs agent AGENTS.md README.md LICENSE install.sh uninstall.sh)
+# D-AM-3: VERSION (what `atlas.py --version` reads) and CHANGELOG.md are product files too
+PRODUCT=(atlas sentinel i18n examples docs agent AGENTS.md README.md CHANGELOG.md VERSION LICENSE install.sh uninstall.sh)
 export PATH="$PATH:/usr/sbin:/sbin"
 say() { printf '==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
