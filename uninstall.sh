@@ -9,7 +9,7 @@ set -uo pipefail
 
 STATE=/var/lib/atlas
 AUSER=atlas
-DRY=0 PURGE=0
+DRY=0 PURGE=0 CRON_FAILED=0
 SYSTEMD_DIR=${ATLAS_SYSTEMD_DIR:-/etc/systemd/system}
 ETC_DIR=${ATLAS_ETC_DIR:-/etc/atlas}
 SUDOERS_DIR=${ATLAS_SUDOERS_DIR:-/etc/sudoers.d}
@@ -85,9 +85,28 @@ present "$SUDOERS_DIR/atlas" && run rm -f "$SUDOERS_DIR/atlas"
 
 if [ "$DRY" -eq 1 ]; then
     printf '[dry-run] crontab -u %q -  (atlas-managed lines removed)\n' "$AUSER"
-elif crontab -u "$AUSER" -l 2>/dev/null | grep -q 'atlas-managed'; then
-    crontab -u "$AUSER" -l 2>/dev/null | grep -v 'atlas-managed' | crontab -u "$AUSER" -
-    say "removed the atlas-managed crontab lines of $AUSER"
+elif CT=$(mktemp -d "${TMPDIR:-/tmp}/atlas-uninstall.XXXXXX"); then
+    # D-AM-25: read ONCE; only a read that succeeded (or the one "no crontab for" message) is ever written back, from a
+    # file. A failed read used to look like an empty crontab and wiped the user's lines.
+    LC_ALL=C crontab -u "$AUSER" -l > "$CT/old" 2> "$CT/err"
+    rc=$?
+    if [ "$rc" -eq 1 ] && grep -q '^no crontab for ' "$CT/err"; then : > "$CT/old"; rc=0; fi
+    if [ "$rc" -ne 0 ]; then
+        echo "uninstall.sh: cannot read the crontab of $AUSER ($(head -c 200 "$CT/err" | tr -cd '[:print:]')); it was left as it is" >&2
+        CRON_FAILED=1
+    elif grep -q 'atlas-managed' "$CT/old"; then
+        grep -v 'atlas-managed' "$CT/old" > "$CT/new"
+        if [ $? -le 1 ] && crontab -u "$AUSER" "$CT/new"; then
+            say "removed the atlas-managed crontab lines of $AUSER"
+        else
+            echo "uninstall.sh: could not rewrite the crontab of $AUSER; it was left as it is" >&2
+            CRON_FAILED=1
+        fi
+    fi
+    rm -rf "$CT"
+else
+    echo "uninstall.sh: cannot create a temp directory; the crontab of $AUSER was left as it is" >&2
+    CRON_FAILED=1
 fi
 
 if [ "$PURGE" -eq 1 ]; then
@@ -96,4 +115,5 @@ if [ "$PURGE" -eq 1 ]; then
 else
     say "state kept in $STATE (use --purge to delete it)"
 fi
+[ "$CRON_FAILED" -eq 0 ] || exit 1   # D-AM-25: no "done" over a crontab that could not be handled
 say "done$([ "$DRY" -eq 1 ] && echo ' (dry run: nothing was changed)')"

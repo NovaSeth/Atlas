@@ -309,15 +309,26 @@ class FailClosed(Harness):
 
     def test_uninstall_crontab_read_failure_never_writes(self):  # acceptance 15
         before = "\n".join([USER_LINE, *self.managed()]) + "\n"
+        # a read that fails: the crontab is left byte-identical, nothing is written, and there is no "done"
         self.spool.write_text(before)
-        r = self.install(script="uninstall.sh", env={"STUB_CRONTAB_L_AFTER": "1"})
-        self.assertEqual(self.spool.read_text(), before, r.stdout + r.stderr)
+        r = self.install(script="uninstall.sh", env={"STUB_CRONTAB_L": "1:crontab: Permission denied"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.spool.read_text(), before)
         self.assertEqual(self.cron_writes(), [], self.calls())
-        # and the working path still removes only the managed lines
+        self.assertNotIn("==> done", r.stdout)
+        # D-AM-25: the crontab is read once; a second read that fails (the old pipeline wiped the spool) cannot matter
         self.reset_log()
-        r = self.install(script="uninstall.sh")
+        r = self.install(script="uninstall.sh", env={"STUB_CRONTAB_L_AFTER": "1"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.spool.read_text(), USER_LINE + "\n")
+        self.assertEqual(self.calls().count("crontab -u atlas -l"), 1)
+        self.assertNotEqual(self.cron_writes(), ["crontab -u atlas -"])
+        # no crontab at all: nothing to remove, nothing written
+        self.reset_log()
+        self.spool.unlink()
+        r = self.install(script="uninstall.sh")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.cron_writes(), [])
 
 
 if __name__ == "__main__":

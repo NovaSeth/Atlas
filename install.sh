@@ -18,7 +18,7 @@ CODE=/opt/atlas
 STATE=/var/lib/atlas
 AUSER=atlas
 DRY=0 APACHE=0 CRON=0 YES=0
-RUSER='' PMODE='' RNAME='' RMODEL='' REFFORT=''
+RUSER='' PMODE='' RNAME='' RMODEL='' REFFORT='' RNAME_SET=0
 # Tests only: ATLAS_ETC_DIR points the resident config at a private dir; production uses /etc/atlas.
 ETC_DIR=${ATLAS_ETC_DIR:-/etc/atlas}
 SYSTEMD_DIR=${ATLAS_SYSTEMD_DIR:-/etc/systemd/system}
@@ -214,7 +214,7 @@ while [ $# -gt 0 ]; do
         --install-cron) CRON=1; shift ;;
         --resident-user) RUSER=${2:?--resident-user needs a name}; shift 2 ;;
         --permission-mode) PMODE=${2:?--permission-mode needs a value}; shift 2 ;;
-        --resident-name) RNAME=${2:?--resident-name needs a name}; shift 2 ;;
+        --resident-name) RNAME=${2:?--resident-name needs a name}; RNAME_SET=1; shift 2 ;;
         --model) RMODEL=${2:?--model needs a value}; shift 2 ;;
         --effort) REFFORT=${2:?--effort needs a value}; shift 2 ;;
         --stage-only) STAGE_ONLY=${2:?--stage-only needs a directory}; shift 2 ;;
@@ -552,8 +552,30 @@ step stream-start systemctl enable --now sentinel-stream.service
 step stream-start systemctl try-restart sentinel-stream.service
 
 # --- 5b. AI resident (optional): files only, never enabled or started here -----------------------
+# D-AM-25 (IN-8): an existing resident.env is never overwritten, so it, not the flags, decides what the summary
+# reports. EFF_* = what is (or will be) on disk; a differing explicit flag is listed as ignored.
+renv() {   # $1 key of the root-owned resident.env; printable characters only
+    sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$ETC_DIR/resident.env" | head -n 1 | tr -cd '[:print:]'
+}
+ignored_flag() {   # $1 flag  $2 value given  $3 value in the file
+    IGNORED+="${IGNORED:+, }$1 $2 (file: $3)"
+}
 if [ -n "$RUSER" ]; then
-    say "AI resident for $RUSER (trust level: $PMODE)"
+    KEPT=0 IGNORED='' EFF_MODE=$PMODE EFF_MODEL=$RMODEL EFF_EFFORT=$REFFORT FROM=''
+    if [ -e "$ETC_DIR/resident.env" ]; then
+        KEPT=1 FROM=', from the existing resident.env'
+        if [ -r "$ETC_DIR/resident.env" ]; then
+            EFF_MODE=$(renv RESIDENT_PERMISSION_MODE); EFF_MODE=${EFF_MODE:-not set}
+            EFF_MODEL=$(renv RESIDENT_MODEL); EFF_EFFORT=$(renv RESIDENT_EFFORT); FILE_NAME=$(renv RESIDENT_NAME)
+        else
+            EFF_MODE='unknown (not readable)' EFF_MODEL=$EFF_MODE EFF_EFFORT=$EFF_MODE FILE_NAME=$EFF_MODE
+        fi
+        [ "$PMODE" = "$EFF_MODE" ] || ignored_flag --permission-mode "$PMODE" "$EFF_MODE"
+        [ -z "$RMODEL" ] || [ "$RMODEL" = "$EFF_MODEL" ] || ignored_flag --model "$RMODEL" "${EFF_MODEL:-account default}"
+        [ -z "$REFFORT" ] || [ "$REFFORT" = "$EFF_EFFORT" ] || ignored_flag --effort "$REFFORT" "${EFF_EFFORT:-account default}"
+        [ "$RNAME_SET" -eq 0 ] || [ "$RNAME" = "$FILE_NAME" ] || ignored_flag --resident-name "$RNAME" "$FILE_NAME"
+    fi
+    say "AI resident for $RUSER (trust level: $EFF_MODE$FROM)"
     for f in examples/resident/resident.env examples/systemd/atlas-resident.service; do
         [ -s "$(rd "$f")" ] || fail resident-render 1 "the template $CODE/$f is missing or empty"
     done
@@ -574,12 +596,15 @@ if [ -n "$RUSER" ]; then
         fail resident-render 1 "a placeholder was left in the rendered resident files"
     fi
     if [ "$DRY" -eq 1 ]; then
-        say "rendered resident.env:"; grep -v '^#' "$TMP/resident.env" | grep -v '^$' | sed 's/^/    /'
+        if [ "$KEPT" -eq 1 ]; then say "rendered resident.env (not installed: the existing file is kept):"
+        else say "rendered resident.env:"; fi
+        grep -v '^#' "$TMP/resident.env" | grep -v '^$' | sed 's/^/    /'
         say "rendered atlas-resident.service:"; grep -v '^#' "$TMP/atlas-resident.service" | grep -v '^$' | sed 's/^/    /'
     fi
     step resident-env install -d -m 0755 -o root -g root "$ETC_DIR"
-    if [ -e "$ETC_DIR/resident.env" ]; then
-        say "keeping existing $ETC_DIR/resident.env (your choices stay; to change them edit RESIDENT_PERMISSION_MODE, RESIDENT_MODEL, RESIDENT_EFFORT as root, then systemctl restart atlas-resident: that ends the current session)"
+    if [ "$KEPT" -eq 1 ]; then
+        say "keeping existing $ETC_DIR/resident.env${IGNORED:+; flags ignored (the file decides): $IGNORED} (your choices stay; to change them edit RESIDENT_PERMISSION_MODE, RESIDENT_MODEL, RESIDENT_EFFORT as root, then systemctl restart atlas-resident: that ends the current session)"
+        [ -z "$IGNORED" ] || warn "flags not applied: $ETC_DIR/resident.env exists and is kept"
     else
         step resident-env install -m 0644 -o root -g root "$TMP/resident.env" "$ETC_DIR/resident.env"
     fi
@@ -587,7 +612,7 @@ if [ -n "$RUSER" ]; then
     step daemon-reload systemctl daemon-reload
     # SENTINEL_RESIDENT_UNIT is NOT set here: the unit is not started yet (the human logs in first), so Atlas would
     # report "resident dead" at once. The final steps print the line to run after `systemctl enable --now`.
-    if [ "$PMODE" = bypassPermissions ]; then
+    if [ "$EFF_MODE" = bypassPermissions ]; then   # the mode that will run, not the flag
         warn "bypassPermissions: the AI resident will act WITHOUT asking, started at boot, unattended, with every" \
              "right the account $RUSER has. Only you can undo this choice: edit RESIDENT_PERMISSION_MODE."
     fi
@@ -779,7 +804,7 @@ if [ ! -e "$STATE/sentinel.env" ] || ! grep -qE '^SENTINEL_EMAIL=.+' "$STATE/sen
     say "NEXT: set SENTINEL_EMAIL in $STATE/sentinel.env - until then escalation reports UNKNOWN (no recipient)"
 fi
 if [ -n "$RUSER" ]; then
-    say "AI resident model $([ -n "$RMODEL" ] && echo "$RMODEL" || echo 'account default'), effort $([ -n "$REFFORT" ] && echo "$REFFORT" || echo 'account default')"
+    say "AI resident: trust level $EFF_MODE, model ${EFF_MODEL:-account default}, effort ${EFF_EFFORT:-account default}"
     say "AI resident: NOT started. Remaining steps, as $RUSER over SSH:"
     say "    1. claude auth login          (open the URL on your own computer, paste the code back)"
     say "    2. cd to RESIDENT_DIR in $ETC_DIR/resident.env, run claude once, answer the trust and Remote Control prompts"
@@ -789,7 +814,6 @@ if [ -n "$RUSER" ]; then
     say "    (screen must be installed: sudo apt-get install -y screen; details in docs/quickstart.md step 9)"
 elif [ -r "$ETC_DIR/resident.env" ]; then
     # An upgrade run without --resident-user: report what is configured, never touch the file.
-    renv() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}[[:space:]]*$/\1/p" "$ETC_DIR/resident.env" | head -n 1; }
     cm=$(renv RESIDENT_PERMISSION_MODE); cmodel=$(renv RESIDENT_MODEL); ceffort=$(renv RESIDENT_EFFORT)
     say "AI resident: configured (trust level ${cm:-not set}, model ${cmodel:-account default}, effort ${ceffort:-account default}); edit $ETC_DIR/resident.env to change"
 else
