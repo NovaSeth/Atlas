@@ -190,20 +190,30 @@ class AtlasCommandsAllowed(unittest.TestCase):
 
 
 class DeliveredRule(unittest.TestCase):
-    """D-AM-23: the fifth verb. The alternation is pinned; arguments and other verbs stay refused."""
+    """D-AM-23 + fix r1: the fifth verb takes the sha of the delivered report; nothing else is accepted."""
 
     BASE = "SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py"
+    HEX = "0123456789abcdef" * 4
 
     def rx(self):
         return ResidentExample("rendered").atlas_rule_regex()
 
     def test_five_verbs_are_pinned(self):
-        self.assertIn("(show|check|bless|ack|delivered)$", RESIDENT.read_text())
+        self.assertIn("(show|check|bless|ack|delivered [0-9a-f]{12,64})$", RESIDENT.read_text())
 
-    def test_delivered_is_allowed_and_extras_are_refused(self):
+    def test_delivered_with_a_sha_is_allowed_and_everything_else_is_refused(self):
         rx = self.rx()
-        self.assertIsNotNone(re.fullmatch(rx, self.BASE + " delivered"))
+        for ok in (" delivered " + self.HEX[:12], " delivered " + self.HEX):
+            self.assertIsNotNone(re.fullmatch(rx, self.BASE + ok), ok)
         for verb in ("show", "check", "bless", "ack"):
             self.assertIsNotNone(re.fullmatch(rx, self.BASE + " " + verb), verb)
-        for bad in (" delivered x", " delivered ", " rm", " deliver", " delivered;rm"):
+        for bad in (
+            " delivered",
+            " delivered x",
+            " delivered " + self.HEX[:11],
+            " delivered " + self.HEX + "0",
+            " delivered " + self.HEX[:12] + " extra",
+            " delivered " + self.HEX[:12].upper(),
+            " rm",
+        ):
             self.assertIsNone(re.fullmatch(rx, self.BASE + bad), bad)
