@@ -61,7 +61,12 @@ PREFILTER = re.compile(r'"severity":\s*"(?:alert|critical)"|"sensor":\s*"atlas\.
 
 
 def _finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):  # a JSON integer too large for a float
+        return False
 
 
 def _fresh():
@@ -87,7 +92,10 @@ def load_state(path, now):
             raise ValueError("shape")
     except (ValueError, RecursionError) as exc:
         return _fresh(), type(exc).__name__
-    return _checked(data, now)
+    try:
+        return _checked(data, now)
+    except Exception as exc:  # noqa: BLE001  # a shape surprise fails toward telling the human: fresh state
+        return _fresh(), type(exc).__name__
 
 
 def _checked(data, now):
