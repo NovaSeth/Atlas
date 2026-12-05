@@ -552,7 +552,75 @@ def bash_source(cmd, cwd, depth=0, latent=None):
     return src
 
 
+# D-AM-22 (AG-10b): `cd` is followed. A command carries a SET of directories it may be in (the old ones stay, so
+# subshells, pipes and `||` branches need no modelling): relative words resolve against every member. A `cd` that
+# cannot be resolved adds UNKNOWN_CWD; the set is capped, beyond the cap it adds UNKNOWN_CWD too. CDPATH is ignored.
+UNKNOWN_CWD = "?"
+
+
+CWD_SET_MAX = 16
+
+
+CD_PROGRAMS = frozenset({"cd", "pushd", "popd"})
+
+
+CD_OPTIONS = frozenset({"-L", "-P", "-e", "-@", "--"})
+
+
+CD_UNRESOLVED = tg_core.Lazy(r"[$`*?\[{}()<>|;&\\'\"!]")
+
+
+def cd_targets(words, pi, cwds):
+    """Directories a `cd`/`pushd` at words[pi] may leave the shell in, as new members of the set. One literal
+    plain word (`~` and `~/x` expanded, relative ones resolved against every member); no argument = HOME for
+    `cd`; `-`, `popd`, an expanding word, a glob, an unknown option or several arguments = UNKNOWN_CWD."""
+    prog = os.path.basename(words[pi])
+    args = words[pi + 1 :]
+    k = 0
+    while k < len(args) and args[k] in CD_OPTIONS:
+        k += 1
+    rest = args[k:]
+    unknown = (UNKNOWN_CWD,)
+    if prog == "popd" or len(rest) > 1:
+        return unknown
+    if not rest:
+        return (tg_core.HOME,) if prog == "cd" else unknown
+    arg = rest[0]
+    if not arg:
+        return ()
+    if arg[0] in "-+" or CD_UNRESOLVED.search(arg):
+        return unknown
+    p = os.path.expanduser(arg)
+    if p.startswith("/"):
+        return (os.path.normpath(p),)
+    out = []
+    for c in cwds:
+        if c == UNKNOWN_CWD:
+            d = UNKNOWN_CWD
+        else:
+            d = os.path.normpath(os.path.join(c if isinstance(c, str) and c.startswith("/") else "/", p))
+        if d not in out:
+            out.append(d)
+    return tuple(out)
+
+
+def _merge_cwds(cwds, new):
+    out = list(cwds)
+    for d in new:
+        if d in out:
+            continue
+        if d != UNKNOWN_CWD and sum(1 for x in out if x != UNKNOWN_CWD) >= CWD_SET_MAX:
+            d = UNKNOWN_CWD  # past the cap the set stops being exact
+            if d in out:
+                continue
+        out.append(d)
+    return tuple(out)
+
+
 def _classify(cmd, cwd, depth, latent, exempt_ok):
+    """`cwd` is a directory or a tuple of the directories the command may already be in (nested commands)."""
+    cwds = cwd if isinstance(cwd, tuple) else (cwd,)
+    cwd = cwds[0]
     try:
         toks = tg_lexer.tokenize(cmd)
     except tg_core.ParseError:
@@ -584,18 +652,20 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
         if not data_seg:
             for w in wobjs:
                 if w.heredoc:  # executed or interpreted text (shells, interpreters, pipes): classify as commands
-                    src = _classify(w.heredoc, cwd, depth, latent, exempt_ok)
+                    src = _classify(w.heredoc, cwds, depth, latent, exempt_ok)
                     if src:
                         return src
                     if _code_runs_in(w.heredoc):  # substitutions in the body run (unquoted delimiter)
-                        src = _classify(_flatten_substitutions(w.heredoc), cwd, depth, latent, exempt_ok)
+                        src = _classify(_flatten_substitutions(w.heredoc), cwds, depth, latent, exempt_ok)
                         if src:
                             return src
         if prog == "untrusted-export":
             continue
-        src = _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, plain)
+        src = _segment_source(words, wobjs, pi, prog, text_only, cwds, depth, latent, exempt_ok, plain)
         if src:
             return src
+        if prog in CD_PROGRAMS:
+            cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
     return None
 
 
@@ -854,8 +924,13 @@ def _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi=None, pr
     return None
 
 
+def _relative_word(w):
+    return bool(w) and not w.startswith(("/", "-", "~"))
+
+
 def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exempt_ok, simple=False):
-    src = _program_source(words, text_only, cwd, depth, latent, exempt_ok, pi, prog, simple)
+    cwds = cwd if isinstance(cwd, tuple) else (cwd,)
+    src = _program_source(words, text_only, cwds, depth, latent, exempt_ok, pi, prog, simple)
     if src:
         return src
     exempt = prog in PATH_EXEMPT_PROGRAMS
@@ -874,12 +949,32 @@ def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exemp
             continue
         if exempt:
             continue
+        if UNKNOWN_CWD in cwds and prog in READERS and _relative_word(w):
+            return "unresolved-path"  # a `cd` we cannot follow: this word may name a source
+        src = _word_source(w, wobj, prog, cwds)
+        if src:
+            return src
+    if not exempt:
+        for c in cwds:
+            if isinstance(c, str) and c != UNKNOWN_CWD:
+                src = path_source(os.path.normpath(c))
+                if src:
+                    return src
+    return None
+
+
+def _word_source(w, wobj, prog, cwds):
+    """Source named by one argument word, resolved against every directory the command may be in."""
+    known = [c for c in cwds if c != UNKNOWN_CWD] or [None]
+    if w.startswith("/"):
+        known = known[:1]  # an absolute word does not depend on the directory; every other word is tried in each
+    for c in known:
         if has_glob(wobj):
-            src = glob_source(w, cwd, prog)
+            src = glob_source(w, c, prog)
             if src:
                 return src
             continue
-        for p in _word_paths(w, cwd):
+        for p in _word_paths(w, c):
             src = path_source(p)
             if src:
                 return src
@@ -887,10 +982,6 @@ def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exemp
                 src = ancestor_source(p)
                 if src:
                     return src
-    if isinstance(cwd, str) and not exempt:
-        src = path_source(os.path.normpath(cwd))
-        if src:
-            return src
     return None
 
 
@@ -912,35 +1003,64 @@ COPY_PROGRAMS = frozenset({"cp", "mv", "install", "rsync", "scp"})
 
 
 def _abs(path, cwd):
+    p = os.path.expanduser(path)
+    if cwd == UNKNOWN_CWD and not p.startswith("/"):
+        return UNKNOWN_CWD  # D-AM-22: a relative destination after a `cd` we cannot follow
     base = cwd if isinstance(cwd, str) and cwd.startswith("/") else "/"
-    return os.path.normpath(os.path.join(base, os.path.expanduser(path)))
+    return os.path.normpath(os.path.join(base, p))
 
 
 def write_targets(cmd, cwd):
     """Where a command that read untrusted data writes: redirections, tee, cp/mv-like
     destinations, dd of=, sort -o. Best effort; unknown writers (scripts) are not covered."""
+    return write_targets_ex(cmd, cwd)[0]
+
+
+def _segment_targets(seg, sep, cwds, cmd_flat):
+    """Destinations of one simple command, resolved against every directory it may run in."""
+    out = []
+    words, bodies = [], []
+    for c in cwds:
+        words, bodies, redirects = _write_segment(seg, c)
+        out += redirects
+        pi, prog = effective_program(words)
+        if pi is not None:
+            out += _program_targets(prog, words[pi + 1 :], c)
+    pi, prog = effective_program(words)
+    if (
+        pi is not None
+        and bodies
+        and not _is_data_segment(seg, sep, prog, cmd_flat, bool(_seg_write_dests(seg, prog, words, pi, cwds[0])))
+    ):
+        for body in bodies:  # executed or interpreted text: its redirections write too
+            found, unresolved = write_targets_ex(body, cwds)
+            out += found + ([UNKNOWN_CWD] if unresolved else [])
+    return out, words, pi, prog
+
+
+def write_targets_ex(cmd, cwd):
+    """(destinations, unresolved): `unresolved` is True when a relative destination followed a `cd` that cannot
+    be resolved, so the copy cannot be recorded (D-AM-22, AG-10b). `cwd` may be a tuple of directories."""
+    cwds = cwd if isinstance(cwd, tuple) else (cwd,)
     try:
         toks = tg_lexer.tokenize(cmd)
     except tg_core.ParseError:
-        return []
+        return [], False
     out = []
     cmd_flat = (
         _code_runs_in(cmd)
         or _redefines(toks)
         or not _only_programs(toks, ALLOWED_PROGRAMS, GIT_R1)
-        or _dests_blocked(toks, cwd)
+        or _dests_blocked(toks, cwds[0])
     )
     for seg, sep in tg_lexer.segments_with_sep(toks):
-        words, bodies, redirects = _write_segment(seg, cwd)
-        out += redirects
-        pi, prog = effective_program(words)
-        if pi is None:
-            continue
-        if bodies and not _is_data_segment(seg, sep, prog, cmd_flat, bool(_seg_write_dests(seg, prog, words, pi, cwd))):
-            for body in bodies:  # executed or interpreted text: its redirections write too
-                out += write_targets(body, cwd)
-        out += _program_targets(prog, words[pi + 1 :], cwd)
-    return [x for x in out if x != "/dev/null"]
+        found, words, pi, prog = _segment_targets(seg, sep, cwds, cmd_flat)
+        out += found
+        if pi is not None and prog in CD_PROGRAMS:
+            cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
+    unresolved = any(x == UNKNOWN_CWD or x.startswith(UNKNOWN_CWD + "/") for x in out)
+    kept = [x for x in dict.fromkeys(out) if x != "/dev/null" and not x.startswith(UNKNOWN_CWD)]
+    return kept, unresolved
 
 
 def _write_segment(seg, cwd):
