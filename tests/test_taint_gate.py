@@ -3105,3 +3105,37 @@ def test_untracked_background_notification_with_an_unknown_id_taints(gate):
 def test_unknown_notification_without_an_untracked_launch_stays_clean(gate):
     gate.prompt(bg_notification("whatever9", "/tmp/tasks/whatever9.output"))
     assert not gate.tainted()
+
+
+BAD_REGISTRY_CONTENT = [
+    '{"paths":[42,"relative"]}',
+    '{"paths":["/ok","relative"]}',
+    '{"paths":["/ok"],"full":"yes"}',
+    '{"paths":"/ok"}',
+    '{"paths":["/ok\\u0000x"]}',
+]
+
+
+@pytest.mark.parametrize("body", BAD_REGISTRY_CONTENT)
+def test_registry_with_invalid_entries_is_unreadable(gate, body):
+    """F1 fix r2 (AG-5a): one invalid entry makes the whole registry unreadable, never silently dropped."""
+    target = _break_registry(gate, "artifacts.json", body)
+    assert gate.tool("Read", {"file_path": "/home/tester/project/README.md"}) == "allow"
+    assert gate.state()["source"] == "registry-unreadable"
+    gate.prompt("Alice: ok")
+    assert gate.bash("cp /var/log/auth.log /srv/x") == "deny"
+    assert target.read_text() == body
+
+
+@pytest.mark.parametrize("body", BAD_REGISTRY_CONTENT)
+def test_latent_registry_with_invalid_entries_is_unreadable(gate, body):
+    target = _break_registry(gate, "latent.json", body)
+    assert gate.bash("uptime") == "allow"
+    assert gate.state()["source"] == "registry-unreadable"
+    assert target.read_text() == body
+
+
+def test_valid_registry_with_a_false_full_flag_is_readable(gate):
+    _break_registry(gate, "artifacts.json", '{"paths":["/ok"],"full":false}')
+    assert gate.tool("Read", {"file_path": "/home/tester/project/README.md"}) == "allow"
+    assert gate.state() is None
