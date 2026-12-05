@@ -101,9 +101,10 @@ Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib
    data, every privileged or writing action needs a message from the human first.
 6. **Report** to the human: one short verdict line, the evidence (the commands you ran and what they showed),
    what you did, and what you did not do or could not verify. Deliver `<state>/REPORT-TO-SEND` to the human
-   through the channel the operator gave you, then record the delivery as the atlas user:
-   `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered`
-   (it deletes the file and leaves a trail; never delete it by hand).
+   through the channel the operator gave you, then record the delivery as the atlas user, with the sha256 of the report you delivered
+   (`sha256sum <state>/REPORT-TO-SEND`, taken before you deliver it; the file is readable by the atlas group):
+   `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered <sha256>`
+   (it deletes the file only while it still has that sha256, and leaves a trail; never delete it by hand).
 
 An alert-level bus event that you neither re-arm the sensor after nor acknowledge within
 `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45 minutes) is mailed to the human by the escalation; a dead or
@@ -135,7 +136,8 @@ NOT DONE: <what you left for the human, and what you could not verify>
 ```
 
 Deliver `<state>/REPORT-TO-SEND` to the human through the channel the operator gave you, then run
-`sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered`.
+`sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered <sha256>`
+with the `sha256sum <state>/REPORT-TO-SEND` taken before delivering it.
 
 ## Switches the human controls
 

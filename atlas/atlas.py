@@ -1360,6 +1360,7 @@ def cmd_ack():
 
 BRIDGE_LIMIT = 20  # bridge names named in a delivered event
 BRIDGE_NAME_LIMIT = 64  # characters of one bridge name
+DELIVERED_SHA_RE = re.compile(r"[0-9a-f]{12,64}")  # a prefix of at least 12 hex digits
 REPORT_HEADER_RE = re.compile(r"^NEW REPORT \((.*?)\) - ", re.M)
 
 
@@ -1376,6 +1377,12 @@ def report_bridges(raw):
 def cmd_delivered():
     # D-AM-23: the resident cannot delete in the atlas-owned state dir; this verb runs as the atlas user (same sudoers
     # pattern as ack), deletes only REPORT-TO-SEND, and leaves a trail.
+    # T-AM-12 fix r1: the deletion is bound to the sha of the report the resident delivered, so a report the patrol
+    # wrote after that delivery is never deleted unseen.
+    given = sys.argv[2] if len(sys.argv) == 3 else ""
+    if not DELIVERED_SHA_RE.fullmatch(given):
+        print(t("atlas.delivered_usage"), file=sys.stderr)
+        return 2
     report = os.path.join(BASE, "REPORT-TO-SEND")
     try:
         raw = open(report, "rb").read()
@@ -1383,6 +1390,9 @@ def cmd_delivered():
     except OSError:
         print(t("atlas.delivered_nothing"), file=sys.stderr)
         return 1
+    if not hashlib.sha256(raw).hexdigest().startswith(given):
+        print(t("atlas.delivered_mismatch"), file=sys.stderr)
+        return 3
     try:
         st2 = os.stat(report)
         raced = (st2.st_mtime_ns, st2.st_ino) != (st.st_mtime_ns, st.st_ino) or open(report, "rb").read() != raw

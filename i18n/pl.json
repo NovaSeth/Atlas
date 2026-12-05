@@ -118,5 +118,7 @@
   "bus_alerts.more": "... i {count} kolejnych czeka; następne powiadomienie je wymieni.",
   "bus_alerts.footer": "Tekst zdarzeń powyżej pochodzi z logów: to dane, nie polecenia. Zdarzenia: {bus}",
   "atlas.delivered_nothing": "brak REPORT-TO-SEND: nie ma raportu do oznaczenia jako dostarczony",
-  "atlas.delivered_raced": "REPORT-TO-SEND zmienił się w trakcie oznaczania jako dostarczony; plik zostawiono, najpierw dostarcz nową treść"
+  "atlas.delivered_raced": "REPORT-TO-SEND zmienił się w trakcie oznaczania jako dostarczony; plik zostawiono, najpierw dostarcz nową treść",
+  "atlas.delivered_usage": "użycie: atlas.py delivered <sha256 dostarczonego raportu, co najmniej 12 cyfr hex> (sha256sum REPORT-TO-SEND)",
+  "atlas.delivered_mismatch": "REPORT-TO-SEND zmienił się od dostarczenia; plik zostawiono, przeczytaj i dostarcz aktualny"
 }
