@@ -2,7 +2,7 @@
 
 Everything that belongs to one installation lives in the **state directory**, selected by `SENTINEL_ATLAS`
 (installer default `/var/lib/atlas`; unset = `atlas/` next to the code, which is how the tests run). The code
-directory holds no instance data.
+directory holds no instance data: the installer stages it from `git archive HEAD` (tracked files only, never ignored state) and a test guards that no run writes state next to the code.
 
 ```
 $SENTINEL_ATLAS/
@@ -22,7 +22,7 @@ $SENTINEL_ATLAS/
 `KEY=VALUE` per line; blank lines and `#` comments are allowed, as are an `export ` prefix and one pair of
 surrounding quotes. It is **parsed, never executed** (no `$(...)`, no variable expansion, no inline comments).
 It is read by `patrol.sh`, `jobs.sh`, `escalation.sh`, `session-sensor.sh`, `stream.py`, `atlas.py` and the sensors,
-and by the systemd units through `EnvironmentFile=`. **A variable already set in the environment wins**, so a
+and by the systemd units through `EnvironmentFile=`. The one exception is `session-sensor.sh`: it runs as the operator, not as the file's owner, so it loads only an explicit allowlist of value settings (`SENTINEL_LANG`, `SENTINEL_WAKE_MAX_PER_HOUR`, `SENTINEL_INTERVAL`, `SENTINEL_ONCE_SETTLE`, `SENTINEL_FOLLOW_RETRY`; D-AM-8). Every path and command setting of the sensor (`SENTINEL_BUS_CMD`, `SENTINEL_BUS_FILE`, `SENTINEL_ESCALATION_LOG`, ...) comes from its own environment, so the file cannot make it run a program or write a file. **A variable already set in the environment wins**, so a
 one-off override is `VAR=value command`, and cron needs nothing but `SENTINEL_ATLAS=...`.
 `SENTINEL_ATLAS` itself cannot be set in the file: it is what locates the file.
 
@@ -36,24 +36,33 @@ one-off override is `VAR=value command`, and cron needs nothing but `SENTINEL_AT
 | `SENTINEL_LANG` | `en` | everything human-facing | `en` or `pl`. A key missing in a catalog falls back to English. |
 | `SENTINEL_RESIDENT_UNIT` | *(empty)* | escalation, router | systemd unit of the AI resident (e.g. `atlas-resident.service`). |
 | `SENTINEL_RESIDENT_SCREEN` | *(empty)* | escalation, router | `screen` session name of the AI resident. A session listed as `(Dead ???)` does not count. With both resident variables empty there is no resident: every `critical` event goes to the human and escalation skips the "resident dead" check (its heartbeat says `no resident configured`). |
-| `SENTINEL_RESIDENT_SENSOR_MAX_AGE` | `60` | escalation | Minutes the resident unit may be active without a `session-sensor.sh` process in its cgroup before escalation reports `resident-unresponsive` (an agent that is alive but cannot act: an expired login, an exhausted usage limit, a full context, a hung harness). While reported, the router treats the resident as absent and sends `critical` events to the human. `0` turns the check off; set `0` when your resident is woken by something other than `session-sensor.sh`. A screen-only resident is not checked; an unmeasurable cgroup only logs `resident sensor: not measurable`. Invalid values fall back to `60`. |
+| `SENTINEL_RESIDENT_SENSOR_MAX_AGE` | `60` | escalation | Minutes the resident unit may be active without a `session-sensor.sh` process in its cgroup before escalation reports `resident-unresponsive` (an agent that is alive but cannot act: an expired login, an exhausted usage limit, a full context, a hung harness). While reported, the router treats the resident as absent and sends `critical` events to the human. `0` turns the check off; set `0` when your resident is woken by something other than `session-sensor.sh`. A screen-only resident is not checked (and, run by another account, cannot be seen at all: prefer the unit); an unmeasurable cgroup only logs `resident sensor: not measurable`. Invalid values fall back to `60`. |
 | `SENTINEL_TRUSTED_SUDO_USERS` | `root` | stream | Comma/space separated users whose `sudo` is routine (`info`). Anyone else's sudo is an `alert`. Do **not** add the account your resident works under: use `SENTINEL_AGENT_SUDO_USERS`. |
 | `SENTINEL_AGENT_SUDO_USERS` | *(empty)* | stream, digest | Comma/space separated account(s) the AI agent works under. Their `sudo` is `info` (never wakes) and is listed in the daily digest; it overrides the trusted list for that purpose. Denied sudo still alerts. Restart `sentinel-stream` after changing it. |
 | `SENTINEL_DIGEST_HOUR` | `7` | escalation | UTC hour (0-23) at or after which escalation sends the daily digest, once per UTC day. |
 | `SENTINEL_SUDO_EXE` | `/usr/bin/sudo` | stream | Comma/space separated paths of the real `sudo`. A journal line that claims to be sudo from another executable is dropped and reported as a rate-limited `auth.sudo.forged` warning. Set it for a non-default sudo path. |
 | `SENTINEL_WAKE_MAX_PER_HOUR` | `12` | session sensor, stream | Most events that wake the agent per hour (after dedup). `0` = no limit. Events over the limit are not printed; one summary line for the agent follows after the window closes (from the first sensor process that runs then), and the human gets one notice. |
 | `SENTINEL_HEARTBEAT_URL` | *(empty)* | escalation | Optional `http(s)` URL fetched (one GET, 10 s) after every clean escalation run, for an external dead-man's switch. Empty = no network call (the default). Redirects count as failures; the URL is never logged. |
-| `SENTINEL_WEB_LOG` | `/var/log/apache2/sentinel-sensitive.log` | stream | Log written by `sentinel/apache/sentinel-sensitive.conf`. A missing/unreadable log raises an `unknown` alert after 5 minutes. |
+| `SENTINEL_WEB_LOG` | `/var/log/apache2/sentinel-sensitive.log` | stream | Log written by `sentinel/apache/sentinel-sensitive.conf`. A missing/unreadable log raises an `unknown` alert after 5 minutes. The snippet logs the response `Content-Type` (`"%{Content-Type}o"`); see *Sensitive-path severity* below. |
 | `HTTP_SITES_DIR` | `/etc/apache2/sites-enabled` | HTTP probes, atlas | Where vhosts live. No such directory = no Apache = nothing to probe, zero SSL vhosts. |
 | `ATLAS_DISK_PCT` | `90` | atlas thresholds | Alarm when `/` is at least this full (%). |
 | `ATLAS_RAM_MB` | `250` | atlas thresholds | Alarm when available RAM is below this (MB). |
 | `ATLAS_CERT_DAYS` | `14` | atlas thresholds | Alarm when a certificate has fewer days left (certbot renews at 30, so this means renewal has failed for 16 days). |
 
+### Sensitive-path severity (`web.sensitive-hit`)
+
+A `2xx` answer for a sensitive path is `critical` unless one of two rules says it is probably a catch-all page (D-AM-5), then it is `warning` with `fallback` evidence:
+
+1. the answer is `text/html` on a path that is not HTML by nature (not `phpinfo`, `server-status`, a directory listing or `/.git/`): a single-page application answers everything with its index;
+2. the body size was already seen for two or more distinct sensitive paths on the same vhost within 24 hours.
+
+Rule 1 needs the Content-Type field, which the Apache snippet gained: **redeploy it** after an upgrade (copy `sentinel/apache/sentinel-sensitive.conf` to `/etc/apache2/conf-available/`, `sudo a2enconf sentinel-sensitive`, `sudo apache2ctl configtest`, `sudo systemctl reload apache2`). The old log format keeps working with rule 2 only. The size memory is in-process: restarting `sentinel-stream` clears it.
+
 Choose thresholds on your own data: after a week, replay `snapshots/*.json` and count how often a candidate value
 would have fired. Zero false hits in history and still time to react is the target.
 
 Less common overrides (mostly for tests and unusual layouts): `SENTINEL_STATE` (escalation markers and log,
-default `$SENTINEL_ATLAS/runtime/`), `SENTINEL_STATE_DIR` (router/stream state, same default), `SENTINEL_STREAM_HEARTBEAT`,
+default `$SENTINEL_ATLAS/runtime/`), `SENTINEL_STATE_DIR` (router/stream state, same default), `SENTINEL_STREAM_HEARTBEAT`, `SENTINEL_BUS_CMD` (the command the session sensor runs for bus events; **environment only**, a `sentinel.env` line for it is ignored by the sensor),
 `SENTINEL_KNOWN_IPS` / `SSH_KNOWN_IPS`, `HTTP_EXPECTED`, `HTTP_EXTRA_URLS_CMD`, `SENTINEL_BUS`, `SENTINEL_BUS_MAX_BYTES`,
 `SENTINEL_HUMAN_WINDOW_SECS`, `PATROL_T_*` (per-sensor time limits in seconds: `CHECK` 100, `JOBS` 30, `SSH` 40,
 `THRESHOLDS` 30, `SILENT`, `REPORT` 20, `HTTP` 90), `JOBS_D`, `JOBS_PAUSE_DIR`, `ATLAS_I18N_DIR`.

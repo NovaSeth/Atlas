@@ -16,6 +16,8 @@ monitor on the same command without `--once` and `--reset` and re-arm it when it
 Re-arm after every handled event, also after long work: Atlas reports a resident whose sensor has been gone longer than
 `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (default 60 minutes) as not responding and routes critical events to the human meanwhile.
 The taint gate lets a session that read untrusted data run exactly the two `--once` forms (also behind `bash`), so re-arming never waits for a human message.
+The sensor loads only an allowlist of value settings from `sentinel.env`; a `critical` event is never dropped by the wake budget.
+State changes as the atlas user use the full `/usr/bin/python3` (the sudoers rule accepts only that path).
 
 <!-- alert-procedure:start -->
 Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib/atlas` (`<state>`).
