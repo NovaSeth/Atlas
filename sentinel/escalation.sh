@@ -69,6 +69,7 @@ MAIL_TIMEOUT=30      # one mail submit
 NOTIFY_TIMEOUT=20    # one notify command
 PROBE_TIMEOUT=10     # systemctl, screen
 PING_TIMEOUT=20      # the optional external heartbeat
+BUS_TIMEOUT=60       # the bus alerts step (its own deadline inside)
 DRAIN_TIMEOUT=60     # the outbox drain (its own deadline inside)
 DIGEST_TIMEOUT=60    # the daily digest
 RUN_BUDGET=240       # seconds after the start for the retry-safe steps
@@ -218,9 +219,38 @@ if [ -n "${SENTINEL_RESIDENT_SENSOR_MAX_AGE+x}" ]; then
     fi
 fi
 
-# Prints found, absent or unmeasurable:<reason>.
+# D-AM-20: minutes an alert-level bus event may wait while a resident answers before it is mailed (0 = age rule off).
+BUS_ALERT_MAX_AGE=45
+if [ -n "${SENTINEL_BUS_ALERT_MAX_AGE+x}" ]; then
+    if [[ "$SENTINEL_BUS_ALERT_MAX_AGE" =~ ^[0-9]{1,6}$ ]]; then
+        BUS_ALERT_MAX_AGE=$((10#$SENTINEL_BUS_ALERT_MAX_AGE))
+    else
+        heartbeat "SENTINEL_BUS_ALERT_MAX_AGE is not a number of minutes, using 45"
+    fi
+fi
+
+# Prints the start time (epoch seconds) of process $1, or nothing when it cannot be measured (hidepid, a process
+# that is gone, no btime): /proc/<pid>/stat field 22 (token 20 after the last ") ", the command name may hold one),
+# /proc/stat btime and CLK_TCK. D-AM-20: "handled" = the sensor started after the event.
+proc_start_epoch() {
+    local st rest btime clk
+    local -a f
+    st=$(cat "$PROCROOT/$1/stat" 2>/dev/null) || return 0
+    rest=${st##*) }
+    [ "$rest" != "$st" ] || return 0
+    read -r -a f <<< "$rest"
+    [[ "${f[19]:-}" =~ ^[0-9]{1,15}$ ]] || return 0
+    btime=$(awk '$1 == "btime" {print $2; exit}' "$PROCROOT/stat" 2>/dev/null)
+    [[ "$btime" =~ ^[0-9]{1,12}$ ]] || return 0
+    clk=$(timeout "$PROBE_TIMEOUT" getconf CLK_TCK 2>/dev/null)
+    [[ "$clk" =~ ^[1-9][0-9]{0,5}$ ]] || return 0
+    echo $(( 10#$btime + 10#${f[19]} / clk ))
+}
+
+# Prints `found <epoch>` (the newest session sensor started then), `found` (a sensor runs, its start time is not
+# readable), absent or unmeasurable:<reason>.
 resident_sensor_state() {
-    local cg procs pids pid w base readable=0 i
+    local cg procs pids pid w base readable=0 i start newest=0 matched=no is_sensor
     local -a argv
     cg=$(timeout "$PROBE_TIMEOUT" systemctl show -p ControlGroup --value "$RES_UNIT" 2>/dev/null | head -n 1)
     [ -n "$cg" ] || { echo "unmeasurable:no control group for the unit"; return 0; }
@@ -235,23 +265,34 @@ resident_sensor_state() {
         [ "${#argv[@]}" -gt 0 ] || continue
         readable=$((readable + 1))
         base=${argv[0]##*/}
-        if [ "$base" = session-sensor.sh ]; then echo found; return 0; fi
+        is_sensor=no
+        if [ "$base" = session-sensor.sh ]; then is_sensor=yes; fi
         case "$base" in
             sh | bash | dash | ash | ksh | zsh)
                 for ((i = 1; i < ${#argv[@]}; i++)); do
                     w=${argv[i]}
                     [[ "$w" == -* ]] && continue
                     # the first word that is not an option is the script the shell runs
-                    [ "${w##*/}" = session-sensor.sh ] && { echo found; return 0; }
+                    [ "${w##*/}" = session-sensor.sh ] && is_sensor=yes
                     break
                 done
                 ;;
         esac
+        if [ "$is_sensor" = yes ]; then
+            matched=yes
+            start=$(proc_start_epoch "$pid")
+            [ -z "$start" ] || [ "$start" -le "$newest" ] || newest=$start
+        fi
     done
+    if [ "$matched" = yes ]; then
+        if [ "$newest" -gt 0 ]; then echo "found $newest"; else echo found; fi
+        return 0
+    fi
     [ "$readable" -gt 0 ] || { echo "unmeasurable:no process command line readable"; return 0; }
     echo absent
 }
 
+SENSOR_EPOCH=
 sensor_check=no
 if [ -n "$RES_UNIT" ] && [ "$unit_up" = yes ] && [ ! -f "$ATLAS/RESIDENT-OFF" ] && [ "$SENSOR_MAX_AGE" -gt 0 ]; then
     sensor_check=yes
@@ -280,6 +321,12 @@ if [ "$sensor_check" = yes ]; then
             ;;
         *)
             rm -f "$SENSOR_ABSENT_MARKER" "$SENSOR_FLAG"
+            # D-AM-20: the newest start time decides which bus alerts the resident has seen.
+            if [[ "$sensor_state" =~ ^found\ ([0-9]+)$ ]]; then
+                SENSOR_EPOCH=${BASH_REMATCH[1]}
+            else
+                heartbeat "resident sensor: start time not readable"
+            fi
             ;;
     esac
 else
@@ -385,7 +432,43 @@ send_ack_notice() {
 }
 if [ "$ack_due" = yes ]; then send_ack_notice; fi
 
-# --- 7. Deliver notices the stream or the router could not send (outbox) ---
+# --- 7. Alert-level bus events nobody handled (retry-safe: state is written only after the hand-off) ---
+# D-AM-20 (SE-8): the router mails only critical events. Absent resident (none configured, switched off, dead or
+# unresponsive in THIS run): every alert of the last 6 h is due. Present: due after BUS_ALERT_MAX_AGE minutes unless
+# the resident's sensor started after the event (SENSOR_EPOCH) or an ack/bless followed. Not a problem kind: no
+# add_problem, the exit code is unchanged. Without a recipient the step is skipped (the run is UNKNOWN anyway).
+bus_resident_state() {
+    if [ -z "$RES_UNIT" ] && [ -z "$RES_SCREEN" ]; then echo absent; return 0; fi
+    if [ -f "$ATLAS/RESIDENT-OFF" ]; then echo absent; return 0; fi
+    case ",$KINDS," in *,resident-dead,* | *,resident-unresponsive,*) echo absent; return 0 ;; esac
+    echo present
+}
+
+send_bus_alerts() {
+    local budget res out rc
+    local -a since=()
+    [ -n "$HUMAN$NOTIFY_CMD" ] || return 0
+    budget=$(step_timeout "$BUS_TIMEOUT")
+    if [ -z "$budget" ]; then
+        heartbeat "skipped: bus alerts (run budget spent, retried next run)"
+        return 0
+    fi
+    res=$(bus_resident_state)
+    if [ "$res" = present ] && [ -n "$SENSOR_EPOCH" ]; then since=(--sensor-since "$SENSOR_EPOCH"); fi
+    out=$(SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" SENTINEL_EMAIL="$HUMAN" \
+        SENTINEL_NOTIFY_CMD="$NOTIFY_CMD" timeout "$((budget + 5))" python3 -I "$SDIR/bus_alerts.py" send \
+        --state-dir "$STATE" --resident "$res" --max-age "$BUS_ALERT_MAX_AGE" "${since[@]}" \
+        --max-seconds "$budget" 2>&1)
+    rc=$?
+    if [ -n "$out" ]; then
+        heartbeat "$(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)"
+    elif [ "$rc" -ne 0 ]; then
+        heartbeat "bus alerts failed (rc=$rc)"
+    fi
+}
+send_bus_alerts
+
+# --- 8. Deliver notices the stream or the router could not send (outbox) ---
 # Escalation runs without NoNewPrivileges, so a setuid MTA works here. The line goes to the log BEFORE the
 # result line (the recipient test reads the last one).
 drain_budget=$(step_timeout "$DRAIN_TIMEOUT")
@@ -403,7 +486,7 @@ else
     fi
 fi
 
-# --- 8. Daily agent-action digest (UTC); a queued notice counts as handed off ---
+# --- 9. Daily agent-action digest (UTC); a queued notice counts as handed off ---
 # Validate before arithmetic: Bash otherwise interprets leading zeroes as octal,
 # and arbitrary values as arithmetic expressions (including variable references).
 digest_parse_hour() {
