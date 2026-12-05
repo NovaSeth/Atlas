@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Alert mails: multipart text + HTML, escaped untrusted text, one mail path. Temp dirs and stub binaries only."""
 
+import email
+import email.policy
 import json
 import os
 import re
@@ -175,7 +177,9 @@ class Sending(unittest.TestCase):
             self.assertTrue(notify.send("subj", "hello <b>x</b>"))
         raw = self.out.read_text()
         self.assertIn("multipart/alternative", raw)
-        self.assertIn("&lt;b&gt;x", raw)
+        # The HTML part carries the host name, so its line lengths and transfer encoding vary by host: decode before matching.
+        html = email.message_from_string(raw, policy=email.policy.default).get_body(("html",)).get_content()
+        self.assertIn("&lt;b&gt;x", html)
 
     def test_notify_cli_mail_mode(self):
         sm = stub(self.d, "sendmail", "cat > %s" % self.out)
