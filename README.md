@@ -573,7 +573,7 @@ sequenceDiagram
 
 ### A sensitive path is requested (real-time path)
 
-`sentinel/apache/sentinel-sensitive.conf` logs requests for `.env`, `.git`, `wp-config`, dumps and similar to a separate log, which `stream.py` follows. A hit that was answered 2xx is a leak candidate, and its severity is decided by two rules (D-AM-5):
+`sentinel/apache/sentinel-sensitive.conf` logs requests for `.env`, `.git`, `wp-config`, dumps and similar to a separate log, which `stream.py` follows. A hit that was answered 2xx is a leak candidate: an empty 2xx (0 body bytes, a placeholder page) is `warning` with no `fallback` evidence; a 2xx with a body is `critical` unless one of two rules says it is probably a catch-all page (D-AM-5):
 
 - A `2xx` answer with `Content-Type: text/html` on a path that is not HTML by nature (so not `phpinfo`, `server-status`, a directory listing or `/.git/`) is usually a single-page application or a catch-all page answering everything: severity `warning`, with `fallback` evidence, not `critical`.
 - A body size already seen for **two or more distinct sensitive paths on the same vhost within 24 hours** is the same page again: `warning` with `fallback` evidence as well. This memory is in-process, so a restart of the stream clears it.

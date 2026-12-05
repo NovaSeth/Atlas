@@ -11,7 +11,7 @@ All notable changes to Atlas are listed here, one section per release tag
 - [T-AM-7] `VERSION` file, `atlas.py --version` (prints the file next to the code, or `unknown`), this changelog, and a test that keeps `VERSION`, the plugin version and the README install tag in agreement (D-AM-3).
 - [T-AM-2] `web.sensitive-hit` knows about catch-all pages: a 2xx `text/html` answer on a non-HTML sensitive path, and a body size already seen for two or more distinct sensitive paths on the same vhost within 24 h, are `warning` with `fallback` evidence instead of `critical`. The Apache snippet logs `"%{Content-Type}o"` (D-AM-5).
 - [T-AM-3] The session sensor `--once` shares the seen file with its follower and advances the bus mark (`sensor-bus-mark` = `offset inode size hash`): a re-arm prints nothing it already showed and replays across a bus rotation (D-AM-7).
-- [T-AM-4] `start-resident.sh` exports `SENTINEL_ATLAS` and `ATLAS_CODE` to the harness (D-AM-13).
+- [T-AM-4] `start-resident.sh` exports `SENTINEL_ATLAS` and `ATLAS_CODE` to the harness (D-AM-11).
 - [T-AM-6] The bus UNKNOWN event carries `reasons`, `findings` (bounded lists) and `findings_more`; a sensor may print findings on stdout with exit 2 (D-AM-10).
 - [IN-10] `examples/sentinel.env` shows `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (and `SENTINEL_MAIL_CMD`) as commented keys; a test requires every key of the table in `docs/configuration.md` to appear there.
 

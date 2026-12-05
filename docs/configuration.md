@@ -51,7 +51,7 @@ one-off override is `VAR=value command`, and cron needs nothing but `SENTINEL_AT
 
 ### Sensitive-path severity (`web.sensitive-hit`)
 
-A `2xx` answer for a sensitive path is `critical` unless one of two rules says it is probably a catch-all page (D-AM-5), then it is `warning` with `fallback` evidence:
+A `2xx` answer for a sensitive path with an empty body (0 bytes, a placeholder page) is `warning` without `fallback` evidence. A `2xx` answer with a body is `critical` unless one of two rules says it is probably a catch-all page (D-AM-5), then it is `warning` with `fallback` evidence:
 
 1. the answer is `text/html` on a path that is not HTML by nature (not `phpinfo`, `server-status`, a directory listing or `/.git/`): a single-page application answers everything with its index;
 2. the body size was already seen for two or more distinct sensitive paths on the same vhost within 24 hours.
