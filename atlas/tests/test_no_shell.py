@@ -118,7 +118,10 @@ class NoShell(unittest.TestCase):
         self.assertNotIn("sudoers", self.a.MEAS_ERRORS)
 
     def test_main_is_a_dispatch_table_and_unknown_runs_check(self):
-        self.assertEqual(set(self.a.COMMANDS), {"bless", "ack", "thresholds", "silent", "snap", "show", "check"})
+        # D-AM-23: the dispatch table gains the delivered verb
+        self.assertEqual(
+            set(self.a.COMMANDS), {"bless", "ack", "delivered", "thresholds", "silent", "snap", "show", "check"}
+        )
         with (
             mock.patch.dict(self.a.COMMANDS, {"check": lambda: 7}),
             mock.patch.object(sys, "argv", ["atlas.py", "nonsense"]),
