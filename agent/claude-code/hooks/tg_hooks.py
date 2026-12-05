@@ -202,7 +202,10 @@ def judge_background(state, sid, tid, out_file, event):
     """D-AM-22 (AG-3), inside `with state:`: the completion notice of a tracked background task delivers its output
     into the session: taint it and remember the output file. False = not a tracked task."""
     tasks = state.data.get("bg_tasks")
-    if not (isinstance(tasks, dict) and tid in tasks):
+    tracked = isinstance(tasks, dict) and tid in tasks
+    # an untracked launch means an unknown id may be the untrusted one: fail closed (ids of known agents follow the agent path)
+    known_agent = tid in (state.data.get("agent_types") or {}) or tid in (state.data.get("agents") or {})
+    if not tracked and not (state.data.get("bg_untracked") is True and not known_agent):
         return False
     ok = state.mark("background-output")
     if out_file:
