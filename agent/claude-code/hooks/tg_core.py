@@ -146,6 +146,10 @@ BROWSER_PREFIXES = ("mcp__plugin_chrome-devtools-mcp_", "mcp__claude-in-chrome__
 QUARANTINE_DIR = os.path.normpath(os.environ.get("QUARANTINE_ROOT") or os.path.join(HOME, ".quarantine"))
 
 
+# D-AM-22 (AG-6): mail and container logs carry text written by others; other mail stores via extra_untrusted_paths
+MAIL_SPOOLS = ("/var/mail", "/var/spool/mail", os.path.join(HOME, "Maildir"))
+
+
 ATLAS_STATE = os.path.normpath(os.environ.get("SENTINEL_ATLAS") or os.path.join(HOME, "atlas-state"))
 
 
