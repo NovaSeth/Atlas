@@ -42,6 +42,7 @@ from i18n import crash_guard, t  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(CODE_DIR), "sentinel"))
 import bus  # noqa: E402
 import notify  # noqa: E402
+from untrusted import clean  # noqa: E402
 
 BASE = os.path.abspath(os.environ.get("SENTINEL_ATLAS") or CODE_DIR)
 envfile.load(BASE)  # $BASE/sentinel.env; variables already in the environment win
@@ -62,6 +63,9 @@ DIFF_CHANGE_LIMIT = 80  # characters of each side of a changed value in a diff l
 OS_RELEASE = "/etc/os-release"
 LOADAVG = "/proc/loadavg"
 PASSWD = "/etc/passwd"
+GROUP_FILE = "/etc/group"
+KEY_CLEAN_LIMIT = 64  # characters of a hostile name kept in a snapshot key
+KEY_TAG_LEN = 8  # hex characters of the hash that keeps two cleaned names apart
 
 # A command is a string split into an argument list and run WITHOUT a shell: these tokens (and any token
 # made only of shell punctuation, or starting a substitution) are refused instead of being interpreted.
@@ -297,8 +301,81 @@ def accounts(errors=None):
         if shell.endswith(("nologin", "false", "sync")):
             continue
         keys = key_fingerprints(os.path.join(home, ".ssh/authorized_keys"), errors)
+        # D-AM-24: sshd also reads authorized_keys2; its keys carry a suffix so they stay distinguishable
+        keys += [
+            f"{k} [authorized_keys2]" for k in key_fingerprints(os.path.join(home, ".ssh/authorized_keys2"), errors)
+        ]
+        keys.sort()
         users[n] = {"uid": int(uid), "shell": shell, "keys": keys}
     return users
+
+
+# D-AM-24: names the host did not choose are cleaned and tagged
+NAME_KEY_RE = re.compile(r"[A-Za-z0-9@._+-]{1,128}")
+
+
+def safe_key(name):
+    """A snapshot key for a name read from the host: a plain name as is, any other name as `clean#<8 hex>`.
+
+    Plain names never contain `#`, so a tagged key cannot collide with one. The tag hashes the raw bytes, so
+    two different hostile names stay two keys after `clean` flattened them.
+    """
+    if NAME_KEY_RE.fullmatch(name):
+        return name
+    raw = name.encode("utf-8", "surrogateescape")
+    return clean(name, KEY_CLEAN_LIMIT) + "#" + hashlib.sha256(raw).hexdigest()[:KEY_TAG_LEN]
+
+
+def passwd_primary_members(errors=None):
+    """{gid: [user names]} from /etc/passwd (primary group), or None (recorded for groups) when unreadable."""
+    members = {}
+    try:
+        with open(PASSWD) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        record(errors, "groups", t("atlas.passwd_unreadable", path=PASSWD, error=e))
+        return None
+    for line in lines:
+        fields = line.strip().split(":")
+        # a malformed passwd line is reported by accounts(); here it simply has no primary group
+        if len(fields) == 7 and fields[3].isdigit():
+            members.setdefault(int(fields[3]), []).append(fields[0])
+    return members
+
+
+def groups(errors=None):
+    """Groups with at least one member, plus every gid-0 group: {name: {"gid": n, "members": [...]}}.
+
+    D-AM-24: `gpasswd -a x sudo` or a primary gid set to a privileged group is a change of who may do what.
+    Members are the member field plus users whose primary gid is the group's (a user-private group, whose
+    name equals the user's, adds nothing). An empty group added by a package does not drift.
+    """
+    res = {}
+    primary = passwd_primary_members(errors)
+    if primary is None:
+        return res
+    try:
+        with open(GROUP_FILE) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        record(errors, "groups", f"read {GROUP_FILE}: {e}")
+        return res
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        fields = line.strip().split(":")
+        if len(fields) != 4 or not fields[2].isdigit():
+            record(errors, "groups", f"{GROUP_FILE}: malformed line {number}")
+            continue
+        name, gid = fields[0], int(fields[2])
+        members = {m for m in fields[3].split(",") if m}
+        members |= {u for u in primary.get(gid, []) if u != name}
+        key = safe_key(name)
+        if key in res:
+            members |= set(res[key]["members"])
+        if members or gid == 0:
+            res[key] = {"gid": gid, "members": sorted(safe_key(m) for m in members)}
+    return res
 
 
 def sudoers(errors=None):
@@ -867,6 +944,7 @@ SECTIONS = {
     "listeners": listeners,
     "containers": containers,
     "accounts": accounts,
+    "groups": groups,
     "sudoers": sudoers,
     "vhosts": vhosts,
     "crontabs": crontabs,

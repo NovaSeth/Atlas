@@ -39,6 +39,18 @@
   }
  },
  "firewall": [],
+ "groups": {
+  "root": {
+   "gid": 0,
+   "members": []
+  },
+  "sudo": {
+   "gid": 27,
+   "members": [
+    "ops"
+   ]
+  }
+ },
  "host": {
   "ip": "192.0.2.10",
   "kernel": "6.12.0",
