@@ -86,13 +86,23 @@ class InstallDryRun(unittest.TestCase):
         self.assertIn("systemctl daemon-reload", plan)
         self.assertIn("systemctl enable --now sentinel-stream.service", plan)
         self.assertIn("systemctl enable --now sentinel-escalation.timer", plan)  # after the first patrol
-        self.assertRegex(plan, r"install -m 0440 -o root -g root \S+ /etc/sudoers\.d/atlas")
+        # D-AM-25: the sudoers drop-in is staged as .atlas.new (sudo skips names with a dot), validated, then renamed
+        self.assertRegex(plan, r"install -m 0440 -o root -g root \S+ /etc/sudoers\.d/\.atlas\.new")
+        self.assertIn("visudo -cf /etc/sudoers.d/.atlas.new", plan)
+        self.assertIn("mv -f /etc/sudoers.d/.atlas.new /etc/sudoers.d/atlas", plan)
         self.assertIn("atlas.py snap", plan)
         self.assertIn("atlas.py bless", plan)
         self.assertNotIn("a2enconf", plan)  # Apache only on request
         self.assertNotIn("crontab -u", plan)  # cron only on request
         self.assertIn("SENTINEL_ATLAS=%s /opt/atlas/atlas/patrol.sh" % self.state, out)  # crontab printed
         self.assertNotIn("@ATLAS_", out)
+
+    def test_every_system_change_goes_through_step(self):
+        """D-AM-25 (G1): run() is gone; a mutating command is a step or an act (the wrappers that fail closed)."""
+        lines = [ln for ln in INSTALL.read_text().splitlines() if not ln.lstrip().startswith("#")]
+        self.assertFalse([ln for ln in lines if re.match(r"\s*run\(\)", ln)], "run() is defined again")
+        bad = [ln for ln in lines if re.search(r"(^|[;&|({]|\bthen|\bdo|\belse)\s*run\s+\S", ln)]
+        self.assertEqual(bad, [], "a command bypasses step/act")
 
     def dry(self, code, state=None):
         return subprocess.run(
@@ -619,6 +629,17 @@ class InstallHardening(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("util-linux", r.stderr)
         self.assertNotIn("filtered copy", r.stdout)
+
+    def test_unreadable_git_checkout_is_refused_not_copied(self):
+        """B-AM-5 (D-AM-25): a tree with .git that git cannot read is refused at code-stage, never filtered-copied."""
+        co = self.checkout(git=True)
+        (co / ".git" / "HEAD").write_text("garbage\n")
+        r = self.dry(co)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertRegex(
+            r.stderr, r"(?m)^install: step code-stage failed \(exit 1\); changed so far: nothing \(dry run\)$"
+        )
+        self.assertNotIn("filtered_copy", r.stdout)
 
     def test_staging_mode_is_said(self):
         self.assertIn("staging: git archive HEAD", self.dry(self.checkout(git=True)).stdout)
