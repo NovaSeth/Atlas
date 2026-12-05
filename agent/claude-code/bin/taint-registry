@@ -11,10 +11,16 @@ Removal needs root (os.geteuid() == 0): a tainted model must never be able to la
 while the gate switch (/etc/claude-taint-gate.off) is on, after checking that the file holds no untrusted
 data. It takes the same lock as the hook and writes atomically. Exit codes: 0 ok, 1 not root or bad usage,
 2 path not in the registry.
+
+D-AM-22 (AG-5b): run as root in a directory the hook's user owns, so it creates nothing the hook cannot use: the
+lock file must already exist (the hook created it; it is never created here), the registry must be a regular
+file owned by the state directory's owner (no link is followed), and the rewritten file keeps that owner and mode.
+It exits 1 when the registry is not such a file or the lock file is missing.
 """
 import fcntl
 import json
 import os
+import stat
 import sys
 
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".claude", "taint")
@@ -60,12 +66,55 @@ def main(argv):
     if os.geteuid() != 0:
         sys.stderr.write("taint-registry: remove needs root (a tainted model must not launder a copy)\n")
         return 1
-    target = argv[1]
-    lock = os.open(os.path.join(_dir(), ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    return _remove(path, argv[1])
+
+
+def _open_registry(path):
+    """(paths dict, stat) of the registry opened without following a link; (empty, None) when it does not exist."""
+    owner = os.stat(_dir()).st_uid
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return {"paths": []}, None
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != owner:
+            raise ValueError("registry is not a regular file owned by the state directory owner")
+        d = json.loads(f.read(4 << 20))
+    if not isinstance(d, dict) or not isinstance(d.get("paths"), list):
+        raise ValueError("registry file is malformed")
+    return d, st
+
+
+def _write_registry(path, d, st):
+    """Temp file created exclusively (O_EXCL, no link followed), given the old owner and mode, then renamed."""
+    tmp = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if st is not None:
+                os.fchown(f.fileno(), st.st_uid, st.st_gid)
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+            json.dump(d, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _remove(path, target):
+    try:
+        lock = os.open(os.path.join(_dir(), ".lock"), os.O_RDWR | os.O_NOFOLLOW)
+    except OSError:
+        sys.stderr.write("taint-registry: lock file missing or unusable; run the hook once first\n")
+        return 1
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
-            d = _load(path)
+            d, st = _open_registry(path)
         except (OSError, ValueError) as e:
             sys.stderr.write("taint-registry: %s\n" % e)
             return 1
@@ -73,11 +122,11 @@ def main(argv):
             sys.stderr.write("taint-registry: not in the registry: %s\n" % target)
             return 2
         d["paths"] = [p for p in d["paths"] if p != target]
-        tmp = "%s.%d.tmp" % (path, os.getpid())
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(d, f)
-        os.replace(tmp, path)
+        try:
+            _write_registry(path, d, st)
+        except OSError as e:
+            sys.stderr.write("taint-registry: %s\n" % e)
+            return 1
     finally:
         os.close(lock)
     return 0
