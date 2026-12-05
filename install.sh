@@ -7,7 +7,9 @@
 #
 # Idempotent: run it again after an update. It never overwrites an existing sentinel.env (or any other
 # file in the state directory). --dry-run prints every action instead of doing it; every system
-# command goes through run(), which is what makes the dry run honest (and testable).
+# command goes through step/act, which is what makes the dry run honest (and testable) and the install
+# fail closed (D-AM-25): the first failed step stops it, names the step and lists what changed.
+# Exit codes: 0 only after "done"; 1 a failed step or prerequisite; 2 a usage error or refusal before any action.
 # Defaults: code /opt/atlas, state /var/lib/atlas, user atlas. Reverse: uninstall.sh.
 set -uo pipefail
 
@@ -31,6 +33,52 @@ export PATH="$PATH:/usr/sbin:/sbin"
 say() { printf '==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
 STAGE_ONLY=''   # tests only: --stage-only DIR stages the code into DIR and exits (no root, no other action)
+
+# --- Fail closed (D-AM-25): act / step / fail ----------------------------------------------------------
+# D-AM-25: every system change is a step or an act. CHANGED lists the steps that completed, in order, each once
+# (an idempotent re-apply counts: it "may have changed"); a dry run records nothing. step/act/fail are never
+# called inside $( ), a pipeline or ( ): their exit would end only the subshell and the install would go on.
+CHANGED=() CUR_STEP=''
+note_changed() {   # $1 step name
+    local c
+    for c in "${CHANGED[@]}"; do [ "$c" != "$1" ] || return 0; done
+    CHANGED+=("$1")
+}
+fail() {   # $1 step  $2 exit code of the failed command  $3 optional detail; exit 1, nothing is rolled back
+    local list=nothing
+    if [ "${#CHANGED[@]}" -gt 0 ]; then
+        printf -v list '%s, ' "${CHANGED[@]}"; list=${list%, }
+    elif [ "$DRY" -eq 1 ]; then
+        list='nothing (dry run)'
+    fi
+    printf 'install: step %s failed (exit %s); changed so far: %s\n' "$1" "$2" "$list" >&2
+    [ -z "${3:-}" ] || printf 'install: %s\n' "$3" >&2
+    printf 'install: nothing was rolled back; fix the cause and run install.sh again (it is idempotent)\n' >&2
+    exit 1
+}
+act() {   # $1 step name, then the command: returns its status (best effort or local recovery); step = act + fail
+    local name=$1 rc
+    shift
+    if [ "$DRY" -eq 1 ]; then
+        printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+        return 0
+    fi
+    CUR_STEP=$name
+    "$@"; rc=$?
+    CUR_STEP=''
+    [ "$rc" -ne 0 ] || note_changed "$name"
+    return "$rc"
+}
+step() {   # $1 step name, then the command: a failure stops the install
+    act "$@" || fail "$1" $?
+}
+check() {   # a command that changes nothing (never recorded): printed in a dry run, returns its status
+    if [ "$DRY" -eq 1 ]; then
+        printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
+        return 0
+    fi
+    "$@"
+}
 
 # --- Code staging (D-AM-9: tracked files only, then root-owned) ----------------------------------------
 # D-AM-9: ignored state never travels to /opt
@@ -110,6 +158,10 @@ stage_code() {   # $1 staging dir (exists, empty). One step in the plan; no owne
             [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
         fi
     else
+        # B-AM-5 (D-AM-25): a tree with .git that git (installed) cannot read is never copied as a working tree
+        if [ "$GIT_REFUSED" -eq 0 ] && [ -e "$REPO/.git" ] && command -v git >/dev/null 2>&1; then
+            fail code-stage 1 "$REPO has a .git that git cannot read; refusing to copy its working tree (uncommitted changes included): repair the checkout or install from a tarball"
+        fi
         [ "$GIT_REFUSED" -eq 0 ] || warn "cannot run git as the owner of $REPO (no runuser or setpriv, or no such account)"
         say "staging: filtered copy of the working tree (no git checkout here)"
         if [ "$DRY" -eq 1 ]; then
@@ -118,7 +170,7 @@ stage_code() {   # $1 staging dir (exists, empty). One step in the plan; no owne
             filtered_copy "$1" || return 1
         fi
     fi
-    [ "$DRY" -eq 1 ] || refuse_symlinks "$1"
+    [ "$DRY" -eq 1 ] || { refuse_symlinks "$1" && note_changed code-stage; }
 }
 warn_uncommitted() {   # D-AM-9: only HEAD is installed
     is_git_checkout || return 0
@@ -267,14 +319,6 @@ elif [ -n "$PMODE" ] || [ -n "$RNAME" ] || [ -n "$RMODEL" ] || [ -n "$REFFORT" ]
     echo "install.sh: --permission-mode, --resident-name, --model and --effort need --resident-user" >&2; exit 2
 fi
 
-run() {   # every action that changes the system goes through here
-    if [ "$DRY" -eq 1 ]; then
-        printf '[dry-run]'; printf ' %q' "$@"; printf '\n'
-    else
-        "$@"
-    fi
-}
-
 # --- 1. Prerequisites ---------------------------------------------------------------------------
 say "checking prerequisites"
 missing=()
@@ -294,6 +338,7 @@ fi
 if [ "$APACHE" -eq 1 ]; then
     need apache2ctl apache2
     need a2enconf apache2
+    need a2disconf apache2
 fi
 command -v mail >/dev/null 2>&1 || warn "no 'mail' command: escalation cannot mail anyone (install bsd-mailx or mailutils and an MTA)"
 for opt in certbot ufw fail2ban-client docker screen; do
@@ -314,15 +359,23 @@ fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/atlas-install.XXXXXX") || exit 1
 trap 'rm -rf "$TMP"' EXIT
+# D-AM-25: a signal names the step it interrupted (SIGKILL prints nothing; the next run cleans its leftovers)
+trap 'fail "${CUR_STEP:-between-steps}" 130 "interrupted by a signal"' INT TERM
+# D-AM-25: a configuration that is broken before Atlas touches it stops the install with nothing changed
+if [ "$APACHE" -eq 1 ]; then
+    check apache2ctl configtest || fail apache-precheck $? "apache2ctl configtest fails before the install changed anything; fix the Apache configuration first"
+fi
 # C-F1: after the code step every template is read from the installed, root-owned $CODE (in an in-place install
 # that is the checkout itself, which warn_loose_code reports). A dry run installs nothing, so it reads the
 # checkout instead but prints the path it would read.
 if [ "$(realpath -m "$CODE")" = "$REPO" ] || [ "$DRY" -eq 0 ]; then READ_ROOT=$CODE; else READ_ROOT=$REPO; fi
 rd() { printf '%s/%s' "$READ_ROOT" "$1"; }   # $1 path relative to the code root
-render() {   # $1 template (relative to the code root)  $2 output
+render() {   # $1 template (relative to the code root)  $2 output; D-AM-25: non-zero on any failure, never an empty unit
     [ "$DRY" -eq 0 ] || printf '[dry-run] render %s/%s\n' "$CODE" "$1"
     sed -e "s|@ATLAS_CODE@|$CODE|g" -e "s|@ATLAS_STATE@|$STATE|g" -e "s|@ATLAS_USER@|$AUSER|g" \
-        -e "s|@RESIDENT_USER@|${RUSER:-}|g" -e "s|@RESIDENT_HOME@|${RHOME:-}|g" "$(rd "$1")" > "$2"
+        -e "s|@RESIDENT_USER@|${RUSER:-}|g" -e "s|@RESIDENT_HOME@|${RHOME:-}|g" "$(rd "$1")" > "$2" || return 1
+    [ -s "$2" ] || return 1
+    ! grep -qE '@[A-Z_]+@' "$2"
 }
 
 # --- 2. The Atlas user --------------------------------------------------------------------------
@@ -331,13 +384,13 @@ if id -u "$AUSER" >/dev/null 2>&1; then
     AGROUP=$(id -gn "$AUSER")
 else
     say "creating system user $AUSER"
-    run useradd --system --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin "$AUSER"
+    step user useradd --system --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin "$AUSER"
     AGROUP=$AUSER
 fi
 if [ "$AUSER" != root ]; then
     # read access to the system journal and to /var/log/apache2 (root:adm 0640)
     for g in adm systemd-journal; do
-        getent group "$g" >/dev/null 2>&1 && run usermod -a -G "$g" "$AUSER"
+        if getent group "$g" >/dev/null 2>&1; then step user-groups usermod -a -G "$g" "$AUSER"; fi
     done
 fi
 
@@ -357,42 +410,45 @@ if [ "$(realpath -m "$CODE")" = "$REPO" ]; then
     warn_loose_code
 else
     say "copying the code to $CODE"
-    run install -d -m 0755 "$CODE"
+    step code-dir install -d -m 0755 "$CODE"
     # Stage the new tree next to the target (same file system), then swap entry by entry with two
     # renames: the code dir never lacks an entry for longer than a rename, a file removed from the
     # product does not linger, and files in the code dir that are not product entries are left alone.
     NEW_DIR="$CODE/.atlas-install-new"; OLD_DIR="$CODE/.atlas-install-old"
     for d in "$NEW_DIR" "$OLD_DIR"; do   # leftovers of an interrupted run
-        if [ -e "$d" ] || [ -L "$d" ]; then run rm -rf "$d"; fi
+        if [ -e "$d" ] || [ -L "$d" ]; then step code-cleanup rm -rf "$d"; fi
     done
-    run install -d -m 0755 "$NEW_DIR" "$OLD_DIR"
+    step code-dir install -d -m 0755 "$NEW_DIR" "$OLD_DIR"
     warn_uncommitted
-    stage_code "$NEW_DIR" || {
-        echo "install.sh: copying the code failed; $CODE is unchanged" >&2; exit 1; }
+    stage_code "$NEW_DIR" || fail code-stage 1 "copying the code failed; $CODE is unchanged"
     # D-AM-9: root-owned, never group/other-writable: the agent account must not rewrite what runs as root
-    run chown -R root:root "$NEW_DIR" || { echo "install.sh: cannot make the new code root-owned; $CODE is unchanged" >&2; exit 1; }
-    run chmod -R go-w "$NEW_DIR" || { echo "install.sh: cannot make the new code read-only; $CODE is unchanged" >&2; exit 1; }
+    act code-owner chown -R root:root "$NEW_DIR" || fail code-owner $? "cannot make the new code root-owned; $CODE is unchanged"
+    act code-owner chmod -R go-w "$NEW_DIR" || fail code-owner $? "cannot make the new code read-only; $CODE is unchanged"
     for e in "${PRODUCT[@]}"; do
         if [ -e "$CODE/$e" ] || [ -L "$CODE/$e" ]; then
-            run mv "$CODE/$e" "$OLD_DIR/$e" || { echo "install.sh: cannot move $CODE/$e aside" >&2; exit 1; }
+            act code-swap mv "$CODE/$e" "$OLD_DIR/$e" || fail code-swap $? "cannot move $CODE/$e aside"
         fi
-        run mv "$NEW_DIR/$e" "$CODE/$e" || {
-            [ -e "$OLD_DIR/$e" ] && mv "$OLD_DIR/$e" "$CODE/$e"
-            echo "install.sh: cannot put the new $e in place; the old one was restored" >&2; exit 1; }
+        act code-swap mv "$NEW_DIR/$e" "$CODE/$e" || {
+            rc=$?
+            if [ ! -e "$OLD_DIR/$e" ]; then detail="cannot put the new $e in place"
+            elif mv "$OLD_DIR/$e" "$CODE/$e"; then detail="cannot put the new $e in place; the old one was restored"
+            else detail="cannot put the new $e in place and the old one could NOT be restored: it is in $OLD_DIR/$e"
+            fi
+            fail code-swap "$rc" "$detail"; }
     done
-    run rm -rf "$NEW_DIR" "$OLD_DIR"
+    step code-cleanup rm -rf "$NEW_DIR" "$OLD_DIR"
 fi
 
 # --- 4. State directory and the one config file --------------------------------------------------
 say "state directory $STATE"
-run install -d -m 0750 -o "$AUSER" -g "$AGROUP" "$STATE"
+step state-dir install -d -m 0750 -o "$AUSER" -g "$AGROUP" "$STATE"
 # D-AM-9: the atlas account owns the state dir and can plant a symlink or hand over a directory; as root, install -d
 # and the later writes would chown or write through it. A subdir that is a symlink or not owned by it is skipped.
 # S-F3: residual race: the atlas account may still swap a subdir for a symlink between this check and the use. That
 # is harmless because every mutation below runs AS the atlas user (as_atlas), so a swap can only touch what atlas
 # already owns; root never chowns, chmods or writes through anything inside $STATE. Creating $STATE itself stays root
 # (install -d -o): its parent is root-owned.
-as_atlas() { run runuser -u "$AUSER" -- "$@"; }
+as_atlas() { step "$1" runuser -u "$AUSER" -- "${@:2}"; }   # $1 step name, then the command
 SKIPPED=()
 safe_subdir() {   # $1 path: true when it is absent or a real directory owned by the atlas user
     if [ -L "$1" ] || { [ -e "$1" ] && [ "$(stat -c %U "$1" 2>/dev/null)" != "$AUSER" ]; }; then
@@ -401,7 +457,7 @@ safe_subdir() {   # $1 path: true when it is absent or a real directory owned by
     fi
 }
 for d in jobs.d bridges.d pauses snapshots runtime; do
-    safe_subdir "$STATE/$d" && as_atlas install -d -m 0750 "$STATE/$d"
+    if safe_subdir "$STATE/$d"; then as_atlas state-subdirs install -d -m 0750 "$STATE/$d"; fi
 done
 # State files are never group/other-writable (cron used to create them 0664 under a 002 umask). Regular files only,
 # same filesystem, symlinks not followed.
@@ -416,9 +472,9 @@ fi
 prune=()
 for d in "${SKIPPED[@]}"; do prune+=(-path "$d" -o); done
 if [ "${#prune[@]}" -gt 0 ]; then
-    as_atlas find "$STATE" -xdev \( "${prune[@]}" -false \) -prune -o -type f ! -type l -perm /022 -exec chmod go-w {} +
+    as_atlas state-perms find "$STATE" -xdev \( "${prune[@]}" -false \) -prune -o -type f ! -type l -perm /022 -exec chmod go-w {} +
 else
-    as_atlas find "$STATE" -xdev -type f ! -type l -perm /022 -exec chmod go-w {} +
+    as_atlas state-perms find "$STATE" -xdev -type f ! -type l -perm /022 -exec chmod go-w {} +
 fi
 install_if_absent() {   # $1 source (root-owned code dir, world-readable)  $2 destination in $STATE  $3 mode
     # Fix round 2 F1: written AS the atlas user, never by root: a destination symlink swapped in after this check can
@@ -428,7 +484,7 @@ install_if_absent() {   # $1 source (root-owned code dir, world-readable)  $2 de
     elif [ -e "$2" ]; then
         say "keeping existing $2"
     else
-        as_atlas install -m "$3" "$1" "$2"
+        as_atlas state-files install -m "$3" "$1" "$2"
     fi
 }
 install_if_absent "$CODE/examples/sentinel.env" "$STATE/sentinel.env" 0640
@@ -465,11 +521,12 @@ elif [ -d "$LEGACY" ] && [ ! -L "$LEGACY" ] && [ "$(stat -c %U "$LEGACY")" = "$A
     for f in "$LEGACY"/escalation.log "$LEGACY"/router-sent.json "$LEGACY"/sent-*; do
         if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
         if [ ! -e "$STATE/runtime/${f##*/}" ]; then
-            as_atlas mv "$f" "$STATE/runtime/${f##*/}" || { warn "could not move $f"; migrated=0; }
+            # D-AM-25: best effort by design (a file that stays behind keeps the legacy dir, see below)
+            act legacy-migrate runuser -u "$AUSER" -- mv "$f" "$STATE/runtime/${f##*/}" || { warn "could not move $f"; migrated=0; }
         fi
     done
     if [ "$migrated" -eq 1 ]; then
-        run rm -rf --one-file-system "$LEGACY"
+        step legacy-migrate rm -rf --one-file-system "$LEGACY"
     else
         warn "legacy state $LEGACY kept: not every file could be moved"
     fi
@@ -479,49 +536,55 @@ fi
 
 # --- 5. systemd units ---------------------------------------------------------------------------
 say "systemd units -> $SYSTEMD_DIR"
+# D-AM-25: all three are rendered and checked before the first is installed, and nothing is enabled before
+# every unit is in place and systemd has reloaded: a broken unit is never enabled
 for u in "${UNITS[@]}"; do
-    render "sentinel/units/$u" "$TMP/$u"
-    run install -m 0644 "$TMP/$u" "$SYSTEMD_DIR/$u"
+    render "sentinel/units/$u" "$TMP/$u" || fail units-render 1 "cannot render the template $CODE/sentinel/units/$u (missing, empty or a placeholder left)"
 done
-run systemctl daemon-reload
+for u in "${UNITS[@]}"; do
+    step units install -m 0644 "$TMP/$u" "$SYSTEMD_DIR/$u"
+done
+step daemon-reload systemctl daemon-reload
 # The escalation timer is enabled in step 9, after the first patrol: before it there is no heartbeat yet and
 # escalation would mail "patrol missing" on a perfectly healthy fresh install.
-run systemctl enable --now sentinel-stream.service
+step stream-start systemctl enable --now sentinel-stream.service
 # an upgrade replaced the code under a running stream: restart it (a no-op when it is not running)
-run systemctl try-restart sentinel-stream.service
+step stream-start systemctl try-restart sentinel-stream.service
 
 # --- 5b. AI resident (optional): files only, never enabled or started here -----------------------
 if [ -n "$RUSER" ]; then
     say "AI resident for $RUSER (trust level: $PMODE)"
     for f in examples/resident/resident.env examples/systemd/atlas-resident.service; do
-        [ -s "$(rd "$f")" ] || { echo "install.sh: the template $CODE/$f is missing or empty" >&2; exit 1; }
+        [ -s "$(rd "$f")" ] || fail resident-render 1 "the template $CODE/$f is missing or empty"
     done
-    render "examples/systemd/atlas-resident.service" "$TMP/atlas-resident.service"
+    render "examples/systemd/atlas-resident.service" "$TMP/atlas-resident.service" ||
+        fail resident-render 1 "cannot render the template $CODE/examples/systemd/atlas-resident.service"
     [ "$DRY" -eq 0 ] || printf '[dry-run] render %s/examples/resident/resident.env\n' "$CODE"
     sed -e "s|^RESIDENT_NAME=.*|RESIDENT_NAME=\"$RNAME\"|" \
         -e "s|^RESIDENT_PERMISSION_MODE=.*|RESIDENT_PERMISSION_MODE=\"$PMODE\"|" \
         -e "s|^RESIDENT_MODEL=.*|RESIDENT_MODEL=\"$RMODEL\"|" -e "s|^RESIDENT_EFFORT=.*|RESIDENT_EFFORT=\"$REFFORT\"|" \
         -e "s|^RESIDENT_EXTRA_ARGS=.*|RESIDENT_EXTRA_ARGS=\"$RESIDENT_EXTRA\"|" \
         -e "s|^SENTINEL_ATLAS=.*|SENTINEL_ATLAS=\"$STATE\"|" -e "s|^ATLAS_CODE=.*|ATLAS_CODE=\"$CODE\"|" \
-        "$(rd examples/resident/resident.env)" > "$TMP/resident.env"
+        "$(rd examples/resident/resident.env)" > "$TMP/resident.env" ||
+        fail resident-render 1 "cannot render the template $CODE/examples/resident/resident.env"
     if [ ! -s "$TMP/resident.env" ] || ! grep -q '^RESIDENT_PERMISSION_MODE=' "$TMP/resident.env"; then
-        echo "install.sh: the rendered resident.env is empty or has no RESIDENT_PERMISSION_MODE line" >&2; exit 1
+        fail resident-render 1 "the rendered resident.env is empty or has no RESIDENT_PERMISSION_MODE line"
     fi
     if grep -hE '@[A-Z_]+@' "$TMP/atlas-resident.service" "$TMP/resident.env" >/dev/null; then
-        echo "install.sh: a placeholder was left in the rendered resident files" >&2; exit 1
+        fail resident-render 1 "a placeholder was left in the rendered resident files"
     fi
     if [ "$DRY" -eq 1 ]; then
         say "rendered resident.env:"; grep -v '^#' "$TMP/resident.env" | grep -v '^$' | sed 's/^/    /'
         say "rendered atlas-resident.service:"; grep -v '^#' "$TMP/atlas-resident.service" | grep -v '^$' | sed 's/^/    /'
     fi
-    run install -d -m 0755 -o root -g root "$ETC_DIR"
+    step resident-env install -d -m 0755 -o root -g root "$ETC_DIR"
     if [ -e "$ETC_DIR/resident.env" ]; then
         say "keeping existing $ETC_DIR/resident.env (your choices stay; to change them edit RESIDENT_PERMISSION_MODE, RESIDENT_MODEL, RESIDENT_EFFORT as root, then systemctl restart atlas-resident: that ends the current session)"
     else
-        run install -m 0644 -o root -g root "$TMP/resident.env" "$ETC_DIR/resident.env"
+        step resident-env install -m 0644 -o root -g root "$TMP/resident.env" "$ETC_DIR/resident.env"
     fi
-    run install -m 0644 "$TMP/atlas-resident.service" "$SYSTEMD_DIR/atlas-resident.service"
-    run systemctl daemon-reload
+    step resident-unit install -m 0644 "$TMP/atlas-resident.service" "$SYSTEMD_DIR/atlas-resident.service"
+    step daemon-reload systemctl daemon-reload
     # SENTINEL_RESIDENT_UNIT is NOT set here: the unit is not started yet (the human logs in first), so Atlas would
     # report "resident dead" at once. The final steps print the line to run after `systemctl enable --now`.
     if [ "$PMODE" = bypassPermissions ]; then
@@ -533,10 +596,19 @@ fi
 # --- 6. Apache snippet (optional) ---------------------------------------------------------------
 if [ "$APACHE" -eq 1 ]; then
     say "Apache sensitive-path log snippet"
-    run install -m 0644 "$CODE/sentinel/apache/sentinel-sensitive.conf" "$APACHE_CONF_DIR/sentinel-sensitive.conf"
-    run a2enconf -q sentinel-sensitive
-    run apache2ctl configtest
-    run systemctl reload apache2
+    step apache-conf install -m 0644 "$CODE/sentinel/apache/sentinel-sensitive.conf" "$APACHE_CONF_DIR/sentinel-sensitive.conf"
+    step apache-enable a2enconf -q sentinel-sensitive
+    # D-AM-25: a broken config that stays enabled takes the web server down at its next start (a reboot): when the
+    # test fails, the snippet is disabled again (the only compensating action) and Apache is never reloaded
+    check apache2ctl configtest || {
+        rc=$?
+        if act apache-enable a2disconf -q sentinel-sensitive; then
+            detail="apache2ctl configtest failed with the Atlas snippet enabled; the snippet was disabled again (a2disconf); Apache was not reloaded"
+        else
+            detail="apache2ctl configtest failed with the Atlas snippet enabled and it could NOT be disabled: run a2disconf -q sentinel-sensitive before Apache restarts"
+        fi
+        fail apache-configtest "$rc" "$detail"; }
+    step apache-reload systemctl reload apache2
 else
     say "skipping the Apache snippet (use --with-apache)"
 fi
@@ -545,27 +617,58 @@ fi
 if [ "$AUSER" = root ]; then
     say "user is root: no sudoers drop-in needed"
 else
-    render "examples/sudoers.d/atlas" "$TMP/sudoers-atlas"
+    render "examples/sudoers.d/atlas" "$TMP/sudoers-atlas" ||
+        fail sudoers-render 1 "cannot render the template $CODE/examples/sudoers.d/atlas"
     if command -v visudo >/dev/null 2>&1; then
         # a check of a temp file, harmless, so it runs in a dry run too
-        if ! visudo -cf "$TMP/sudoers-atlas" >/dev/null; then
-            echo "install.sh: the rendered sudoers file does not parse (sudo >= 1.9.10 needed); nothing installed" >&2
-            exit 1
-        fi
+        visudo -cf "$TMP/sudoers-atlas" >/dev/null ||
+            fail sudoers-validate $? "the rendered sudoers file does not parse (sudo >= 1.9.10 needed); nothing installed"
         say "sudoers drop-in parses (visudo -cf)"
     fi
-    run install -m 0440 -o root -g root "$TMP/sudoers-atlas" "$SUDOERS_DIR/atlas"
+    # D-AM-25: sudo parses every file in the directory at once and a parse error disables sudo for everyone, so
+    # the target never holds unvalidated bytes: stage as .atlas.new (sudo skips names with a dot), validate that
+    # copy (catches a partial write), then rename (atomic, same directory). A failure removes our staged file.
+    STAGED="$SUDOERS_DIR/.atlas.new"
+    act sudoers install -m 0440 -o root -g root "$TMP/sudoers-atlas" "$STAGED" || {
+        rc=$?; rm -f "$STAGED"; fail sudoers "$rc" "cannot stage the sudoers drop-in; $SUDOERS_DIR/atlas is unchanged"; }
+    check visudo -cf "$STAGED" || {
+        rc=$?; rm -f "$STAGED"
+        fail sudoers-validate "$rc" "the staged sudoers drop-in does not parse; it was removed and $SUDOERS_DIR/atlas is unchanged"; }
+    act sudoers mv -f "$STAGED" "$SUDOERS_DIR/atlas" || {
+        rc=$?; rm -f "$STAGED"; fail sudoers "$rc" "cannot move the validated drop-in into place; $SUDOERS_DIR/atlas is unchanged"; }
 fi
 
+crontab_read() {   # D-AM-25: $TMP/crontab.old = the current crontab; 0 also when there is none yet, else the failing rc
+    local rc
+    LC_ALL=C crontab -u "$AUSER" -l > "$TMP/crontab.old" 2> "$TMP/crontab.err"
+    rc=$?
+    [ "$rc" -ne 0 ] || return 0
+    if [ "$rc" -eq 1 ] && grep -q '^no crontab for ' "$TMP/crontab.err"; then
+        : > "$TMP/crontab.old"; return 0   # the one message that means "empty"; any other text fails closed
+    fi
+    return "$rc"
+}
+
 # --- 8. crontab ---------------------------------------------------------------------------------
-render "sentinel/units/crontab.example" "$TMP/crontab"
+render "sentinel/units/crontab.example" "$TMP/crontab" || fail crontab 1 "cannot render the template $CODE/sentinel/units/crontab.example"
 say "crontab lines for user $AUSER:"
 grep -v '^#' "$TMP/crontab" | sed 's/^/    /'
 if [ "$CRON" -eq 1 ]; then
     if [ "$DRY" -eq 1 ]; then
         printf '[dry-run] crontab -u %q -  (existing atlas-managed lines replaced by the lines above)\n' "$AUSER"
     else
-        { crontab -u "$AUSER" -l 2>/dev/null | grep -v 'atlas-managed'; grep -v '^#' "$TMP/crontab"; } | crontab -u "$AUSER" -
+        # D-AM-25: the account's crontab is replaced only from a read that SUCCEEDED (a failed read used to look like
+        # an empty crontab and wiped the user's lines). The new crontab is built in a file, written from that file.
+        crontab_read || {
+            rc=$?
+            fail crontab-read "$rc" "cannot read the crontab of $AUSER, so it was not touched ($(head -c 200 "$TMP/crontab.err" | tr -cd '[:print:]')); if the account has no crontab yet and this cron prints another text for that, create an empty one (printf '' | crontab -u $AUSER -) and run install.sh again, or run it without --install-cron"; }
+        grep -v 'atlas-managed' "$TMP/crontab.old" > "$TMP/crontab.new"   # rc 1 = no line left, fine; rc >= 2 is an error
+        rc=$?
+        [ "$rc" -le 1 ] || fail crontab-read "$rc" "cannot filter the current crontab of $AUSER; it was not touched"
+        grep -v '^#' "$TMP/crontab" > "$TMP/crontab.lines"
+        grep -q 'atlas-managed' "$TMP/crontab.lines" || fail crontab 1 "the rendered crontab has no atlas-managed line; the crontab of $AUSER was not touched"
+        cat "$TMP/crontab.lines" >> "$TMP/crontab.new" || fail crontab $? "cannot assemble the new crontab; the crontab of $AUSER was not touched"
+        step crontab crontab -u "$AUSER" "$TMP/crontab.new"
         say "crontab installed"
     fi
 else
@@ -573,29 +676,27 @@ else
 fi
 
 # --- 9. First snapshot and baseline -------------------------------------------------------------
-as_user() {
-    if [ "$AUSER" = "$(id -un)" ]; then
-        run env SENTINEL_ATLAS="$STATE" "$@"
-    else
-        run sudo -u "$AUSER" env SENTINEL_ATLAS="$STATE" "$@"
-    fi
-}
+if [ "$AUSER" = "$(id -un)" ]; then   # the command prefix that runs a step as the Atlas user
+    USER_PFX=(env SENTINEL_ATLAS="$STATE")
+else
+    USER_PFX=(sudo -u "$AUSER" env SENTINEL_ATLAS="$STATE")
+fi
 say "first snapshot"
-as_user python3 "$CODE/atlas/atlas.py" snap
+step snapshot "${USER_PFX[@]}" python3 "$CODE/atlas/atlas.py" snap
 if [ -e "$STATE/baseline.json" ]; then
     # A reinstall or an update never accepts the current state on its own (not even with --yes):
     # drift since the last bless, an intruder's account included, would silently become the baseline.
     say "keeping the existing baseline; review the drift first:"
     say "    sudo -u $AUSER env SENTINEL_ATLAS=$STATE python3 $CODE/atlas/atlas.py check   (then bless if it is yours)"
 elif [ "$YES" -eq 1 ]; then
-    as_user python3 "$CODE/atlas/atlas.py" bless
+    step baseline "${USER_PFX[@]}" python3 "$CODE/atlas/atlas.py" bless
 elif [ "$DRY" -eq 1 ]; then
     say "would ask before accepting the snapshot as the baseline (bless); --yes skips the question"
-    as_user python3 "$CODE/atlas/atlas.py" bless
+    step baseline "${USER_PFX[@]}" python3 "$CODE/atlas/atlas.py" bless
 else
     read -r -p "Accept this snapshot as the baseline now (atlas.py bless)? [y/N] " answer
     case $answer in
-        [yY]*) as_user python3 "$CODE/atlas/atlas.py" bless ;;
+        [yY]*) step baseline "${USER_PFX[@]}" python3 "$CODE/atlas/atlas.py" bless ;;
         *) say "later: sudo -u $AUSER env SENTINEL_ATLAS=$STATE python3 $CODE/atlas/atlas.py bless"
            say "until then the patrol reports UNKNOWN (no baseline yet)" ;;
     esac
@@ -625,7 +726,7 @@ elif [ -n "${SSH_CONNECTION:-}" ]; then
         if [ "$add" -eq 1 ]; then
             say "known-ips.txt: adding the operator address $CLIENT_IP"
             # shellcheck disable=SC2016  # the $1..$3 belong to the inner sh
-            as_user sh -c 'printf "# %s\n%s\n" "$1" "$2" >> "$3"' sh \
+            step known-ips "${USER_PFX[@]}" sh -c 'printf "# %s\n%s\n" "$1" "$2" >> "$3"' sh \
                 "operator address added by the installer $(date +%F)" "$CLIENT_IP" "$STATE/known-ips.txt"
         else
             say "not added. $KNOWN_HOW   (until then your own SSH login alarms)"
@@ -665,14 +766,14 @@ if [ "$FRESH_HTTP" -ne 1 ]; then
     say "keeping existing $STATE/http-expected.json"
 elif [ "$APACHE" -eq 1 ] && grep -rqsi '^[[:space:]]*ServerName' "$SITES_DIR" 2>/dev/null; then
     say "http-expected.json: recording the current first status code of each enabled vhost"
-    as_user "HTTP_SITES_DIR=$SITES_DIR" python3 -I -c "$LEARN_PY" "$CODE" "$STATE/http-expected.json" || \
+    act http-expected "${USER_PFX[@]}" "HTTP_SITES_DIR=$SITES_DIR" python3 -I -c "$LEARN_PY" "$CODE" "$STATE/http-expected.json" || \
         warn "could not record the vhost answers; the example http-expected.json stays"
     say "REVIEW $STATE/http-expected.json: these are today's answers, not necessarily the right ones"
 fi
 
 say "first patrol (so the heartbeat exists before the escalation timer starts)"
-as_user "$CODE/atlas/patrol.sh" || warn "the first patrol reported a problem; read $STATE/ALERT"
-run systemctl enable --now sentinel-escalation.timer
+act patrol "${USER_PFX[@]}" "$CODE/atlas/patrol.sh" || warn "the first patrol reported a problem; read $STATE/ALERT"
+step escalation-timer systemctl enable --now sentinel-escalation.timer
 
 if [ ! -e "$STATE/sentinel.env" ] || ! grep -qE '^SENTINEL_EMAIL=.+' "$STATE/sentinel.env" 2>/dev/null; then
     say "NEXT: set SENTINEL_EMAIL in $STATE/sentinel.env - until then escalation reports UNKNOWN (no recipient)"

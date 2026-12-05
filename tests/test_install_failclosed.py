@@ -142,6 +142,11 @@ class Harness(unittest.TestCase):
             env=self.env(**(env or {})),
         )
 
+    def reset_log(self):
+        self.log.write_text("")
+        for c in self.tmp.glob("stub.log.count.*"):
+            c.unlink()
+
     def calls(self):
         return self.log.read_text().splitlines()
 
@@ -190,7 +195,7 @@ class FailClosed(Harness):
         for knob in ("1:crontab: Permission denied", "127:"):
             with self.subTest(knob=knob):
                 self.spool.write_text(USER_LINE + "\n")
-                self.log.write_text("")
+                self.reset_log()
                 r = self.install("--install-cron", env={"STUB_CRONTAB_L": knob})
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(self.block(r)[0], "crontab-read")
@@ -220,7 +225,7 @@ class FailClosed(Harness):
         args = ["--dry-run", "--install-cron", "--with-apache"]
 
         def plan(**env):
-            self.log.write_text("")
+            self.reset_log()
             r = self.install(*args, repo=repo, env=env)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             lines = [re.sub(r"atlas-install\.\w+", "atlas-install.X", ln) for ln in r.stdout.splitlines()]
@@ -282,7 +287,7 @@ class FailClosed(Harness):
         self.assertIn("a2disconf -q sentinel-sensitive", self.calls())
         self.assertNotIn("systemctl reload apache2", self.calls())
         self.assertEqual(self.block(r)[0], "apache-configtest")
-        self.log.write_text("")
+        self.reset_log()
         (self.tmp / "apache" / "sentinel-sensitive.conf").unlink(missing_ok=True)
         r = self.install("--with-apache", env={"STUB_FAIL_NTH_apache2ctl": "1:1"})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
@@ -309,7 +314,7 @@ class FailClosed(Harness):
         self.assertEqual(self.spool.read_text(), before, r.stdout + r.stderr)
         self.assertEqual(self.cron_writes(), [], self.calls())
         # and the working path still removes only the managed lines
-        self.log.write_text("")
+        self.reset_log()
         r = self.install(script="uninstall.sh")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.spool.read_text(), USER_LINE + "\n")
