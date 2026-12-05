@@ -2892,3 +2892,76 @@ def test_backslash_newline_stays_literal_in_single_quotes_and_before_cr(hook_mod
     assert hook_mod.bash_source("cat /var/lo\\\r\ng/syslog", "/home/tester/project") is None
     toks = hook_mod.tokenize("echo a\\\nb")
     assert [w.text() for k, w in toks if k == "w"] == ["echo", "ab"]
+
+
+@pytest.mark.parametrize(
+    "cmd,code",
+    [
+        ("cd /var && cat log/syslog", "var-log"),
+        ("cd / ; cat var/log/auth.log", "var-log"),
+        ("cd /var\ncat log/syslog", "var-log"),
+        ("(cd /var && cat log/syslog)", "var-log"),
+        ("cd /var/spool && cat mail/root", "mail-spool"),
+        ("cd -P /var && cat log/syslog", "var-log"),
+        ("pushd /var && cat log/syslog", "var-log"),
+        ("cd /var; cd log; tail -n 5 syslog", "var-log"),
+        ("cd /var || true; cat log/syslog", "var-log"),
+        ("bash -c 'cd /var && cat log/syslog'", "var-log"),
+    ],
+)
+def test_cd_resolves_relative_paths(hook_mod, cmd, code):
+    """AG-10b (D-AM-22): a relative reader path is resolved against every directory the command may be in."""
+    assert hook_mod.bash_source(cmd, "/home/tester/project") == code
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cd src && make",
+        "cd /home/tester/project && cat README.md",
+        "cd /home/tester/project/docs && cat a.md",
+        'cd "$D" && make',
+        "cd /tmp && cat out.txt",
+    ],
+)
+def test_cd_guards_stay_clean(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'cd "$D" && cat syslog',
+        "cd - && cat syslog",
+        "popd; cat syslog",
+        "cd a b && cat syslog",
+        "cd /h*; cat syslog",
+        "; ".join("cd /d%d" % i for i in range(20)) + "; cat x",  # past the member cap
+    ],
+)
+def test_unresolvable_cd_with_a_reader_taints(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") == "unresolved-path"
+
+
+def test_cd_targets_contract(hook_mod):
+    cwds = ("/home/tester/project",)
+    assert hook_mod.cd_targets(["cd", "/var"], 0, cwds) == ("/var",)
+    assert hook_mod.cd_targets(["cd", "sub"], 0, cwds) == ("/home/tester/project/sub",)
+    assert hook_mod.cd_targets(["cd"], 0, cwds) == (FAKE_HOME,)
+    assert hook_mod.cd_targets(["cd", "-L", "--", "x"], 0, ("/a", "/b")) == ("/a/x", "/b/x")
+    assert hook_mod.cd_targets(["cd", "-"], 0, cwds) == (hook_mod.UNKNOWN_CWD,)
+    assert hook_mod.cd_targets(["sudo", "cd", "$X"], 1, cwds) == (hook_mod.UNKNOWN_CWD,)
+
+
+def test_copy_after_cd_is_recorded(gate):
+    assert gate.bash("cd /tmp && journalctl > out.txt") == "allow"
+    assert gate.tainted()
+    gate.prompt("Alice: ok")
+    assert not gate.tainted()
+    assert gate.tool("Read", {"file_path": "/tmp/out.txt"}) == "allow"
+    assert gate.state()["source"] == "artifact"
+
+
+def test_copy_with_an_unresolvable_cd_is_denied(gate):
+    assert gate.bash('cd "$D" && journalctl > out.txt') == "deny"
+    assert gate.tainted()
