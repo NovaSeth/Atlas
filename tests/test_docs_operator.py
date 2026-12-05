@@ -103,7 +103,8 @@ class ProcedureTexts(unittest.TestCase):
             text = DOCS[name]
             self.assertIn("atlas-resident:log-reader", text, name)
             self.assertIn("untrusted-export", text, name)
-            self.assertIn("atlas.py delivered", text, name)
+            self.assertIn("atlas.py delivered <sha256>", text, name)
+            self.assertIn("sha256sum", text, name)
 
     def test_no_bare_reader_name_in_a_command_or_subagent_position(self):
         for name in self.NAMES:
