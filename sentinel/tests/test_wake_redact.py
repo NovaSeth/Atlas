@@ -198,7 +198,9 @@ class ReplayBudget(unittest.TestCase):
         self.assertEqual(len(out), 3, out)  # the summary waits for the window to close (A21)
         age_window(d / "state")
         later = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env).stdout.splitlines()
-        self.assertEqual(len(later), 1, later)
+        # C-F1 (round 2): the 7 dropped events were never recorded, so the new window shows 3 of them
+        # (the 3 recorded ones are deduped) and the summary of the closed window comes last
+        self.assertEqual(len(later), 4, later)
         self.assertIn("7", later[-1])
         self.assertIn("events.jsonl", later[-1])
         self.assertNotIn(PAYLOAD, "\n".join(out))
@@ -287,8 +289,9 @@ class SharedBudget(unittest.TestCase):
         self.assertEqual(out, [], out)  # in-window: the summary waits for the window to close (A21)
         age_window(state)
         out = run_replay(d, path, seen, state).stdout.splitlines()
-        self.assertEqual(len(out), 1, out)
-        self.assertIn("events.jsonl", out[0])
+        # C-F1 (round 2): the 5 dropped events were not recorded: 3 of them show in the new window, then the summary
+        self.assertEqual(len(out), 4, out)
+        self.assertIn("events.jsonl", out[-1])
 
     def test_corrupt_state_counts_as_used_up_and_says_so_once(self):
         d = tmpdir(self)
@@ -434,3 +437,32 @@ class SummaryTiming(unittest.TestCase):
         with mock.patch.object(bus.SharedWakeBudget, "_run", side_effect=AssertionError("locked run")):
             for _ in range(5):
                 self.assertIsNone(fresh.roll())
+
+
+class CriticalNeverDropped(unittest.TestCase):
+    """T-AM-3 criterion 5 (D-AM-7): the wake budget hides alerts, never a critical event; it still counts."""
+
+    def events(self):
+        out = [make_event(sensor="web.sensitive-hit", fingerprint="web.sensitive-hit:p%d" % i) for i in range(3)]
+        out.append(make_event(sensor="auth.ssh.accepted-login", severity="critical", fingerprint="auth:new-source"))
+        return out
+
+    def test_follow_prints_the_critical_event_over_the_limit(self):
+        d = tmpdir(self)
+        state = d / "state"
+        lines = run_follow(d, "events.jsonl", self.events(), state, "--max-per-hour", "2")
+        self.assertEqual(len(lines), 3, lines)
+        self.assertTrue(any("CRITICAL" in ln for ln in lines), lines)
+        self.assertEqual(json.loads((state / "wake-budget.json").read_text())["suppressed"], 1)
+
+    def test_replay_prints_the_critical_event_over_the_limit(self):
+        d = tmpdir(self)
+        path = d / "events.jsonl"
+        for e in self.events():
+            bus.emit(e, path=path)
+        seen = d / "seen"
+        seen.write_text("")
+        r = run_replay(d, path, seen, d / "state", limit="2")
+        self.assertEqual(len(r.stdout.splitlines()), 3, r.stdout)
+        self.assertIn("CRITICAL", r.stdout)
+        self.assertEqual(json.loads((d / "state" / "wake-budget.json").read_text())["suppressed"], 1)

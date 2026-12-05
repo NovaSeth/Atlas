@@ -3,6 +3,7 @@
 
     bus.py emit --json '<event>'                      exit 0 ok, 2 invalid
     bus.py follow --min-severity alert --dedup-seconds 3600 [--from-end] [--redact-untrusted] [--max-per-hour N]
+                  [--seen-file F] [--mark-file F]
     bus.py replay <bus-file> <offset> <inode> <seen-file> [--redact-untrusted]
 
 Every path is overridable by env (tests never touch production):
@@ -12,6 +13,7 @@ Every path is overridable by env (tests never touch production):
 import argparse
 import fcntl
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -112,6 +114,9 @@ def sanitize_fp(text):
     return text
 
 
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def validate(ev):
     """Return a list of problems (empty = valid)."""
     if not isinstance(ev, dict):
@@ -127,6 +132,8 @@ def validate(ev):
     fp = ev.get("fingerprint")
     if isinstance(fp, str) and any(p.search(fp) for p in _TS_PATTERNS):
         errs.append("fingerprint contains a timestamp-looking fragment")
+    if isinstance(fp, str) and _CONTROL.search(fp):  # a trusted sensor's fingerprint is a seen-file key (one line)
+        errs.append("fingerprint contains a control character")
     if "evidence" in ev and not isinstance(ev["evidence"], dict):
         errs.append("evidence must be an object")
     # The optional sentence for the human is `message`. Its old name `message_pl` is still accepted
@@ -189,16 +196,21 @@ class _Reader:
 
     def __init__(self, f):
         self.f, self.buf = f, b""
+        self.pos = f.tell()  # file offset of the first byte of buf: everything before it was handed out
+        self.ino = os.fstat(f.fileno()).st_ino
+        self.ends = []  # after lines(): the offset just past each returned line
 
     def lines(self):
         chunk = self.f.read()
         if chunk:
             self.buf += chunk
-        out = []
+        out, self.ends = [], []
         while b"\n" in self.buf:
             raw, self.buf = self.buf.split(b"\n", 1)
+            self.pos += len(raw) + 1
             if raw.strip():
                 out.append(raw.decode("utf-8", "replace"))
+                self.ends.append(self.pos)
         return out
 
 
@@ -241,8 +253,43 @@ def _drain_rotated(rd, path, mine):
                     yield ev
 
 
-def follow_events(from_end=False, stop=lambda: False, poll=FOLLOW_POLL, path=None, on_ready=None, on_idle=None):
+def _handled_events(rd, on_pos):
+    """The new lines of reader `rd` as events; `on_pos(end offset, inode)` runs once the consumer is done with one."""
+    for line, end in zip(rd.lines(), rd.ends, strict=True):
+        ev = _parse(line)
+        if ev:
+            yield ev
+        if on_pos:
+            on_pos(end, rd.ino)
+
+
+def _wait_for_file(path, stop, poll, on_idle):
+    """Wait for the bus file to appear; everything in a file created after we started is new (read from 0)."""
+    while not stop():
+        if on_idle:
+            on_idle()
+        time.sleep(poll)
+        f = _open(path)
+        if f is not None:
+            return f
+    return None
+
+
+def follow_events(
+    from_end=False,
+    stop=lambda: False,
+    poll=FOLLOW_POLL,
+    path=None,
+    on_ready=None,
+    on_idle=None,
+    on_pos=None,
+    start=None,
+):
     """Yield parsed events as they are appended, tail -F style across rotation.
+
+    `start`: byte offset to begin at instead of the end (the caller checked it fits this file). `on_pos(offset,
+    inode)` is called after the consumer is done with each line of the live file (not during a rotation drain), so
+    a saved position never runs ahead of what was handled.
 
     Rotation is a rename, so we keep reading the old inode to EOF, then read every rotated
     generation that is newer than ours (a second rotation may happen while we lag), then
@@ -250,25 +297,18 @@ def follow_events(from_end=False, stop=lambda: False, poll=FOLLOW_POLL, path=Non
     """
     path = Path(path) if path else bus_path()
     f = _open(path)
-    if f is not None and from_end:
-        f.seek(0, os.SEEK_END)
+    if f is not None and (start is not None or from_end):
+        f.seek(start if start is not None else 0, os.SEEK_SET if start is not None else os.SEEK_END)
     if on_ready:
         on_ready()  # positioned: events appended from now on will be seen
-    while f is None and not stop():
-        if on_idle:
-            on_idle()
-        time.sleep(poll)
-        f = _open(path)  # created after we started: everything in it is new, read from 0
+    f = f or _wait_for_file(path, stop, poll, on_idle)
     if f is None:
         return
     rd = _Reader(f)
     while not stop():
         if on_idle:
             on_idle()  # once per poll, also when nothing arrives
-        for line in rd.lines():
-            ev = _parse(line)
-            if ev:
-                yield ev
+        yield from _handled_events(rd, on_pos)
         try:
             cur = os.stat(path)
         except FileNotFoundError:
@@ -280,7 +320,7 @@ def follow_events(from_end=False, stop=lambda: False, poll=FOLLOW_POLL, path=Non
             continue
         if cur is not None and cur.st_size < rd.f.tell():  # truncated in place
             rd.f.seek(0)
-            rd.buf = b""
+            rd.buf, rd.pos = b"", 0
             continue
         time.sleep(poll)
     rd.f.close()
@@ -369,13 +409,15 @@ class WakeLimiter:
             self.summary_sent = False
         return now
 
-    def admit(self, sensor):
+    def admit(self, sensor, critical=False):
         now = self._close_if_over()
         if self.start is None:
             self.start = now
         if self.admitted < self.max:
             self.admitted += 1
             return True
+        if critical:
+            return True  # D-AM-7: the budget never hides a critical event; it is not a suppressed one either
         if not self.suppressed:
             self.first = sensor
         self.suppressed += 1
@@ -595,8 +637,8 @@ class SharedWakeBudget:
         except (OSError, ValueError, TypeError, IndexError, OverflowError):
             self.deadline = 0
 
-    def admit(self, sensor):
-        return self._run(lambda lim: lim.admit(sensor))
+    def admit(self, sensor, critical=False):
+        return self._run(lambda lim: lim.admit(sensor, critical))
 
     def roll(self):
         """The closed-window summary (count, first sensor) when one is due, else None; each window's summary
@@ -614,15 +656,217 @@ class SharedWakeBudget:
         return self.roll() is not None
 
 
+def _nofollow_append(path):
+    """Text file opened for append that is never a symlink (ELOOP = OSError): a state file path must not lead elsewhere."""
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "a")
+
+
+def _write_mark(mark_file, text):
+    """Write the mark through a fresh O_EXCL temp file and rename it over the mark (a symlink there is replaced,
+    never written through; a planted temp name is removed first)."""
+    tmp = "%s.tmp" % mark_file
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    if os.path.islink(mark_file):
+        os.unlink(tmp)
+        raise OSError("mark file is a symlink")
+    os.replace(tmp, mark_file)
+
+
+def _first_line_gen(path):
+    """Generation id of a bus file: 16 hex chars of the sha256 of its first complete line; '' when there is none."""
+    try:
+        with open(path, "rb") as f:
+            line = f.readline(65536)
+    except OSError:
+        return ""
+    if not line.endswith(b"\n"):
+        return ""
+    return hashlib.sha256(line).hexdigest()[:16]
+
+
+def _parse_mark(text):
+    """(offset, inode, size, gen) from a mark's text, or None when damaged. Older marks have 2 or 3 fields
+    (size defaults to the offset, gen to '': no first-line check)."""
+    f = text.split()
+    if len(f) not in (2, 3, 4):
+        return None
+    try:
+        n = [int(x) for x in f[:3]]
+    except ValueError:
+        return None
+    gen = f[3] if len(f) == 4 else ""
+    if min(n) < 0 or (gen and not re.fullmatch(r"[0-9a-f]{16}", gen)):
+        return None
+    return (n[0], n[1], n[2] if len(f) >= 3 else n[0], gen)
+
+
+class _SensorState:
+    """The follower's files for the `--once` sensor (D-AM-7): `--seen-file` ("<epoch> <display key>" lines) and
+    `--mark-file` ("<offset> <inode> <size>" of the bus position handled; 2 fields from an older mark are read). A write that fails is said once on stdout and
+    the run goes on in memory (D-KR-30)."""
+
+    def __init__(self, seen_file, mark_file):
+        self.seen_file, self.mark_file = seen_file, mark_file
+        self.failed = False
+        self.pending = None  # (offset, inode) not yet saved
+        self.saved_at = 0.0
+        self.bus = None  # the live bus file, for the size recorded in the mark
+
+    def _fail(self, e):
+        if not self.failed:
+            self.failed = True
+            print("ATLAS SENSOR: sensor state not saved (%s)" % type(e).__name__, flush=True)
+
+    def load_keys(self, ttl):
+        """display key -> wall time, for the entries younger than `ttl` seconds."""
+        keys, now = {}, time.time()
+        try:
+            lines = open(self.seen_file).read().splitlines() if self.seen_file else []
+        except FileNotFoundError:
+            return keys
+        except OSError as e:
+            self._fail(e)
+            return keys
+        for ln in lines:
+            t, _, key = ln.partition(" ")
+            try:
+                if key and now - float(t) < ttl:
+                    keys[key] = float(t)
+            except ValueError:
+                continue
+        return keys
+
+    def record(self, key, now):
+        """Written BEFORE the line is printed: a kill in between must not lose the record."""
+        if not self.seen_file:
+            return
+        try:
+            with _nofollow_append(self.seen_file) as s:
+                s.write("%d %s\n" % (now, key))
+        except OSError as e:
+            self._fail(e)
+
+    def _read_mark(self):
+        """(offset, inode, size, gen) from the mark file, or None when there is none or it is damaged."""
+        try:
+            return _parse_mark(open(self.mark_file).read())
+        except OSError:
+            return None
+
+    def start_offset(self, path):
+        """Where the follower starts in the live file `path`: the marked offset when the mark names this file (so
+        events between the sensor's replay and this start are read, not skipped; the seen file absorbs the overlap);
+        0 when the mark names another file (a rotation: the live file is new, all of it is unread, S-F3: also a
+        same-inode file that is smaller than the mark saw); None when there is no usable mark or no live file."""
+        mark = self._read_mark()
+        if mark is None:
+            return None
+        off, ino, size, gen = mark
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        if st.st_ino != ino or st.st_size < max(off, size):
+            return 0
+        return 0 if gen and _first_line_gen(path) != gen else off
+
+    def backlog(self, path):
+        """[(file, offset)] of the rotated generations holding bus lines the mark has not seen (the marked
+        generation from its offset, then every newer one), for a live file that is not the marked one."""
+        mark = self._read_mark()
+        if mark is None or self.start_offset(path) != 0:
+            return []
+        return [(f, o) for f, o in _replay_sources(path, mark[0], mark[1])[0] if str(f) != str(path)]
+
+    def advance(self, offset, inode):
+        self.pending = (offset, inode)
+        if time.monotonic() - self.saved_at >= 1.0:  # at most once a second; idle polls save the rest
+            self.flush()
+
+    def flush(self):
+        if not self.pending or not self.mark_file:
+            return
+        off, ino = self.pending
+        self.pending, self.saved_at = None, time.monotonic()
+        size, gen = off, ""
+        try:
+            st = os.stat(self.bus) if self.bus else None
+            if st is not None and st.st_ino == ino:
+                size, gen = max(off, st.st_size), _first_line_gen(self.bus)
+            _write_mark(self.mark_file, ("%d %d %d %s" % (off, ino, size, gen)).strip() + "\n")
+        except OSError as e:
+            self._fail(e)
+
+
+class _Dedup:
+    """One display key at most once per `ttl` seconds. Without a state it is the Monitor form's in-process
+    fingerprint dedup on the monotonic clock; with one, the keys are the replay's display keys on the wall clock,
+    preloaded from and recorded in the seen file, so a re-armed follower does not repeat what a run handled."""
+
+    def __init__(self, ttl, redact, state=None):
+        self.ttl, self.redact, self.state = ttl, redact, state
+        self.last = state.load_keys(ttl) if state else {}  # key -> time last printed
+
+    def _key(self, ev):
+        return display_key(ev, self.redact) if self.state else ev["fingerprint"]
+
+    def is_dup(self, ev):
+        """True when the key was recorded less than `ttl` ago. Records nothing."""
+        now = time.time() if self.state else time.monotonic()
+        key = self._key(ev)
+        return key in self.last and now - self.last[key] < self.ttl
+
+    def record(self, ev):
+        """Remember the key (the seen file first, when there is one). Called for an event about to be printed."""
+        now = time.time() if self.state else time.monotonic()
+        key = self._key(ev)
+        self.last[key] = now
+        if self.state:
+            self.state.record(key, now)
+        if len(self.last) > 5000:  # bounded memory: drop expired entries
+            self.last = {k: v for k, v in self.last.items() if now - v < self.ttl}
+
+    def fresh(self, ev):
+        """is_dup + record in one step (no budget between the two)."""
+        if self.is_dup(ev):
+            return False
+        self.record(ev)
+        return True
+
+
+def _backlog_events(sources):
+    """Parsed events of the rotated generations the follower's mark had not seen (see _SensorState.backlog)."""
+    for fpath, off in sources:
+        for ln in _complete_lines(fpath, off):
+            ev = _parse(ln)
+            if ev:
+                yield ev
+
+
 def cmd_follow(args):
     floor = SEVERITIES.index(args.min_severity)
-    last = {}  # fingerprint -> monotonic time last printed; a NEW fingerprint is never suppressed
     limit = wake_max_per_hour() if args.max_per_hour is None else args.max_per_hour
     limiter = SharedWakeBudget(limit, wake_state_dir(bus_path())) if limit > 0 else None
+    state = _SensorState(args.seen_file, args.mark_file) if args.seen_file or args.mark_file else None
+    dedup = _Dedup(args.dedup_seconds, args.redact_untrusted, state)
+    start, backlog = None, []
+    if state:
+        state.bus = bus_path()
+    if state and args.mark_file and args.from_end:
+        start, backlog = state.start_offset(state.bus), state.backlog(state.bus)
 
     def on_idle():
         rolled = limiter.roll() if limiter else None
         problem = limiter.take_problem() if limiter else ""
+        if state:
+            state.flush()
         if problem:
             print(
                 "%s ALERT sentinel.wake-limit: %s; no events shown this hour (limit %d/h), see events.jsonl "
@@ -636,19 +880,15 @@ def cmd_follow(args):
                 flush=True,
             )
 
-    for ev in follow_events(from_end=args.from_end, on_idle=on_idle):
-        if validate(ev) or SEVERITIES.index(ev["severity"]) < floor:
+    pos = state.advance if state and args.mark_file else None
+    live = follow_events(from_end=args.from_end, on_idle=on_idle, on_pos=pos, start=start)
+    for ev in itertools.chain(_backlog_events(backlog), live):
+        if validate(ev) or SEVERITIES.index(ev["severity"]) < floor or dedup.is_dup(ev):
             continue
-        now = time.monotonic()
-        fp = ev["fingerprint"]
-        if fp in last and now - last[fp] < args.dedup_seconds:
-            continue
-        last[fp] = now
-        if len(last) > 5000:  # bounded memory: drop expired entries
-            last = {k: v for k, v in last.items() if now - v < args.dedup_seconds}
-        if limiter and not limiter.admit(ev["sensor"]):
+        if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
             on_idle()  # a state problem found by this admit is said at once
-            continue
+            continue  # not recorded: a later event of the same key may still be shown
+        dedup.record(ev)  # BEFORE the line is printed (D-AM-7)
         on_idle()
         print(format_line(ev, args.redact_untrusted), flush=True)
     return 0
@@ -687,41 +927,82 @@ def _replay_summary(limiter, limit, state_failure):
     return state_failure
 
 
+ROTATED_PAST_MARK = "ATLAS SENSOR: bus rotated past the mark; events before the rotation were not replayed"
+
+
+def _replay_sources(path, off, ino):
+    """([(file, start offset)], past): the files to replay, oldest first. The mark names an inode: the generation
+    (live file, `.1`, `.2`, ...) that still has it is read from the offset, then every newer generation, then the
+    live file (D-AM-7: the same chain `_drain_rotated` follows). `past` is True when no generation has that inode:
+    the live file is read from 0 and the events written before the rotation are gone. Inode 0 = the bus did not
+    exist when the mark was taken: the live file is simply new."""
+    path = Path(path)
+    gens = [path] + [Path("%s.%d" % (path, i)) for i in range(1, KEEP + 1)]
+    inos = []
+    for g in gens:
+        try:
+            inos.append(os.stat(g).st_ino)
+        except OSError:
+            inos.append(None)
+    if ino and ino in inos:
+        k = inos.index(ino)
+        start = off
+        if k == 0 and os.stat(path).st_size < off:
+            start = 0  # truncated in place
+        return [(gens[k], start)] + [(gens[j], 0) for j in range(k - 1, -1, -1) if inos[j] is not None], False
+    if inos[0] is None:
+        return [], False
+    return [(path, 0)], bool(ino)
+
+
+def _complete_lines(path, off):
+    """The whole lines of `path` from byte `off` on (a partial tail is left for the next run)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            data = f.read()
+    except OSError:
+        return []
+    return data[: data.rfind(b"\n") + 1].decode("utf-8", "replace").splitlines()
+
+
+def _replay_event(ev, args, done, limiter):
+    """One replayed event through the follower's filter; returns the failure class of the seen file ('' = ok)."""
+    key = display_key(ev, args.redact_untrusted)
+    now = time.time()
+    if now - done.get(key, 0) < 3600:
+        return ""
+    if limiter and not limiter.admit(ev["sensor"], ev["severity"] == "critical"):
+        return ""  # not recorded: a later event of the same key may still be shown
+    done[key] = now
+    failure = ""
+    try:
+        with _nofollow_append(args.seen_file) as s:
+            s.write("%d %s\n" % (now, key))
+    except OSError as e:
+        failure = type(e).__name__
+    print(format_line(ev, args.redact_untrusted), flush=True)  # the key is recorded BEFORE the print
+    return failure
+
+
 def cmd_replay(args):
     """Print the bus lines appended since byte offset `offset` (inode `inode` of the file when the follower
-    started; another inode or a shorter file = rotation: from the start) through the follower's filter:
-    severity >= alert, one display key at most once an hour (shared with the follower via the seen file)."""
-    path, off = args.bus_file, args.offset
-    try:
-        st = os.stat(path)
-    except OSError:
+    started) through the follower's filter: severity >= alert, one display key at most once an hour (shared with
+    the follower via the seen file). A rotation since then is followed through the generations."""
+    sources, past = _replay_sources(args.bus_file, args.offset, args.inode)
+    if not sources:
         return 0
-    if st.st_ino != args.inode or st.st_size < off:
-        off = 0
-    now = time.time()
+    if past:
+        print(ROTATED_PAST_MARK, flush=True)
     done, state_failure = _replay_seen(args.seen_file)
-    with open(path, "rb") as f:
-        f.seek(off)
-        data = f.read()
-    data = data[: data.rfind(b"\n") + 1]
     limit = wake_max_per_hour()
-    limiter = SharedWakeBudget(limit, wake_state_dir(path)) if limit > 0 else None
-    for ln in data.decode("utf-8", "replace").splitlines():
-        ev = _parse(ln)
-        if not ev or validate(ev) or ev["severity"] not in ("alert", "critical"):
-            continue
-        key = display_key(ev, args.redact_untrusted)
-        if now - done.get(key, 0) < 3600:
-            continue
-        done[key] = now
-        try:
-            with open(args.seen_file, "a") as s:
-                s.write("%d %s\n" % (now, key))
-        except OSError as e:
-            state_failure = state_failure or type(e).__name__
-        if limiter and not limiter.admit(ev["sensor"]):
-            continue
-        print(format_line(ev, args.redact_untrusted), flush=True)
+    limiter = SharedWakeBudget(limit, wake_state_dir(args.bus_file)) if limit > 0 else None
+    for fpath, start in sources:
+        for ln in _complete_lines(fpath, start):
+            ev = _parse(ln)
+            if not ev or validate(ev) or ev["severity"] not in ("alert", "critical"):
+                continue
+            state_failure = _replay_event(ev, args, done, limiter) or state_failure
     state_failure = _replay_summary(limiter, limit, state_failure)
     return 1 if state_failure else 0
 
@@ -747,6 +1028,8 @@ def main(argv=None):
     f.add_argument("--from-end", action="store_true")
     f.add_argument("--redact-untrusted", action="store_true")
     f.add_argument("--max-per-hour", type=int, default=None)  # default wake_max_per_hour(); 0 = no limit
+    f.add_argument("--seen-file", default=None)  # D-AM-7: dedup across runs, key recorded before the print
+    f.add_argument("--mark-file", default=None)  # D-AM-7: "<offset> <inode>" of the bus position handled
     r = sub.add_parser("replay")
     r.add_argument("bus_file")
     r.add_argument("offset", type=int)

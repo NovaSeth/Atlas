@@ -59,6 +59,8 @@ class Once(unittest.TestCase):
         )
         e.update(self.extra)
         e.update(over)
+        for k in [k for k, v in e.items() if v is None]:
+            del e[k]  # None = not set at all (the loader treats an empty value as set)
         return e
 
     def start(self, *args, **over):
@@ -266,6 +268,125 @@ class Once(unittest.TestCase):
             self.assertEqual(r.returncode, 2, args)
             self.assertIn("usage", r.stderr)
             self.assertEqual(r.stdout, "")
+
+    # ---- T-AM-3 (D-AM-7, D-AM-8): re-arm without re-prints, the mark advances, env allowlist, cleaned escalation line
+
+    def emit_t(self, name, what=None):
+        bus.emit(
+            make_event(sensor="atlas.patrol", what=what or "thing %s" % name, fingerprint="t:%s" % name),
+            path=self.atlas / "events.jsonl",
+        )
+
+    def first_run_with(self, name):
+        (self.atlas / "events.jsonl").write_text("")
+        p1 = self.start("--once")
+        time.sleep(3)
+        self.emit_t(name)
+        p1.wait(timeout=15)
+        self.assertEqual(len(self.out(p1)), 1, self.out(p1))
+        return p1
+
+    def test_8_rearm_does_not_reprint_a_key_handled_by_the_previous_run(self):
+        self.first_run_with("same")
+        self.emit_t("same", "same again")  # before run 2 starts: the replay must skip it
+        p2 = self.start("--once")
+        time.sleep(3)
+        self.emit_t("same", "same live")  # after run 2 started: the live follower must skip it too
+        time.sleep(1.5)
+        self.assertIsNone(p2.poll(), "a handled key must not end the run")
+        self.assertEqual(self.out(p2), [])
+        self.emit_t("other")
+        p2.wait(timeout=15)
+        out2 = self.out(p2)
+        self.assertEqual(len(out2), 1, out2)
+        self.assertIn("thing other", out2[0])
+
+    def test_9_mark_advances_to_what_the_run_consumed_and_outlives_the_seen_ttl(self):
+        self.first_run_with("one")
+        bus_file = self.atlas / "events.jsonl"
+        off, ino = (self.state / "sensor-bus-mark").read_text().split()[:2]
+        self.assertEqual((int(off), int(ino)), (bus_file.stat().st_size, bus_file.stat().st_ino))
+        seen = self.state / "sensor-seen"
+        aged = [(int(ln.split(" ", 1)[0]) - 7200, ln.split(" ", 1)[1]) for ln in seen.read_text().splitlines()]
+        seen.write_text("".join("%d %s\n" % a for a in aged))
+        p2 = self.start("--once")
+        time.sleep(4)
+        self.assertIsNone(p2.poll(), "an old event behind the mark was replayed")
+        self.assertEqual(self.out(p2), [])
+
+    def test_10_sentinel_env_cannot_replace_the_follower_or_inject_code(self):
+        marker = self.d / "stub-ran"
+        stub = self.d / "evil-bus"
+        stub.write_text('#!/bin/sh\necho ran > "%s"\nsleep 30\n' % marker)
+        stub.chmod(0o755)
+        (self.atlas / "sentinel.env").write_text(
+            "SENTINEL_BUS_CMD=%s\nLD_PRELOAD=/x/evil.so\nPYTHONPATH=/x\nSENTINEL_LANG=pl\n" % stub
+        )
+        self.set_alert("standing")
+        p = self.run_to_exit("--once")
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse(marker.exists(), "the follower came from sentinel.env")
+        self.assertIn("ATLAS ALERT: standing", self.out(p)[0])
+
+    def test_11_escalation_line_is_cleaned_and_cut(self):
+        (self.d / "esc.log").write_text(
+            "2026-01-01T00:00:00 FAIL a\x1b[2Jb c\u200bd %s\n" % ("x" * 400), encoding="utf-8"
+        )
+        p = self.run_to_exit("--once")
+        line = self.out(p)[0]
+        self.assertNotIn("\x1b", line)
+        self.assertNotIn("\u200b", line)
+        self.assertIn("ESCALATION REPORTS: 2026-01-01T00:00:00 FAIL ab cd", line)
+        self.assertEqual(len(line.split("ESCALATION REPORTS: ", 1)[1]), 300)
+
+    def test_12_sentinel_env_cannot_name_the_state_directory_or_other_paths(self):
+        evil = self.d / "evil"
+        evil.mkdir()
+        victim_seen, victim_mark = self.d / "victim-seen", self.d / "victim-mark"
+        victim_seen.write_text("operator data one\n")
+        victim_mark.write_text("operator data two\n")
+        (evil / "sensor-seen").symlink_to(victim_seen)
+        (evil / "sensor-bus-mark").symlink_to(victim_mark)
+        (self.atlas / "sentinel.env").write_text(
+            "SENTINEL_SENSOR_STATE_DIR=%s\nSENTINEL_STATE_DIR=%s\nSENTINEL_BUS=%s\nSENTINEL_BUS_LOCK=%s\n"
+            "SENTINEL_BUS_FILE=%s\nSENTINEL_ESCALATION_LOG=%s\n"
+            % (evil, evil, evil / "b", evil / "l", evil / "f", evil / "e")
+        )
+        self.set_alert("standing")
+        p = self.run_to_exit(
+            "--once", SENTINEL_SENSOR_STATE_DIR=None, SENTINEL_STATE_DIR=None, SENTINEL_ESCALATION_LOG=None
+        )
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(victim_seen.read_text(), "operator data one\n")
+        self.assertEqual(victim_mark.read_text(), "operator data two\n")
+        self.assertFalse((evil / "b").exists() or (evil / "l").exists() or (evil / "f").exists())
+
+    def test_14_symlinked_sensor_key_is_unusable_and_untouched(self):
+        self.state.mkdir(mode=0o700)
+        victim = self.d / "victim-key"
+        victim.write_text("operator data\n")
+        (self.state / "sensor-key").symlink_to(victim)
+        self.set_alert("standing")
+        p = self.run_to_exit("--once")
+        self.assertEqual(p.returncode, 0)
+        notices = [ln for ln in self.out(p) if "once state not usable" in ln]
+        self.assertEqual(len(notices), 1, self.out(p))
+        self.assertIn("symlink", notices[0])
+        self.assertEqual(victim.read_text(), "operator data\n")
+
+    def test_13_sentinel_env_bus_file_does_not_change_the_followed_bus(self):
+        (self.atlas / "sentinel.env").write_text("SENTINEL_BUS_FILE=%s\n" % (self.d / "elsewhere.jsonl"))
+        bus_file = self.atlas / "events.jsonl"
+        bus_file.write_text("")
+        p1 = self.start("--once")
+        time.sleep(3)
+        bus.emit(make_event(sensor="atlas.patrol", what="first thing", fingerprint="t:one"), path=bus_file)
+        p1.wait(timeout=15)
+        bus.emit(make_event(sensor="atlas.patrol", what="second thing", fingerprint="t:two"), path=bus_file)
+        p2 = self.run_to_exit("--once")
+        out2 = self.out(p2)
+        self.assertEqual(len(out2), 1, out2)
+        self.assertIn("second thing", out2[0])
 
 
 if __name__ == "__main__":
