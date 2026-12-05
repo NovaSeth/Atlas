@@ -275,6 +275,24 @@ class State(Base):
         (self.state / "router-sent.json").write_text('{"a": %s, "b": "x", "c": 5}' % big)
         self.assertEqual(bus_alerts._router_sent(self.state), {"c": 5.0})
 
+    def test_future_router_entries_never_silence_a_critical(self):  # fix r2 F1
+        now = time.time()
+        crit = {
+            "sensor": "x.crit",
+            "severity": "critical",
+            "fingerprint": "x.crit:fp",
+            "what": "w",
+            "ts": "2026-01-01T00:00:00Z",
+        }
+        for name, value in (("huge", 1e300), ("future", now + 10**7), ("string", "9"), ("list", [1])):
+            (self.state / "router-sent.json").write_text(json.dumps({"x.crit:fp": value}))
+            told = bus_alerts._router_sent(self.state)
+            due = bus_alerts.select_due([crit], now, "absent", 0, None, told, {})
+            self.assertEqual(len(due), 1, name)
+        (self.state / "router-sent.json").write_text(json.dumps({"x.crit:fp": now - 60}))
+        told = bus_alerts._router_sent(self.state)
+        self.assertEqual(bus_alerts.select_due([crit], now, "absent", 0, None, told, {}), [])
+
     def test_state_file_mode_and_no_temp_left(self):
         self.add()
         self.send()
