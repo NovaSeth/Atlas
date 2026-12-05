@@ -11,7 +11,8 @@ EnvironmentFile=@ATLAS_STATE@/sentinel.env
 ExecStart=@ATLAS_CODE@/sentinel/escalation.sh
 # D-AM-1: exit 1 = problem reported, not a crash; exit 2 (no recipient, unsafe state) and signals stay failures
 SuccessExitStatus=1
-TimeoutStartSec=120
+# D-AM-20: 4 alarms x (30+20) s + 4 probes x 10 s, or RUN_BUDGET 240 s, plus 60 s margin; below the 10-minute timer
+TimeoutStartSec=300
 MemoryMax=128M
 Nice=10
 # Measured 2026-10-29: setuid MTAs need privilege elevation and a writable spool.

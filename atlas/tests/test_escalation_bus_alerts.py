@@ -107,7 +107,7 @@ class OrderAndBudget(Base):
         (self.bin / "date").write_text(
             "#!/bin/bash\n"
             'if [ "$*" = "+%%s" ]; then\n'
-            '  n=$(cat %s 2>/dev/null || echo 0); echo $((n + 1)) > %s\n'
+            "  n=$(cat %s 2>/dev/null || echo 0); echo $((n + 1)) > %s\n"
             '  if [ "$n" -ge 1 ]; then echo $(( $(/bin/date +%%s) + 1000 * n )); exit 0; fi\n'
             "fi\n"
             'exec /bin/date "$@"\n' % (counter, counter)

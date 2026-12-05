@@ -4,7 +4,7 @@
 Stdlib only, no LLM. The stream runs without privileges for a setuid MTA, so a notice it cannot send is
 written to <runtime>/outbox/ and delivered by the next escalation run (`notify.py drain`).
 
-    notify.py drain      deliver queued notices; prints "outbox: sent=N failed=M dropped=K" only when non-zero
+    notify.py drain [max_seconds]   deliver queued notices (time bound 1-60 s, default 60); prints "outbox: sent=N failed=M dropped=K" only when non-zero
     notify.py mail <kind> <subject>   mail the body from stdin to $SENTINEL_EMAIL (same look as every Atlas mail);
                                       exit 0 sent, 1 failed, 2 usage
 
@@ -158,11 +158,12 @@ def _queue(subject, body, kind):
         os.close(lock)
 
 
-def send_or_queue(subject, body, kind):
-    """'sent' when a channel accepted the notice, 'queued' when it waits in the outbox, 'lost' when neither."""
+def send_or_queue(subject, body, kind, timeout=NOTIFY_TIMEOUT):
+    """'sent' when a channel accepted the notice, 'queued' when it waits in the outbox, 'lost' when neither.
+    `timeout` bounds the one delivery attempt (seconds); the outbox write is local and not bounded by it."""
     global _kind_hint
     _kind_hint = kind
-    if send(subject, body):
+    if send(subject, body, timeout=timeout):
         return "sent"
     try:
         _queue(subject, body, kind)
@@ -255,6 +256,18 @@ def _drain(max_seconds):
     return result, ""
 
 
+def _drain_seconds(argv):
+    """`drain [max_seconds]`: an integer 1..60 (default 60), or None for anything else. D-AM-20: the escalation
+    run budget passes the time it has left."""
+    if argv[:1] != ["drain"] or len(argv) > 2:
+        return None
+    if len(argv) == 1:
+        return 60.0
+    if not (argv[1].isascii() and argv[1].isdigit() and 1 <= int(argv[1]) <= 60):
+        return None
+    return float(int(argv[1]))
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv == ["ping"]:
@@ -269,10 +282,11 @@ def main(argv=None):
             return 0 if _send_mail(argv[2], body, to, NOTIFY_TIMEOUT, dict(os.environ), argv[1]) else 1
         except (OSError, ValueError, subprocess.SubprocessError):
             return 1
-    if argv[:1] != ["drain"]:
-        print("usage: notify.py drain|ping|mail <kind> <subject>", file=sys.stderr)
+    seconds = _drain_seconds(argv)
+    if seconds is None:
+        print("usage: notify.py drain [max_seconds 1-60]|ping|mail <kind> <subject>", file=sys.stderr)
         return 2
-    r, error = _drain(60.0)
+    r, error = _drain(seconds)
     if error:
         print("outbox: unusable (%s)" % error)
         return 1

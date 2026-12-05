@@ -62,9 +62,28 @@ QUIET_BETWEEN_MAILS=6    # hours, per kind - so that a failure does not turn int
 
 now=$(date +%s)
 
+# D-AM-20: every external call has a named cap; the unit allows 300 s (see the unit file for the arithmetic).
+# Alarms are sent first and never skipped; the retry-safe steps (ack notice, outbox drain, digest, ping) share
+# RUN_BUDGET seconds after the start and are skipped, then retried by the next run, when it is spent.
+MAIL_TIMEOUT=30      # one mail submit
+NOTIFY_TIMEOUT=20    # one notify command
+PROBE_TIMEOUT=10     # systemctl, screen
+PING_TIMEOUT=20      # the optional external heartbeat
+DRAIN_TIMEOUT=60     # the outbox drain (its own deadline inside)
+DIGEST_TIMEOUT=60    # the daily digest
+RUN_BUDGET=240       # seconds after the start for the retry-safe steps
+STEP_MIN=10          # a step with less time left than this is skipped
+
+# Prints min(cap, seconds left in the run budget), or nothing when less than STEP_MIN is left.
+step_timeout() {   # $1=cap
+    local left=$(( now + RUN_BUDGET - $(date +%s) ))
+    [ "$left" -ge "$STEP_MIN" ] || return 0
+    [ "$left" -lt "$1" ] && echo "$left" || echo "$1"
+}
+
 # Every Atlas mail goes through one path (multipart text + HTML): notify.py mail <kind> <subject>, body on stdin.
-send_mail() {   # $1=kind  $2=subject  $3=body
-    printf '%s\n' "$3" | SENTINEL_EMAIL="$HUMAN" timeout 70 python3 "$SDIR/notify.py" mail "$1" "$2"
+send_mail() {   # $1=kind  $2=subject  $3=body  $4=timeout in seconds (default MAIL_TIMEOUT)
+    printf '%s\n' "$3" | SENTINEL_EMAIL="$HUMAN" timeout "${4:-$MAIL_TIMEOUT}" python3 "$SDIR/notify.py" mail "$1" "$2"
 }
 
 # An unsafe runtime directory: no marker or log may be written there. One mail per 6 h (marker in the
@@ -80,7 +99,7 @@ if [ -n "$UNSAFE_REASON" ]; then
         if [ -n "$HUMAN" ] && send_mail unsafe-state "$u_subject" "$u_body"; then u_sent=1; fi
         if [ -n "$NOTIFY_CMD" ]; then
             read -r -a u_cmd <<< "$NOTIFY_CMD"
-            SENTINEL_EMAIL="$HUMAN" timeout 45 "${u_cmd[@]}" "$u_subject" "$u_body" >/dev/null 2>&1 && u_sent=1
+            SENTINEL_EMAIL="$HUMAN" timeout "$NOTIFY_TIMEOUT" "${u_cmd[@]}" "$u_subject" "$u_body" >/dev/null 2>&1 && u_sent=1
         fi
         [ "$u_sent" -eq 1 ] && touch "$unsafe_marker"
     fi
@@ -98,7 +117,11 @@ shout() {   # $1=kind  $2=subject  $3=body
         return 0
     fi
     if [ -n "$HUMAN" ]; then
-        send_mail "$1" "$2" "$3" && sent=1 && heartbeat "MAIL SENT: $1"
+        if send_mail "$1" "$2" "$3"; then
+            sent=1; heartbeat "MAIL SENT: $1"
+        else
+            heartbeat "MAIL FAILED: $1"
+        fi
     fi
     # The optional extra channel supplements mail, it never replaces it:
     #  - `timeout` and no `set -e`: a failing extra channel must NEVER bring escalation down;
@@ -107,7 +130,7 @@ shout() {   # $1=kind  $2=subject  $3=body
     if [ -n "$NOTIFY_CMD" ]; then
         local -a cmd
         read -r -a cmd <<< "$NOTIFY_CMD"
-        if SENTINEL_EMAIL="$HUMAN" timeout 45 "${cmd[@]}" "$2" "$3" >/dev/null 2>&1; then
+        if SENTINEL_EMAIL="$HUMAN" timeout "$NOTIFY_TIMEOUT" "${cmd[@]}" "$2" "$3" >/dev/null 2>&1; then
             sent=1; heartbeat "NOTIFY: passed on"
         else
             heartbeat "NOTIFY: failed (mail is independent)"
@@ -145,10 +168,10 @@ if [ -z "$RES_UNIT" ] && [ -z "$RES_SCREEN" ]; then
 else
     alive=no
     # A screen session reported as "(Dead ???)" is a corpse, not a resident.
-    if [ -n "$RES_SCREEN" ] && screen -ls 2>/dev/null | grep -E "[0-9]+\.${RES_SCREEN}[[:space:]]" | grep -qiv 'dead'; then
+    if [ -n "$RES_SCREEN" ] && timeout "$PROBE_TIMEOUT" screen -ls 2>/dev/null | grep -E "[0-9]+\.${RES_SCREEN}[[:space:]]" | grep -qiv 'dead'; then
         alive=yes
     fi
-    if [ -n "$RES_UNIT" ] && systemctl is-active --quiet "$RES_UNIT"; then
+    if [ -n "$RES_UNIT" ] && timeout "$PROBE_TIMEOUT" systemctl is-active --quiet "$RES_UNIT"; then
         alive=yes
         unit_up=yes
     fi
@@ -199,7 +222,7 @@ fi
 resident_sensor_state() {
     local cg procs pids pid w base readable=0 i
     local -a argv
-    cg=$(systemctl show -p ControlGroup --value "$RES_UNIT" 2>/dev/null | head -n 1)
+    cg=$(timeout "$PROBE_TIMEOUT" systemctl show -p ControlGroup --value "$RES_UNIT" 2>/dev/null | head -n 1)
     [ -n "$cg" ] || { echo "unmeasurable:no control group for the unit"; return 0; }
     case "$cg" in /*) ;; *) echo "unmeasurable:unexpected control group path"; return 0 ;; esac
     case "$cg/" in */../* | */./*) echo "unmeasurable:unexpected control group path"; return 0 ;; esac
@@ -267,6 +290,7 @@ fi
 # This is the heart of it: an alarm with no recipient. Acknowledge with `atlas.py ack`, which writes the
 # sha256 of the ALERT content into ALERT.acked and tells the human. A bare `touch ALERT.acked` still counts
 # as an acknowledgement (never lock the resident out), but is noticed once per ALERT content.
+ack_due=no
 if [ -f "$ATLAS/ALERT" ]; then
     # Age = time since the alert FIRST appeared in this continuous episode (ALERT.since, written
     # by the patrol when ALERT is created from nothing, removed with ALERT). The mtime of ALERT
@@ -286,24 +310,7 @@ if [ -f "$ATLAS/ALERT" ]; then
         alert_sha=$(tail -n +2 "$ATLAS/ALERT" 2>/dev/null | sha256sum | cut -c1-64)
         acked_sha=$(head -c 64 "$ATLAS/ALERT.acked" 2>/dev/null)
         ack_marker="$STATE/notice-ack-${alert_sha:0:16}"
-        if [ "$acked_sha" != "$alert_sha" ] && [ ! -e "$ack_marker" ]; then
-            ack_sections=$(grep -E '^== .+ ==$' "$ATLAS/ALERT" 2>/dev/null | sed -e 's/^== //' -e 's/ ==$//' \
-                | head -n 20 | paste -sd, - | cut -c1-400)
-            ack_subject=$(t esc.ack_unrecorded_subject)
-            ack_body=$(t esc.ack_unrecorded sha256="$alert_sha" sections="${ack_sections:--}")
-            ack_sent=0
-            if [ -n "$HUMAN" ] && send_mail ack-unrecorded "$ack_subject" "$ack_body"; then ack_sent=1; fi
-            if [ -n "$NOTIFY_CMD" ]; then
-                read -r -a ack_cmd <<< "$NOTIFY_CMD"
-                SENTINEL_EMAIL="$HUMAN" timeout 45 "${ack_cmd[@]}" "$ack_subject" "$ack_body" >/dev/null 2>&1 && ack_sent=1
-            fi
-            if [ "$ack_sent" -eq 1 ]; then
-                touch "$ack_marker"
-                heartbeat "notice: ack-unrecorded"
-            else
-                heartbeat "notice: ack-unrecorded not delivered (retried next run)"
-            fi
-        fi
+        if [ "$acked_sha" != "$alert_sha" ] && [ ! -e "$ack_marker" ]; then ack_due=yes; fi
     fi
 else
     # No ALERT: the per-content notice markers have served their episode.
@@ -328,20 +335,75 @@ else
     fi
 fi
 
-# --- 5. Deliver notices the stream or the router could not send (outbox) ---
-# Escalation runs without NoNewPrivileges, so a setuid MTA works here. The line goes to the log BEFORE the
-# result line (the recipient test reads the last one).
-DRAIN_OUT=$(SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" SENTINEL_EMAIL="$HUMAN" \
-    SENTINEL_NOTIFY_CMD="$NOTIFY_CMD" timeout 70 python3 "$SDIR/notify.py" drain 2>&1)
-DRAIN_RC=$?
-# A failed drain (unusable outbox, timeout, crash) is logged with its diagnostics, never swallowed.
-if [ "$DRAIN_RC" -ne 0 ]; then
-    heartbeat "outbox drain failed (rc=$DRAIN_RC): $(printf '%s' "$DRAIN_OUT" | tr '\n' ' ' | cut -c1-300)"
-elif [ -n "$DRAIN_OUT" ]; then
-    heartbeat "$DRAIN_OUT"
+# --- 5. Alarms ---
+# D-AM-20: alarms go out BEFORE every retry-safe step, so a slow outbox, digest or MTA cannot delay them.
+# A throttle marker lives only while ITS kind is a problem: a marker for a healthy kind is removed,
+# a marker for a kind that is still failing stays (and keeps throttling just that kind).
+for m in "$STATE"/sent-*; do
+    [ -e "$m" ] || continue
+    [ -n "${PTEXT[${m##*/sent-}]+x}" ] || rm -f "$m"
+done
+
+if [ "${#PTEXT[@]}" -gt 0 ]; then
+    hints=""
+    [ -n "$RES_UNIT" ] && hints+=$(t esc.hint_unit unit="$RES_UNIT")
+    [ -n "$RES_SCREEN" ] && hints+=$(t esc.hint_screen screen="$RES_SCREEN")
+    for kind in "${!PTEXT[@]}"; do
+        shout "$kind" "$(t esc.subject kind="$kind")" "$(t esc.body problem="${PTEXT[$kind]}" \
+            host="$(hostname)" uptime="$(uptime -p 2>/dev/null)" \
+            disk="$(df -h / | tail -1 | awk '{print $5}')" ram="$(free -m | awk '/Mem:/{print $7}')" \
+            time="$(date -Is)" state="$ATLAS" hints="$hints")"
+    done
 fi
 
-# --- 6. Daily agent-action digest (UTC); a queued notice counts as handed off ---
+# --- 6. The ack-unrecorded notice (retry-safe: no marker, no notice, retried next run) ---
+send_ack_notice() {
+    local ack_sections ack_subject ack_body ack_sent=0 t_mail t_notify
+    local -a ack_cmd
+    ack_sections=$(grep -E '^== .+ ==$' "$ATLAS/ALERT" 2>/dev/null | sed -e 's/^== //' -e 's/ ==$//' \
+        | head -n 20 | paste -sd, - | cut -c1-400)
+    ack_subject=$(t esc.ack_unrecorded_subject)
+    ack_body=$(t esc.ack_unrecorded sha256="$alert_sha" sections="${ack_sections:--}")
+    if [ -n "$HUMAN" ]; then
+        t_mail=$(step_timeout "$MAIL_TIMEOUT")
+        if [ -n "$t_mail" ] && send_mail ack-unrecorded "$ack_subject" "$ack_body" "$t_mail"; then ack_sent=1; fi
+    fi
+    if [ -n "$NOTIFY_CMD" ]; then
+        t_notify=$(step_timeout "$NOTIFY_TIMEOUT")
+        read -r -a ack_cmd <<< "$NOTIFY_CMD"
+        if [ -n "$t_notify" ] \
+            && SENTINEL_EMAIL="$HUMAN" timeout "$t_notify" "${ack_cmd[@]}" "$ack_subject" "$ack_body" >/dev/null 2>&1; then
+            ack_sent=1
+        fi
+    fi
+    if [ "$ack_sent" -eq 1 ]; then
+        touch "$ack_marker"
+        heartbeat "notice: ack-unrecorded"
+    else
+        heartbeat "notice: ack-unrecorded not delivered (retried next run)"
+    fi
+}
+if [ "$ack_due" = yes ]; then send_ack_notice; fi
+
+# --- 7. Deliver notices the stream or the router could not send (outbox) ---
+# Escalation runs without NoNewPrivileges, so a setuid MTA works here. The line goes to the log BEFORE the
+# result line (the recipient test reads the last one).
+drain_budget=$(step_timeout "$DRAIN_TIMEOUT")
+if [ -z "$drain_budget" ]; then
+    heartbeat "skipped: outbox drain (run budget spent, retried next run)"
+else
+    DRAIN_OUT=$(SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" SENTINEL_EMAIL="$HUMAN" \
+        SENTINEL_NOTIFY_CMD="$NOTIFY_CMD" timeout "$((drain_budget + 5))" python3 "$SDIR/notify.py" drain "$drain_budget" 2>&1)
+    DRAIN_RC=$?
+    # A failed drain (unusable outbox, timeout, crash) is logged with its diagnostics, never swallowed.
+    if [ "$DRAIN_RC" -ne 0 ]; then
+        heartbeat "outbox drain failed (rc=$DRAIN_RC): $(printf '%s' "$DRAIN_OUT" | tr '\n' ' ' | cut -c1-300)"
+    elif [ -n "$DRAIN_OUT" ]; then
+        heartbeat "$DRAIN_OUT"
+    fi
+fi
+
+# --- 8. Daily agent-action digest (UTC); a queued notice counts as handed off ---
 # Validate before arithmetic: Bash otherwise interprets leading zeroes as octal,
 # and arbitrary values as arithmetic expressions (including variable references).
 digest_parse_hour() {
@@ -362,8 +424,11 @@ digest_current_hour=$REPLY
 digest_day=$(date -u +%F)
 digest_marker="$STATE/digest-$digest_day"
 if (( digest_current_hour >= DIGEST_HOUR )) && [ ! -e "$digest_marker" ]; then
-    if SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" SENTINEL_EMAIL="$HUMAN" \
-        SENTINEL_NOTIFY_CMD="$NOTIFY_CMD" timeout 60 python3 "$SDIR/digest.py" send; then
+    digest_budget=$(step_timeout "$DIGEST_TIMEOUT")
+    if [ -z "$digest_budget" ]; then
+        heartbeat "skipped: digest (run budget spent, retried next run)"
+    elif SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" SENTINEL_EMAIL="$HUMAN" \
+        SENTINEL_NOTIFY_CMD="$NOTIFY_CMD" timeout "$digest_budget" python3 "$SDIR/digest.py" send; then
         touch "$digest_marker"
         for marker in "$STATE"/digest-*; do
             [ "$marker" = "$digest_marker" ] || rm -f -- "$marker"
@@ -374,25 +439,6 @@ if (( digest_current_hour >= DIGEST_HOUR )) && [ ! -e "$digest_marker" ]; then
 fi
 
 # --- Result ---
-# A throttle marker lives only while ITS kind is a problem: a marker for a healthy kind is removed,
-# a marker for a kind that is still failing stays (and keeps throttling just that kind).
-for m in "$STATE"/sent-*; do
-    [ -e "$m" ] || continue
-    [ -n "${PTEXT[${m##*/sent-}]+x}" ] || rm -f "$m"
-done
-
-if [ "${#PTEXT[@]}" -gt 0 ]; then
-    hints=""
-    [ -n "$RES_UNIT" ] && hints+=$(t esc.hint_unit unit="$RES_UNIT")
-    [ -n "$RES_SCREEN" ] && hints+=$(t esc.hint_screen screen="$RES_SCREEN")
-    for kind in "${!PTEXT[@]}"; do
-        shout "$kind" "$(t esc.subject kind="$kind")" "$(t esc.body problem="${PTEXT[$kind]}" \
-            host="$(hostname)" uptime="$(uptime -p 2>/dev/null)" \
-            disk="$(df -h / | tail -1 | awk '{print $5}')" ram="$(free -m | awk '/Mem:/{print $7}')" \
-            time="$(date -Is)" state="$ATLAS" hints="$hints")"
-    done
-fi
-
 # No recipient = nobody can be told: that is never "ok", whatever the checks found.
 # A configured notify command is a recipient too (a phone push, a chat webhook); only both empty is UNKNOWN.
 if [ -z "$HUMAN" ] && [ -z "$NOTIFY_CMD" ]; then
@@ -404,13 +450,18 @@ if [ "${#PTEXT[@]}" -gt 0 ]; then
     exit 1
 fi
 
-# Silence on the problems side = health. But we write the heartbeat ALWAYS.
-heartbeat "ok (patrol alive, ${NOTES:-resident alive}, stream alive, no unacknowledged alerts)"
+# SE-9, D-AM-20: the external heartbeat is written BEFORE the ok line: the session sensor reads only the
+# last line of the log and reports every line that does not start with `ok (`.
 if [ -n "${SENTINEL_HEARTBEAT_URL:-}" ]; then
-    if timeout 20 python3 -I "$SDIR/notify.py" ping; then
+    ping_budget=$(step_timeout "$PING_TIMEOUT")
+    if [ -z "$ping_budget" ]; then
+        heartbeat "skipped: external heartbeat (run budget spent, retried next run)"
+    elif timeout "$ping_budget" python3 -I "$SDIR/notify.py" ping; then
         heartbeat "external heartbeat: sent"
     else
         heartbeat "external heartbeat: FAILED"
     fi
 fi
+# Silence on the problems side = health. But we write the heartbeat ALWAYS.
+heartbeat "ok (patrol alive, ${NOTES:-resident alive}, stream alive, no unacknowledged alerts)"
 exit 0
