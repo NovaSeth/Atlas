@@ -152,6 +152,7 @@ RAW_PROGRAM_MARKERS = (
 
 
 def raw_bash_source(cmd):
+    cmd = cmd.replace("\\\n", "")  # D-AM-22: bash joins backslash-newline; the markers see the joined text
     for root in tg_state.config()["extra_untrusted_paths"]:
         if root in cmd:
             return "extra-path"

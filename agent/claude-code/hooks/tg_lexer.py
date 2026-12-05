@@ -98,7 +98,8 @@ def tokenize(s):
                     raise tg_core.ParseError("dquote")
                 d = s[j]
                 if d == "\\" and j + 1 < n and s[j + 1] in '"\\$`\n':
-                    part.append(s[j + 1])
+                    if s[j + 1] != "\n":  # D-AM-22: bash deletes backslash-newline (a line continuation)
+                        part.append(s[j + 1])
                     j += 2
                     continue
                 if d == '"':
@@ -115,6 +116,9 @@ def tokenize(s):
         if c == "\\":
             if i + 1 >= n:
                 raise tg_core.ParseError("escape")
+            if s[i + 1] == "\n":  # D-AM-22: a line continuation joins the text on both sides (the word goes on)
+                i += 2
+                continue
             word = word or Word()
             word.add(s[i + 1], True)
             i += 2
