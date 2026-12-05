@@ -147,11 +147,15 @@ def _mark_source(state, sid, tool, ti, cwd, tuid, source):
                 ]
     if ok and unrecorded:
         # a copy of untrusted data whose destination cannot be remembered would lose its provenance
-        tg_state.log(sid, "PreToolUse", tool, "deny", "artifact-registry-full")
+        tg_state.log(
+            sid,
+            "PreToolUse",
+            tool,
+            "deny",
+            "registry-unreadable" if tg_state.registry_unreadable() else "artifact-registry-full",
+        )
         deny(
-            tg_core.DENY_TEXT.format(
-                source=source + " (copy destination cannot be recorded: registry full)", since=tg_core.now_iso()
-            )
+            tg_core.DENY_TEXT.format(source=source + " (copy destination cannot be recorded)", since=tg_core.now_iso())
         )
         return
     if ok:

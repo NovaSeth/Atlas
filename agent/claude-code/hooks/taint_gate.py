@@ -42,20 +42,16 @@ for _module_name in ("tg_core", "tg_lexer", "tg_state", "tg_classify", "tg_hooks
         _import_error = _module_name
         break
 
+# module-level state of tg_state that the entry must not copy (a copy would go stale): read through __getattr__
+_LIVE_STATE = ("_CONFIG", "_ARTIFACTS", "_ARTIFACTS_FULL", "_ARTIFACTS_BAD", "_LATENT", "_LATENT_FULL", "_LATENT_BAD")
 for _module in sorted(_loaded, key=lambda module: SUBMODULES.index(module.__name__)):
     for _name in vars(_module):
-        if not _name.startswith("__") and _name not in (
-            "_CONFIG",
-            "_ARTIFACTS",
-            "_ARTIFACTS_FULL",
-            "_LATENT",
-            "_LATENT_FULL",
-        ):
+        if not _name.startswith("__") and _name not in _LIVE_STATE:
             globals()[_name] = getattr(_module, _name)
 
 
 def __getattr__(name):
-    if name in ("_CONFIG", "_ARTIFACTS", "_ARTIFACTS_FULL", "_LATENT", "_LATENT_FULL"):
+    if name in _LIVE_STATE:
         return getattr(tg_state, name)
     import tg_provenance
 
