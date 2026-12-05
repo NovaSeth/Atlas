@@ -48,6 +48,16 @@ def deny_state(state):
     deny(tg_core.DENY_TEXT.format(source=src, since=since) + (tg_core.FORMAT_HINT if format_hint_active(state) else ""))
 
 
+def deny_gated(state, tool, ti, sid=None):
+    """D-AM-22: the denial of a gated session; a refused Agent launch names the one reader that may start."""
+    if tool == "Agent":
+        tg_state.log(sid, "PreToolUse", tool, "deny", "reader-only")
+        deny(tg_core.READER_DENY_TEXT)
+        return
+    tg_state.log(sid, "PreToolUse", tool, "deny", "unknown-" + state.unknown if state.unknown else "tainted")
+    deny_state(state)
+
+
 def launch_allowed(tool, ti):
     """Config `subagent_allowlist`: when non-empty, Agent/Task may launch only the listed types (any state)."""
     if tool not in ("Agent", "Task"):
@@ -97,8 +107,7 @@ def pre_tool_use(data):
         return
     allowed = tg_classify.tainted_allows(tool, ti) if state.gated else True
     if not allowed:
-        tg_state.log(sid, "PreToolUse", tool, "deny", "unknown-" + state.unknown if state.unknown else "tainted")
-        deny_state(state)
+        deny_gated(state, tool, ti, sid)
         return
     latent = []
     source = tg_classify.tool_source(tool, ti, cwd, latent)
@@ -250,8 +259,9 @@ def subagent_pre_tool_use(data, tool, ti, cwd):
     tainted = agent_tainted(state, agent_id)
     if tainted is not None:
         if not (tool in tg_core.ALWAYS_READ_ONLY if bad else tg_classify.tainted_allows(tool, ti)):
-            tg_state.log(sid, "PreToolUse", tool, "deny", "subagent-tainted")
-            deny(tg_core.SUBAGENT_DENY_TEXT.format(source=tainted[0], since=tainted[1]))
+            tg_state.log(sid, "PreToolUse", tool, "deny", "reader-only" if tool == "Agent" else "subagent-tainted")
+            reason = tg_core.SUBAGENT_DENY_TEXT.format(source=tainted[0], since=tainted[1])
+            deny(reason + (" " + tg_core.READER_DENY_TEXT if tool == "Agent" else ""))
             return
     if bad:
         return
