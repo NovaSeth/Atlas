@@ -12,8 +12,8 @@ controls the Atlas account can run each allowed line with any argument its rule 
   (escalation markers, stream heartbeat, router and digest state; owner and mode are checked at use). Installs from before this layout kept
   it in `/var/tmp/sentinel`; the installer moves it into `runtime/` on upgrade. `runtime/outbox/` holds notices
   that could not be delivered at once, one file each, until the next escalation run delivers them
-  (`notify.py drain`). Atlas never writes into the code directory, `/etc`, or anything it watches; the code directory holds no instance data (the installer stages it from `git archive HEAD`, tracked files only, and a test guards that a test run leaves no state next to the code).
-- It sends mail (`mail`) and runs `SENTINEL_NOTIFY_CMD` if you configure one.
+  (`notify.py drain`). `runtime/bus-alerts.json` (with `bus-alerts.lock`) remembers which alert-level bus events the escalation already mailed: it is keyed by a digest of the event fingerprint, never by event text, is read strictly (a hostile or unreadable file means a fresh state, never a crash) and is written as a temp file plus rename with mode 0640. Atlas never writes into the code directory, `/etc`, or anything it watches; the code directory holds no instance data (the installer stages it from `git archive HEAD`, tracked files only, and a test guards that a test run leaves no state next to the code).
+- It sends mail (`mail`) and runs `SENTINEL_NOTIFY_CMD` if you configure one. The `bus-alert` notice quotes bus text that came from logs: every line is cleaned (printable characters only, 200 at most), the subject carries only a count, and the footer says the text is data, not instructions. A host without a resident gets these notices too (see *Nobody is home* in the README).
 - **Opt-in heartbeat URL.** When `SENTINEL_HEARTBEAT_URL` is set (empty by default), every clean escalation run makes
   one HTTP GET to that URL (10 s socket timeout, a redirect counts as failure, the URL is never logged). It carries
   no payload, but the receiver learns the host's public IP address and that the escalation timer is alive.
@@ -22,6 +22,8 @@ controls the Atlas account can run each allowed line with any argument its rule 
 - The **installer** is the exception: run as root, it creates the user, the state directory, the systemd units,
   the optional Apache snippet, the sudoers drop-in and (on request) the crontab lines. `uninstall.sh` removes them.
   It installs the code **root-owned from `git archive HEAD`** (never ignored files; uncommitted changes are not installed and a warning names them). The checkout may belong to the agent account, so every git call runs with hooks, fsmonitor and global config off, and as root git runs as the checkout's owner, never as root (a checkout owned by another user needs `runuser` or `setpriv`). State subdirectories and state files are written as the Atlas user; a symlinked or foreign-owned subdirectory is skipped with a warning. `--state` refuses system roots and a non-empty foreign directory without `sentinel.env`; `uninstall.sh --purge` refuses a directory without `sentinel.env`. An in-place install that is not owned by root prints a warning.
+- **The installer fails closed** (0.5.0, D-AM-25). Every step that changes the system goes through one wrapper; the first failure stops the run, prints `install: step <name> failed (exit <n>); changed so far: <list>` on stderr and exits 1 (2 stays for usage errors and refusals before any action). The sudoers drop-in is rendered, staged as `.atlas.new`, validated with `visudo -cf`, then renamed into place: a file that fails validation is never installed and the staged file is removed. `--with-apache` first checks for `a2disconf` and a passing `apache2ctl configtest`; if the test fails after the snippet is enabled, the installer runs `a2disconf` (the compensation is reported in the block) and never reloads Apache. The crontab is read first: only "no crontab for the user" counts as empty, any other failure stops the install before a write, and the new crontab is written from a file, so a failed read can never wipe your lines. `uninstall.sh` follows the same read rule and exits 1 when the crontab could not be handled. A template that renders empty or leaves a `@PLACEHOLDER@` stops the install before any unit is installed.
+
 
 ## Threat model
 
@@ -79,6 +81,20 @@ provider, and an assessment of where the provider processes the data. Atlas does
 with tokens: pseudonymisation is not implemented. Without an agent nothing leaves the host except the notices you
 configured and the opt-in heartbeat GET.
 
+## The taint gate (0.5.0)
+
+The optional gate in `agent/claude-code/hooks/` (README, *Taint gate*) closed these gaps in 0.5.0 (D-AM-22, D-AM-29):
+
+- **Sources.** Mail spools (`/var/mail`, `/var/spool/mail`, `~/Maildir`), mail readers, container logs (`docker`, `podman`, `nerdctl`, `kubectl`, `crictl`, `ctr` `logs`/`attach`, the compose forms, `docker cp` out of a container) taint the session like `/var/log`.
+- **One reader.** While tainted, only the subagent `atlas-resident:log-reader` may be launched. A copy under a bare name (`log-reader`) is denied: its name proves nothing. `TaskStop` is denied (stopping a task is an action); `dpkg-query -W` (read-only options) is allowed.
+- **Inherited taint.** A subagent first seen while its parent is tainted starts tainted; the reader is exempt. The seen-map is capped (200 entries, first in first out) and a missing flag falls back to marking the agent.
+- **Background commands.** A background Bash task is tracked by its task id and its output file; reading the output (`TaskOutput`, `BashOutput`, the file, the task notification) of a task that read untrusted data taints the session. When the harness gives no task id, the next untrusted background launch is refused.
+- **Fail closed registries.** A copy registry (`artifacts.json`, the latent one) that cannot be read, or holds an entry that is not an absolute path string or a `full` that is not a boolean, taints every read and every command that is not on the read-only allowlist (`registry-unreadable` in `gate.log`) and is never rewritten. `taint-registry remove` opens the lock file and the registry with `O_NOFOLLOW`, requires a regular file owned by the state directory's owner, writes a temp file with `O_EXCL`, keeps the owner and mode, and exits 1 when `.lock` is missing. A registry that an older `remove` left root-owned is fixed with `chown`.
+- **Parsing.** `cd` targets are followed when a relative path is judged (a set of at most 16 directories, then "unknown"); a `$CDPATH` is not; a backslash-newline joins lines; `env -C`, `sudo -D` and `--chdir` count as a `cd`; a relative word whose directory is unknown is judged as unresolved.
+- **Emergency switch.** In production only `/etc/claude-taint-gate.off` (root-owned regular file) turns the gate off. The `TAINT_SWITCH` override of that path is honoured only when `TAINT_GATE_TEST=1` is set, so a variable in the agent's environment cannot switch the gate off.
+
+Known residual gaps: the output of a foreground `docker compose up` or `docker run`, `CDPATH`, and the other `TAINT_*` path overrides.
+
 ## What Atlas reads, and why
 
 Through `sudo` (all listed in `examples/sudoers.d/atlas`):
@@ -88,22 +104,29 @@ Through `sudo` (all listed in `examples/sudoers.d/atlas`):
 | `ss -tulnpH` | listening sockets and their processes |
 | `sha256sum` on `/etc/sudoers`, `/etc/sudoers.d/<file>`, `/etc/apache2/conf-enabled/<file>`, unit files under `/etc/systemd/{system,user}` and `/usr/local/lib/systemd/system`, and `ld.so.preload`, `hosts`, `resolv.conf`, `nsswitch.conf`, `pam.d/sshd`, `ssh/sshd_config`, `profile`, `bash.bashrc`, `rc.local`, `environment` in `/etc` | hashes of files attackers use to persist or hide (hashes only, never contents) |
 | `cat /etc/apache2/{sites,conf}-enabled/<file>` | vhost names, document roots, proxies, aliases; counting SSL vhosts |
+| `sha256sum` on the files in `/etc/ssh/sshd_config.d`, `/etc/profile.d`, `/etc/cron.hourly`, `/etc/cron.daily`, `/etc/cron.weekly`, `/etc/cron.monthly` and on `/etc/crontab` (one line, shown below) | hashes of persistence files; used **only as a fallback** after a permission error, when Atlas cannot read the file itself |
 | `ls /etc/sudoers.d`, `ls /var/spool/cron/crontabs`, `ls -1` of `cron.hourly`, `cron.daily`, `profile.d`, `sudoers.d`, `ssh/sshd_config.d`, `apt/apt.conf.d` | a file appearing out of nowhere is a signal |
-| `test -d / -e / -s` on the same places and on `~/.ssh/authorized_keys` of accounts with a shell | existence, without reading |
-| `ssh-keygen -lf` on `authorized_keys` and the SSH host keys | key **fingerprints** (never key material) |
+| `test -d / -e / -s` on the same places and on `~/.ssh/authorized_keys` and `~/.ssh/authorized_keys2` of accounts with a shell | existence, without reading |
+| `ssh-keygen -lf` on `authorized_keys`, `authorized_keys2` and the SSH host keys | key **fingerprints** (never key material) |
 | `find /usr /bin /sbin /opt -xdev -perm -4000 -type f` | setuid binaries |
 | `find <unit dir> -maxdepth 2 -type f ( -name *.service -o ... )` | unit files that wait to be enabled |
 | `crontab -u <user> -l` | every account's crontab (hash and line count only) |
-| `journalctl -u <unit> --since -14d / -7d`, `journalctl -u ssh --since -24h` | last result of timer services; SSH logins |
+| `journalctl -u <unit> --since -14d / -7d`, `journalctl -u ssh -u sshd --since -24h` | last result of timer services; SSH logins (the unit is `ssh` or `sshd`, depending on the distribution) |
 | `certbot certificates`, `ufw status numbered`, `fail2ban-client status sshd`, `docker ps --format ...` | certificates, firewall rules, bans, containers (each only if installed) |
 
-Without `sudo`: `systemctl` listings, `dpkg-query`, `df`, `free`, `/proc/loadavg`, `/etc/passwd`, `/etc/apt/sources.list*`,
+The sha256sum line for the persistence files, verbatim from `examples/sudoers.d/atlas` (the path components cannot start with a dot, so `..` cannot appear):
+
+```
+    /usr/bin/sha256sum ^/etc/(crontab|(ssh/sshd_config[.]d|profile[.]d|cron[.](hourly|daily|weekly|monthly))/[A-Za-z0-9@_+-][A-Za-z0-9@._+-]*)$
+```
+
+Without `sudo`: `systemctl` listings, `dpkg-query`, `df`, `free`, `/proc/loadavg`, `/etc/passwd`, `/etc/group`, a direct `lstat` and `O_NOFOLLOW` hash of the six directories above, `/etc/crontab` and the unit drop-ins (a path that is not a regular file is recorded, never followed), `/etc/apt/sources.list*`,
 `/etc/cron.d`, and the journal / Apache logs through the `adm` and `systemd-journal` groups (the stream daemon).
 The Docker socket is never used directly: membership in the `docker` group would be equivalent to root.
 
 ## Why regular expressions in the sudoers file
 
-The resident's own rule (`examples/sudoers.d/atlas-resident`) accepts only the full `/usr/bin/python3` for `atlas.py show|check|bless|ack` (D-AM-13): with a bare `python3`, `env` would search `PATH`, which a sudo without `secure_path` lets the agent account plant.
+The resident's own rule (`examples/sudoers.d/atlas-resident`) accepts only the full `/usr/bin/python3` for `atlas.py show|check|bless|ack|delivered` (D-AM-13; `delivered` is D-AM-23: it deletes `REPORT-TO-SEND` only, after re-reading it, logs who did it and never mails; the alternation takes no argument): with a bare `python3`, `env` would search `PATH`, which a sudo without `secure_path` lets the agent account plant.
 
 A `*` in a sudoers argument also matches spaces and `../`, so `cat /etc/apache2/sites-enabled/*` would let the
 account read `/etc/apache2/sites-enabled/../../shadow`. The shipped rules therefore use sudo's `^...$` regular

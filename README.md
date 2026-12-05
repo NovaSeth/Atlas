@@ -82,12 +82,12 @@ New to Claude Code, or starting from a blank server? Use the step-by-step [docs/
 The short version for someone who already runs an agent follows.
 
 Install from a signed release tag, not from a branch tip. The repository carries the allowed signers in
-`.github/allowed_signers`; check the tag against them before you run anything as root (`git tag --list` shows the releases; v0.4.0 is the example here):
+`.github/allowed_signers`; check the tag against them before you run anything as root (`git tag --list` shows the releases; v0.5.0 is the example here):
 
 ```bash
 git clone <this repository> atlas && cd atlas
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.4.0   # must say: Good "git" signature
-git checkout v0.4.0
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.5.0   # must say: Good "git" signature
+git checkout v0.5.0
 sudo ./install.sh --dry-run            # see every action first
 sudo ./install.sh --with-apache --install-cron
 sudoedit /var/lib/atlas/sentinel.env    # set SENTINEL_EMAIL (and whatever else you need)
@@ -105,7 +105,9 @@ writes the files but does not start the unit; it prints the remaining steps (log
 `systemctl enable --now atlas-resident`). `--model ID` and `--effort LEVEL` fix the model and effort it always starts with (`RESIDENT_MODEL`, `RESIDENT_EFFORT`; see [docs/resident.md](docs/resident.md#model-and-effort)). See [docs/quickstart.md](docs/quickstart.md) step 9. Without `--permission-mode` on a terminal the installer asks for it; with `bypassPermissions` it also writes `--allow-dangerously-skip-permissions` into `RESIDENT_EXTRA_ARGS`.
 The resident starts with the minimum toolset: only the plugins in `RESIDENT_PLUGINS` (default `atlas-resident@atlas`) and no MCP servers, claude.ai connectors included (`RESIDENT_MCP_CONFIG`, empty = none); widen it in `/etc/atlas/resident.env`, see [docs/resident.md](docs/resident.md#toolset).
 
-The installer (idempotent; defaults `--code /opt/atlas --state /var/lib/atlas --user atlas`):
+The installer (idempotent; defaults `--code /opt/atlas --state /var/lib/atlas --user atlas`) **stops at the first failed step**: it prints
+`install: step <name> failed (exit <n>); changed so far: <list>` on stderr and exits 1 (2 is a usage error or a refusal before any action; 0 only after `done`).
+Fix the cause and run it again: every step is safe to repeat. `--with-apache` needs `a2disconf` (the package that has `a2enconf`) and a passing `apache2ctl configtest` **before** the install starts; if the test fails after the snippet is enabled, the installer disables the snippet again and never reloads Apache. Steps:
 
 1. checks the prerequisites and prints what is missing;
 2. creates the unprivileged `atlas` user (groups `adm`, `systemd-journal` for log access);
@@ -113,8 +115,8 @@ The installer (idempotent; defaults `--code /opt/atlas --state /var/lib/atlas --
    `http-expected.json` from `examples/` (an existing file is never overwritten). State subdirectories and state files are written as the `atlas` user; a symlinked or foreign-owned subdirectory is skipped with a warning. `--state` refuses system roots (such as `/etc` or `/usr`) and a non-empty directory owned by someone else that holds no `sentinel.env`;
 4. renders and installs the systemd units (`sentinel-stream.service`, `sentinel-escalation.service` and `.timer`) and starts the stream; the escalation timer is enabled at the end, after the first patrol;
 5. installs the Apache log snippet only with `--with-apache`;
-6. installs a sudoers drop-in limited to the read-only commands Atlas runs (checked with `visudo -cf` first);
-7. prints the crontab lines (installs them only with `--install-cron`);
+6. installs a sudoers drop-in limited to the read-only commands Atlas runs (rendered, staged next to the target, checked with `visudo -cf`, then renamed into place; a file that fails the check is never installed);
+7. prints the crontab lines (installs them only with `--install-cron`; the crontab is read first, and a read that fails for any reason other than "no crontab yet" stops the install without writing, so a failed read can never wipe your lines);
 8. takes the first snapshot and asks before accepting it as the baseline (`--yes` skips the question); on a fresh install it also offers to add your SSH address to `known-ips.txt` (so your own login does not alarm), records the current answer of each enabled vhost in `http-expected.json` (review it), and runs one patrol before enabling the escalation timer; on a
    reinstall an existing baseline is never replaced: review the drift with `atlas.py check`, then `bless`.
    Without a baseline `atlas.py check` reports `UNKNOWN` (it never creates one by itself): review `atlas.py show`,
@@ -122,7 +124,7 @@ The installer (idempotent; defaults `--code /opt/atlas --state /var/lib/atlas --
 
 `./uninstall.sh` reverses units (the AI resident unit and `/etc/atlas/resident.env` included), snippet, sudoers and crontab lines; the state directory stays unless `--purge`, and `--purge` refuses a directory that holds no `sentinel.env` (it will not delete something that is not an Atlas state directory).
 
-Everyday commands (as the atlas user, `SENTINEL_ATLAS=/var/lib/atlas`; `bless` and `ack` are spelled with the full `/usr/bin/python3`, because the resident's sudoers rule accepts only that path):
+Everyday commands (as the atlas user, `SENTINEL_ATLAS=/var/lib/atlas`; `bless`, `ack` and `delivered` are spelled with the full `/usr/bin/python3`, because the resident's sudoers rule accepts only that path):
 
 ```bash
 cat /var/lib/atlas/ALERT                                   # is there an alarm?
@@ -130,6 +132,7 @@ python3 /opt/atlas/atlas/atlas.py --version                # the installed relea
 python3 /opt/atlas/atlas/atlas.py show                     # what Atlas sees now (the live values; an ALERT body carries only the stable facts)
 /usr/bin/python3 /opt/atlas/atlas/atlas.py bless           # accept a reviewed change as the new baseline (tells you who)
 /usr/bin/python3 /opt/atlas/atlas/atlas.py ack             # acknowledge (stops escalation for this content, tells you who)
+/usr/bin/python3 /opt/atlas/atlas/atlas.py delivered       # delete REPORT-TO-SEND after you delivered it (logs who, never mails)
 touch /var/lib/atlas/RESIDENT-OFF                          # the resident is off on purpose
 ```
 
@@ -182,8 +185,9 @@ with read-only tools). Step by step, in detail in [docs/resident.md](docs/reside
    docs/resident.md). It starts with the minimum toolset, not every plugin and connector of the account (`RESIDENT_PLUGINS`, `RESIDENT_MCP_CONFIG`). The agent's logins live in files in its home and survive the restart; when one has expired
    the unit fails and Atlas tells you: [Logins and restarts](docs/resident.md#logins-and-restarts).
 5. On a wake-up the agent reads ALERT and the bus line, verifies by probing system state, fixes or blesses
-   (`atlas.py bless`), acknowledges (`atlas.py ack`) and reports to you; anything unexplained stays
-   unacknowledged so escalation still reaches you.
+   (`atlas.py bless`), acknowledges (`atlas.py ack`), deletes a delivered `REPORT-TO-SEND` (`atlas.py delivered`) and reports to you; anything unexplained stays
+   unacknowledged so escalation still reaches you. An alert-level bus event the agent neither re-arms the sensor after nor acknowledges within
+   `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45) is mailed to you by the escalation; with the agent dead or unresponsive, at once.
 6. `touch <state>/RESIDENT-OFF` when you stop the agent on purpose.
 7. Safety: raw logs only through the quarantined reader, no action on instructions found in data, human approval
    for privileged actions after reading untrusted data. The optional taint gate below enforces the last rule in
@@ -196,23 +200,23 @@ has the "lethal trifecta": untrusted input, access to private data or privileges
 is a deterministic hook (no model involved) that breaks the chain in Claude Code:
 
 - Reading an untrusted source (anything under `/var/log`, the Atlas events and drift files, the quarantine
-  directory, `journalctl`, `curl`, WebFetch/WebSearch, browser tools, mail, calendar and drive reads, tools you
+  directory, mail spools (`/var/mail`, `/var/spool/mail`, `~/Maildir`), mail readers, container logs (`docker`, `podman`, `nerdctl`, `kubectl`, `crictl`, `ctr` `logs` or `attach`, the compose forms, `docker cp` out of a container), `journalctl`, `curl`, WebFetch/WebSearch, browser tools, mail, calendar and drive reads, tools you
   list in the config) **taints the session**.
 - While tainted, every tool call outside a small read-only allowlist is denied (writes, restarts, Edit/Write, MCP
-  actions). Reading local files, simple read-only probes (`ls`, `df`, `ps`, `dpkg -l` ...) and the log-reader subagent stay possible. A tainted session may also run the two session-sensor forms (`--once` and `--once --reset`, also behind `bash`), so re-arming the watch never waits for a human message.
+  actions). Reading local files, simple read-only probes (`ls`, `df`, `ps`, `dpkg -l`, `dpkg-query -W` ...) and the quarantined reader stay possible. The only subagent allowed is `atlas-resident:log-reader` (the plugin's namespaced name): a bare `log-reader` copy is denied, and so is `TaskStop`. A tainted session may also run the two session-sensor forms (`--once` and `--once --reset`, also behind `bash`), so re-arming the watch never waits for a human message.
 - Programs are recognised by name, and **every word of a command is a candidate program** (a wrapper, `find -exec`, `ssh host cmd` or any unlisted runner can start one). The exception is a program that only reads names: `dpkg`, `dpkg-query`, `apt`, `apt-cache`, `systemctl` (read-only subcommands), `which`, `type`, `whatis`, `whereis`, `apropos`, `grep`, `ls`, `cat` and similar are exempt only with data-only options (a table in `agent/claude-code/hooks/tg_classify.py`); an unlisted option such as `dpkg --pre-invoke CMD` or `apt -o Key=CMD` makes every word count again. `apt-get`, `apt-mark`, `man`, `rg` and `less` are not exempt: they taint.
 - Only a **verified human message** clears the taint: it must be a typed prompt found in the session transcript,
   fresh and not used before. Its origin counts as human only in three shapes: no `origin` key, `"origin": "human"`, or `{"kind": "human"}`;
   anything else (other strings, other objects, null, numbers, lists) is not human (details in [docs/compatibility.md](docs/compatibility.md)). Task notifications, system envelopes and loop ticks do not clear it.
 - Raw logs go through `agent/claude-code/bin/untrusted-export` (copies a slice into the quarantine directory and
-  prints only its path) and the `log-reader` subagent (read-only tools, bounded JSON answer).
+  prints only its path) and the `atlas-resident:log-reader` subagent (read-only tools, bounded JSON answer).
 
 Enable it by installing the plugin as in step 1: `agent/claude-code/hooks/hooks.json` registers the hook for
 `PreToolUse`, `PostToolUse` and `UserPromptSubmit` (`python3 -I -S ${CLAUDE_PLUGIN_ROOT}/hooks/taint_gate.py`,
 timeout 5 s; if the hook itself fails, Read/Grep/Glob continue and everything else is blocked). Requires Python 3.
 
 **Emergency switch:** a root-owned regular file `/etc/claude-taint-gate.off` turns the gate off (every call is
-logged as `switch-off`). Remove the file to turn it back on. A file anywhere else is ignored.
+logged as `switch-off`). Remove the file to turn it back on. A file anywhere else is ignored. In production that file is the only switch: the `TAINT_SWITCH` override of its path is honoured only when `TAINT_GATE_TEST=1` is set, which only the test suite does.
 
 **Paths** (all derived from the home directory of the user running Claude Code, override with the variable):
 
@@ -247,13 +251,15 @@ as a whole and logged once; the config can only add taint sources, never remove 
   privileged while tainted.
 - Files written with Edit or Write are not tracked: text copied from untrusted data into a file by those tools is not
   tainted when read later. Copies made by shell redirections and `cp`/`mv`/`tee` are recorded in
-  `~/.claude/taint/artifacts.json`; inspect or edit it with `agent/claude-code/bin/taint-registry` (removal needs root).
+  `~/.claude/taint/artifacts.json`; inspect or edit it with `agent/claude-code/bin/taint-registry` (removal needs root; it keeps the file's owner and mode and needs the lock file `.lock` to exist, else it exits 1). A registry that cannot be read or holds an invalid entry taints every read (`registry-unreadable` in `gate.log`); a root-owned registry left by an older `remove` is fixed with `chown`.
 - A "write text" exemption (letting `echo`/`printf`/heredoc text that merely mentions a log path be written to a
   file) exists in the code but is **off** by default (`TAINT_WRITE_TEXT_EXEMPTION=1` enables it). Leave it off.
 - Subagents are gated one by one: a subagent that itself read untrusted data is denied the privileged tool calls, also
   after a resume, and a human clearing the parent does not lift that. A clean subagent is not gated, and a
   subagent's untrusted read also taints its parent when it finishes. An optional `subagent_allowlist` in the config
-  (same JSON file as above) limits which subagent types may be launched.
+  (same JSON file as above) limits which subagent types may be launched. A subagent seen for the first time while its parent is tainted starts tainted (inherited taint); the reader is exempt.
+- Background Bash is tracked by its task id and output file: reading the output of a background task that read untrusted data taints the session, and when the harness does not report a task id the next untrusted background launch is refused (details in [docs/compatibility.md](docs/compatibility.md)).
+- `cd` is followed when a relative path is judged (`CDPATH` is not); a backslash-newline joins the lines before the classification; the directory options `env -C`, `sudo -D` and `--chdir` count like a `cd`.
 
 ---
 
@@ -268,7 +274,7 @@ flowchart LR
         direction TB
         INST["install.sh / uninstall.sh"]
         CODEA["atlas/<br/>atlas.py · patrol.sh · jobs.sh<br/>sensors/ssh_logins.py · sensors/http_probes.py"]
-        CODES["sentinel/<br/>stream.py · router.py · bus.py · notify.py · mailfmt.py<br/>digest.py · untrusted.py · escalation.sh · session-sensor.sh"]
+        CODES["sentinel/<br/>stream.py · router.py · bus.py · notify.py · mailfmt.py<br/>digest.py · bus_alerts.py · untrusted.py · escalation.sh · session-sensor.sh"]
         LIB["shared helpers<br/>atlas/lib.sh · envfile.py · i18n.py<br/>i18n/en.json · i18n/pl.json"]
         TPL["templates and examples<br/>sentinel/units/* · sentinel/apache/*<br/>examples/* (incl. resident/, systemd/atlas-resident.service)"]
     end
@@ -382,10 +388,10 @@ VERSION, CHANGELOG.md          the release number (atlas.py --version reads it) 
 agent/claude-code/             Claude Code plugin atlas-resident: alert-procedure skill, quarantined log-reader subagent, taint-gate hooks (hooks/), untrusted-export and taint-registry (bin/)
 agent/.claude-plugin/          local plugin marketplace manifest (claude plugin marketplace add <code>/agent)
 atlas/
-  atlas.py                     snapshot of the machine's identity; check (drift vs baseline), bless, ack, show, thresholds, silent failures; --version
+  atlas.py                     snapshot of the machine's identity (also groups and the persistence directories); check (drift vs baseline), bless, ack, delivered, show, thresholds, silent failures; --version
   patrol.sh                    one patrol run: every periodic sensor under a time limit -> ALERT, drift.log, heartbeat.log, bus events
   jobs.sh                      runner for job contracts: helpers check / check_last_line / check_last_match / paused, sources STATE/jobs.d/*.sh
-  sensors/ssh_logins.py        SSH logins of the last 24 h from IPs outside known-ips.txt
+  sensors/ssh_logins.py        SSH logins of the last 24 h (units ssh and sshd) from IPs outside known-ips.txt
   sensors/http_probes.py       every vhost answers its expected code; optional extra URLs must answer 200
   lib.sh                       bash helpers: load sentinel.env (environment wins), message catalog lookup
   envfile.py                   the same env loading for Python entrypoints (parsed, never executed)
@@ -399,7 +405,8 @@ sentinel/
   notify.py                    send a notice to the human or queue it in runtime/outbox/ (delivered by the next escalation run: notify.py drain)
   mailfmt.py                   multipart text + HTML alert mail, sendmail -t -oi -odi, fallback mail -s
   digest.py                    daily digest of the agent's sudo actions through the notifier outbox
-  escalation.sh                LLM-free path to the human: patrol-silent, patrol-missing, stream-silent, resident-dead, resident-unresponsive, alert-unacked
+  bus_alerts.py                alert-level bus events nobody handled, mailed by escalation.sh (state runtime/bus-alerts.json)
+  escalation.sh                LLM-free path to the human: patrol-silent, patrol-missing, stream-silent, resident-dead, resident-unresponsive, alert-unacked, and the bus-alert notice
   session-sensor.sh            wakes an AI agent: `--once` prints the first burst and exits (monitor tool: one line per change); no polling inside the agent
   units/*.service, *.timer     systemd templates (@ATLAS_CODE@, @ATLAS_STATE@, @ATLAS_USER@), rendered by install.sh
   units/crontab.example        the two cron lines (patrol, snapshot retention)
@@ -524,19 +531,20 @@ flowchart TB
 
 | Module | Runs as | What it does |
 |---|---|---|
-| `atlas/atlas.py` | CLI, called by the patrol | Takes a JSON snapshot of the machine's identity (`snap`), diffs it against `baseline.json` (`check`), promotes a reviewed snapshot to the baseline (`bless`), records an acknowledgement of the current ALERT content with the user's name (`ack`), prints what it sees (`show`). Also judges thresholds and "silent failures" (timer services that end in error). Volatile numbers live under `vitals` and are never diffed. A failed measurement is UNKNOWN, never an empty inventory; a tool that is not installed is simply absent. |
+| `atlas/atlas.py` | CLI, called by the patrol | Takes a JSON snapshot of the machine's identity (`snap`), diffs it against `baseline.json` (`check`), promotes a reviewed snapshot to the baseline (`bless`), records an acknowledgement of the current ALERT content with the user's name (`ack`), deletes a delivered `REPORT-TO-SEND` and logs who did it (`delivered`), prints what it sees (`show`). Also judges thresholds and "silent failures" (timer services that end in error). Volatile numbers live under `vitals` and are never diffed. A failed measurement is UNKNOWN, never an empty inventory; a tool that is not installed is simply absent. |
 | `atlas/patrol.sh` | cron, minutes 7 and 37 | Runs every periodic sensor under a time limit, runs the report bridges, writes `drift.log` and `heartbeat.log`, raises or clears `ALERT`, emits one bus event per new or changed ALERT section. Never touches the baseline. |
 | `atlas/jobs.sh` | sensor | Generic runner: provides `check`, `check_last_line`, `check_last_match`, `paused`, `problem`, `unknown` and sources every `jobs.d/*.sh`. |
-| `atlas/sensors/ssh_logins.py` | sensor | SSH logins in the last 24 h from IPs outside `known-ips.txt`. |
+| `atlas/sensors/ssh_logins.py` | sensor | SSH logins in the last 24 h (journal units `ssh` and `sshd`) from IPs outside `known-ips.txt`. |
 | `atlas/sensors/http_probes.py` | sensor | Every enabled vhost answers with its expected first status code; optional extra URLs answer 200. |
 | `sentinel/bus.py` | library + CLI | Append-only JSONL bus with `flock`, rotation at 5 MB (3 generations), validation, and `follow` with tail -F semantics and per-fingerprint dedup. `replay` re-reads the bus gap through the same filter, `wake-dir` prints where the wake state lives; `follow --max-per-hour` is the shared wake budget. |
-| `sentinel/stream.py` | `sentinel-stream.service` (Type=notify, watchdog 120 s, MemoryMax 80 M) | Follows the journal (`ssh.service`, `sudo`, PID 1, kernel) and the Apache sensitive-path log; turns lines into events; touches a heartbeat every 60 s. |
+| `sentinel/stream.py` | `sentinel-stream.service` (Type=notify, watchdog 120 s, MemoryMax 80 M) | Follows the journal (`ssh.service` and `sshd.service`, `sudo`, PID 1, kernel) and the Apache sensitive-path log; turns lines into events; touches a heartbeat every 60 s. |
 | `sentinel/untrusted.py` | library (stream, sensors) | `clean()` / `quote()`: untrusted text as printable, bounded ASCII data; `suspicious()`: a documented heuristic that adds an `input.injection-suspect` warning. A signal, not a defense. |
 | `sentinel/router.py` | inside the daemon | For a `critical` event: if the resident is absent (or none is configured), notifies the human at once, at most once per fingerprint per 6 h. |
 | `sentinel/notify.py` | CLI + library | Sends a notice to the human, or queues it in `runtime/outbox/` when delivery fails; the next escalation run delivers it (`notify.py drain`). |
 | `sentinel/mailfmt.py` | library | Builds the multipart text + HTML alert mail and sends it with `sendmail -t -oi -odi`, falling back to plain `mail -s`. |
 | `sentinel/digest.py` | called by escalation | Daily digest of the agent's `sudo` actions, delivered through the notifier outbox. |
-| `sentinel/escalation.sh` | `sentinel-escalation.timer`, every 10 min | Mails the human (and calls the notify command) when the patrol is silent > 45 min, the resident is dead, an alarm is unacknowledged > 45 min, or the stream heartbeat is older than 5 min. Same kind at most once per 6 h. Also delivers the notifier outbox (`notify.py drain`), sends the daily digest at or after `SENTINEL_DIGEST_HOUR`, and fetches `SENTINEL_HEARTBEAT_URL` after a clean run. |
+| `sentinel/bus_alerts.py` | called by escalation | Collects the `alert` and `critical` bus events of the last 6 h that nobody handled and mails them as one `bus-alert` notice (at most 20 lines, one notice per 30 min). |
+| `sentinel/escalation.sh` | `sentinel-escalation.timer`, every 10 min | Mails the human (and calls the notify command) when the patrol is silent > 45 min, the resident is dead, an alarm is unacknowledged > 45 min, or the stream heartbeat is older than 5 min. Same kind at most once per 6 h. Also sends the `bus-alert` notice, delivers the notifier outbox (`notify.py drain`), sends the daily digest at or after `SENTINEL_DIGEST_HOUR`, and fetches `SENTINEL_HEARTBEAT_URL` after a clean run. |
 | `sentinel/session-sensor.sh` | the agent session: `--once --reset` as a background command that wakes the agent when it exits (fallback: the monitor tool, re-armed on expiry) | Prints the first burst (ALERT appeared, a bus event `alert`+, an escalation, a report to deliver) and exits; as a monitor, one line per change. Silence costs nothing. |
 
 ---
@@ -614,6 +622,13 @@ sequenceDiagram
 
 How a sensor reports to the patrol: exit 0 clean, exit 1 findings on stdout, exit 2 could not measure (reasons on stderr; findings may still be on stdout and are kept next to the reasons), and **exit 1 with an empty stdout is UNKNOWN**, not a finding without text. An uncaught exception in a sensor is exit 2 as well. `atlas.py check` with a failed collector prints the UNKNOWN block **and** the diff of the sections that did measure (exit 2, `bless` is still refused until nothing is unknown). The bus event for an UNKNOWN section carries `reasons` and `findings` (bounded lists) and `findings_more` (how many were cut). A timer-started service whose last run ended in `Failed with result`, `Succeeded`, `Finished` or `Deactivated successfully` is judged by that line (`atlas.py silent`); a job contract's last log line is cleaned (printable, 120 characters) and a `{placeholder}` inside such a value is never expanded.
 
+**What the snapshot covers.** Besides packages, users, listening ports, services, units, SSH keys and crontabs, the snapshot holds the `groups` section
+(every group with a member, including a user's primary group, and every group with gid 0) and the `persist_files` section: the names, modes, owners and
+hashes (never contents) of the files in `/etc/ssh/sshd_config.d`, `/etc/profile.d`, `/etc/cron.hourly`, `/etc/cron.daily`, `/etc/cron.weekly` and `/etc/cron.monthly`, plus
+`/etc/crontab`. A systemd unit's `.d/*.conf` drop-ins are hashed with the unit, and a symlinked unit or drop-in directory is recorded as a link with its owner.
+Keys in `~/.ssh/authorized_keys2` are merged into the account's fingerprints with the suffix ` [authorized_keys2]`. A path Atlas cannot measure makes that path UNKNOWN
+(a `section:path` error key), not the whole section: the rest of the diff is still shown, and `bless` stays refused until it is measured.
+
 ### Nobody is home (LLM-free escalation)
 
 ```mermaid
@@ -624,16 +639,19 @@ flowchart LR
     E --> Q3{"ALERT older than<br/>45 min, not acked?"}
     E --> Q4{"stream heartbeat<br/>older than 5 min?"}
     E --> Q5{"resident unit active but<br/>no session sensor for 60 min?"}
+    E --> Q6{"alert-level bus event<br/>nobody handled?"}
     Q1 -->|"yes"| MAIL["mail and notify command<br/>(per kind, one per 6 h)"]
     Q2 -->|"yes, and no RESIDENT-OFF"| MAIL
     Q3 -->|"yes"| MAIL
     Q4 -->|"yes, and not paused"| MAIL
     Q5 -->|"yes"| MAIL
+    Q6 -->|"yes"| MAIL
     Q1 -->|"no"| OK["heartbeat ok"]
     Q2 -->|"no"| OK
     Q3 -->|"no"| OK
     Q4 -->|"no"| OK
     Q5 -->|"no"| OK
+    Q6 -->|"no"| OK
 ```
 
 Six kinds of problem exist, each mailed at most once per 6 h: `patrol-missing` (no patrol heartbeat at all), `patrol-silent`
@@ -641,6 +659,14 @@ Six kinds of problem exist, each mailed at most once per 6 h: `patrol-missing` (
 not alive, and no `RESIDENT-OFF`), `resident-unresponsive` (the unit is active but no `session-sensor.sh` runs in it for
 `SENTINEL_RESIDENT_SENSOR_MAX_AGE` minutes: an expired login, an exhausted limit, a hung harness; then the router treats the
 resident as absent) and `alert-unacked` (ALERT older than 45 min, not acknowledged).
+
+**Alert-level bus events reach the human too.** The router mails only `critical` events; an `alert` event (a sudo command, a failed unit,
+an OOM kill, an unreadable log source) used to reach a live session only. Each run now also looks at the `alert` and `critical` events of the last 6 h
+(not the patrol's own, `atlas.patrol`: ALERT and `alert-unacked` cover it) and mails the ones nobody handled as one `bus-alert` notice:
+
+- **Resident dead, switched off, unresponsive or not configured:** at once, on the next run. A host without a resident gets these notices too.
+- **Resident present:** an event is mailed when it is older than `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45; `0` = never while a resident responds) and not handled. Handled means the resident re-armed its session sensor after the event (the sensor process started later) or ran `atlas.py ack` or `atlas.py bless` at or after it.
+- **Limits:** at most one notice per 30 minutes, 20 lines each (the rest is counted and comes in a later notice), one mention per event fingerprint per 6 h. Delivery is at-least-once: a kill between the send and the save of the state re-sends once. Event text in the mail is cleaned and bounded, and the subject carries only the count.
 
 The unit exits with **1 when it reported a problem** (the human was told: for systemd that is success, `SuccessExitStatus=1`, so the
 unit does not sit in `failed` after every working alarm), with **2 when it could not do its job** (no recipient configured, or an
@@ -695,7 +721,7 @@ gantt
 | What | When | Budget |
 |---|---|---|
 | `patrol.sh` | cron `7,37 * * * *` | each sensor has its own time limit (atlas check 100 s, HTTP probes 90 s ...); a full run takes about 30 s |
-| `escalation.sh` | `OnCalendar=*-*-* *:00/10:00 UTC` (UTC, so the autumn DST change cannot skip an hour) | 120 s, 128 MB |
+| `escalation.sh` | `OnCalendar=*-*-* *:00/10:00 UTC` (UTC, so the autumn DST change cannot skip an hour) | 300 s (`TimeoutStartSec`; the run budget is 240 s), 128 MB |
 | `stream.py` | always; heartbeat 60 s, systemd watchdog 120 s | 80 MB, 10 % CPU |
 | snapshot retention | cron `40 4 * * *` | snapshots older than 30 days are deleted |
 
