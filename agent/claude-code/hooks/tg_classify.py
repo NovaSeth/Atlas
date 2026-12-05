@@ -113,7 +113,13 @@ PROGRAM_SOURCES = {
 
 # D-AM-22 (AG-6): a container tool followed anywhere later by one of these verbs prints logs (it fails closed on
 # global options: `docker -H x logs`, `docker --context c container logs`)
-CONTAINER_LOG_PROGRAMS = frozenset({"docker", "podman", "nerdctl", "docker-compose", "podman-compose", "kubectl"})
+CONTAINER_LOG_PROGRAMS = frozenset(
+    {"docker", "podman", "nerdctl", "docker-compose", "podman-compose", "kubectl", "crictl", "ctr"}
+)
+
+
+# `docker cp c:/path dest` copies OUT of a container (fix r2): the source word has `name:` before the path
+CONTAINER_CP_PROGRAMS = frozenset({"docker", "podman", "nerdctl"})
 
 
 CONTAINER_LOG_VERBS = frozenset({"logs", "attach"})
@@ -617,6 +623,25 @@ def _merge_cwds(cwds, new):
     return tuple(out)
 
 
+def _segment_cwds(words, pi, cwds):
+    """D-AM-22: `env -C DIR cmd` and `sudo -D DIR cmd` run cmd in DIR, like a `cd` for this segment only."""
+    wd = chdir_option(words, pi) if pi else None
+    return _merge_cwds(cwds, cd_targets(["cd", wd], 0, cwds)) if wd else cwds
+
+
+def _heredoc_source(wobjs, cwds, depth, latent, exempt_ok):
+    for w in wobjs:
+        if w.heredoc:  # executed or interpreted text (shells, interpreters, pipes): classify as commands
+            src = _classify(w.heredoc, cwds, depth, latent, exempt_ok)
+            if src:
+                return src
+            if _code_runs_in(w.heredoc):  # substitutions in the body run (unquoted delimiter)
+                src = _classify(_flatten_substitutions(w.heredoc), cwds, depth, latent, exempt_ok)
+                if src:
+                    return src
+    return None
+
+
 def _classify(cmd, cwd, depth, latent, exempt_ok):
     """`cwd` is a directory or a tuple of the directories the command may already be in (nested commands)."""
     cwds = cwd if isinstance(cwd, tuple) else (cwd,)
@@ -650,18 +675,14 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
         )
         data_seg, text_only = _data_words(pairs, words, pi, prog, seg, cwd, data_seg, latent)
         if not data_seg:
-            for w in wobjs:
-                if w.heredoc:  # executed or interpreted text (shells, interpreters, pipes): classify as commands
-                    src = _classify(w.heredoc, cwds, depth, latent, exempt_ok)
-                    if src:
-                        return src
-                    if _code_runs_in(w.heredoc):  # substitutions in the body run (unquoted delimiter)
-                        src = _classify(_flatten_substitutions(w.heredoc), cwds, depth, latent, exempt_ok)
-                        if src:
-                            return src
+            src = _heredoc_source(wobjs, cwds, depth, latent, exempt_ok)
+            if src:
+                return src
         if prog == "untrusted-export":
             continue
-        src = _segment_source(words, wobjs, pi, prog, text_only, cwds, depth, latent, exempt_ok, plain)
+        src = _segment_source(
+            words, wobjs, pi, prog, text_only, _segment_cwds(words, pi, cwds), depth, latent, exempt_ok, plain
+        )
         if src:
             return src
         if prog in CD_PROGRAMS:
@@ -844,6 +865,25 @@ def _mail_container_source(words, idx, b, eff):
         return "mail-spool"
     if b in CONTAINER_LOG_PROGRAMS and any(w in CONTAINER_LOG_VERBS for w in words[idx + 1 :]):
         return "container-logs"
+    if b in CONTAINER_CP_PROGRAMS and _copies_out_of_container(words[idx + 1 :]):
+        return "container-logs"  # taint only: the destination is not recorded as a copy
+    return None
+
+
+def _copies_out_of_container(args):
+    if "cp" not in args:
+        return False
+    src = positionals(args[args.index("cp") + 1 :])[:1]
+    return bool(src) and not src[0].startswith(("/", ".")) and src[0].find(":") > 0
+
+
+def chdir_option(words, pi):
+    """The directory named by `env -C DIR`, `sudo -D DIR` or `--chdir[=]DIR` before the effective program, or None."""
+    for i, w in enumerate(words[:pi]):
+        if w in ("-C", "-D", "--chdir") and i + 1 < pi:
+            return words[i + 1]
+        if w.startswith("--chdir="):
+            return w.split("=", 1)[1]
     return None
 
 
