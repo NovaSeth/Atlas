@@ -58,6 +58,12 @@ NEW_ENV = (
 )
 
 
+def configuration_env_keys():
+    """D-AM-3: the SENTINEL_* keys come from the table in docs/configuration.md, not from a hand-written list."""
+    text = (ROOT / "docs" / "configuration.md").read_text()
+    return sorted(set(re.findall(r"(?m)^\| `(SENTINEL_[A-Z0-9_]+)` \|", text)))
+
+
 def texts():
     for rel in TRACKED:
         try:
@@ -135,6 +141,9 @@ class SharedContract(unittest.TestCase):
         keys = {ln.split("=", 1)[0] for ln in text.splitlines() if ln and not ln.startswith("#") and "=" in ln}
         for k in NEW_ENV:
             self.assertIn(k, keys, k)
+        # D-AM-3: and every key of the configuration table is at least shown (commented) in the template
+        for k in configuration_env_keys():
+            self.assertRegex(text, r"(?m)^#? ?%s=" % k, k)
         self.assertRegex(text, r"(?m)^SENTINEL_HEARTBEAT_URL=$")
         self.assertRegex(text, r"(?m)^SENTINEL_WAKE_MAX_PER_HOUR=12$")
 

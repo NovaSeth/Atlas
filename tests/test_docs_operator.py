@@ -22,14 +22,26 @@ NEW_ENV = (
     "SENTINEL_SUDO_EXE",
     "SENTINEL_WAKE_MAX_PER_HOUR",
     "SENTINEL_HEARTBEAT_URL",
+    "SENTINEL_RESIDENT_SENSOR_MAX_AGE",
 )
+
+
+def configuration_env_keys():
+    """D-AM-3: the SENTINEL_* keys come from the table in docs/configuration.md, not from a hand-written list."""
+    text = (ROOT / "docs" / "configuration.md").read_text()
+    return sorted(set(re.findall(r"(?m)^\| `(SENTINEL_[A-Z0-9_]+)` \|", text)))
 
 
 class OperatorDocs(unittest.TestCase):
     def test_no_bare_touch_acknowledgement(self):
         for name, text in DOCS.items():
             self.assertIsNone(re.search(r"touch \S*ALERT\.acked", text), name)
-        for name in ("README.md", "AGENTS.md", "docs/resident.md", "agent/claude-code/skills/atlas-resident/SKILL.md"):
+        for name in (
+            "README.md",
+            "AGENTS.md",
+            "docs/resident.md",
+            "agent/claude-code/skills/atlas-resident/SKILL.md",
+        ):
             self.assertIn("atlas.py ack", DOCS[name], name)
 
     def test_agent_account_is_not_trusted(self):
@@ -43,6 +55,35 @@ class OperatorDocs(unittest.TestCase):
             self.assertIn(k, DOCS["docs/configuration.md"], k)
         self.assertIn("runtime/", DOCS["docs/configuration.md"])
         self.assertNotIn("/var/tmp/sentinel", DOCS["docs/configuration.md"])
+
+    def test_every_documented_env_key_is_in_the_template(self):
+        keys = configuration_env_keys()
+        self.assertGreater(len(keys), 10, keys)
+        self.assertTrue(set(NEW_ENV) <= set(keys), "the pinned keys come from the table")
+        template = (ROOT / "examples" / "sentinel.env").read_text()
+        for k in keys:
+            self.assertRegex(
+                template,
+                r"(?m)^#? ?%s=" % k,
+                k + " is missing from examples/sentinel.env",
+            )
+
+    def test_every_escalation_kind_is_documented(self):
+        # IN-9: the README and the architecture list four kinds while the script reports six
+        kinds = sorted(
+            set(
+                re.findall(
+                    r"add_problem ([a-z-]+) ",
+                    (ROOT / "sentinel" / "escalation.sh").read_text(),
+                )
+            )
+        )
+        self.assertIn("resident-unresponsive", kinds)
+        readme = DOCS["README.md"].split("### Nobody is home", 1)[1].split("\n## ", 1)[0]
+        arch = (ROOT / "docs" / "architecture.md").read_text()
+        for k in kinds:
+            self.assertIn(k, readme, "README Nobody is home: " + k)
+            self.assertIn(k, arch, "docs/architecture.md: " + k)
 
     def test_readme_install_from_a_signed_tag_and_contributing(self):
         r = DOCS["README.md"]
