@@ -2830,3 +2830,43 @@ def test_registry_cli_remove_needs_an_existing_lock_file(gate, monkeypatch, caps
     assert cli.main(["remove", "/srv/a"]) == 1
     assert not (gate.state_dir / ".lock").exists()  # a root-owned lock would lock the hook out
     assert "lock" in capsys.readouterr().err
+
+
+MAIL_AND_CONTAINER_SOURCES = [
+    ("Read", {"file_path": "/var/mail/root"}, "mail-spool"),
+    ("Read", {"file_path": "/var/spool/mail/root"}, "mail-spool"),
+    ("Read", {"file_path": FAKE_HOME + "/Maildir/new/1"}, "mail-spool"),
+    ("Grep", {"pattern": "x", "path": "/var/spool"}, "mail-spool"),
+    ("Bash", {"command": "cat /var/mail/root"}, "mail-spool"),
+    ("Bash", {"command": "docker logs web"}, "container-logs"),
+    ("Bash", {"command": "docker container logs web"}, "container-logs"),
+    ("Bash", {"command": "docker compose logs"}, "container-logs"),
+    ("Bash", {"command": "docker-compose logs"}, "container-logs"),
+    ("Bash", {"command": "docker -H unix:///x logs web"}, "container-logs"),
+    ("Bash", {"command": "sudo podman logs web"}, "container-logs"),
+    ("Bash", {"command": "kubectl logs p"}, "container-logs"),
+    ("Bash", {"command": "docker attach web"}, "container-logs"),
+    ("Bash", {"command": "if docker logs web; then echo ok; fi"}, "container-logs"),
+    ("Bash", {"command": "mutt -f x"}, "mail-spool"),
+    ("Bash", {"command": "mail -H"}, "mail-spool"),
+    ("Bash", {"command": "sudo mail"}, "mail-spool"),
+]
+
+
+@pytest.mark.parametrize(
+    "name,tool_input,code",
+    MAIL_AND_CONTAINER_SOURCES,
+    ids=["%02d-%s" % (i, c[0]) for i, c in enumerate(MAIL_AND_CONTAINER_SOURCES)],
+)
+def test_mail_spools_and_container_logs_taint(gate, name, tool_input, code):
+    """AG-6 (D-AM-22): mail spools and container logs carry text written by others."""
+    assert gate.tool(name, tool_input) == "allow"
+    assert gate.state()["source"] == code
+
+
+@pytest.mark.parametrize(
+    "cmd", ["docker ps", "grep -rn mail docs", "ls /var/mail", "echo mail", "docker ps -a --format x"]
+)
+def test_mail_and_container_guards_stay_clean(gate, cmd):
+    assert gate.bash(cmd) == "allow"
+    assert gate.state() is None or not gate.tainted()
