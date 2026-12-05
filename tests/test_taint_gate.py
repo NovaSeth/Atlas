@@ -2870,3 +2870,25 @@ def test_mail_spools_and_container_logs_taint(gate, name, tool_input, code):
 def test_mail_and_container_guards_stay_clean(gate, cmd):
     assert gate.bash(cmd) == "allow"
     assert gate.state() is None or not gate.tainted()
+
+
+@pytest.mark.parametrize(
+    "cmd,code",
+    [
+        ("jour\\\nnalctl -n 5", "journalctl"),
+        ("cat /var/lo\\\ng/syslog", "var-log"),
+        ('cat "/var/lo\\\ng/syslog"', "var-log"),
+        ("sudo \\\n  journalctl -n 5", "journalctl"),
+        ('jour\\\nnalctl "unterminated', "journalctl"),  # the raw markers see the joined text too
+    ],
+)
+def test_backslash_newline_is_joined(hook_mod, cmd, code):
+    """AG-10a (D-AM-22): bash deletes backslash-newline inside unquoted and double-quoted words."""
+    assert hook_mod.bash_source(cmd, "/home/tester/project") == code
+
+
+def test_backslash_newline_stays_literal_in_single_quotes_and_before_cr(hook_mod):
+    assert hook_mod.bash_source("cat '/var/lo\\\ng/syslog'", "/home/tester/project") is None
+    assert hook_mod.bash_source("cat /var/lo\\\r\ng/syslog", "/home/tester/project") is None
+    toks = hook_mod.tokenize("echo a\\\nb")
+    assert [w.text() for k, w in toks if k == "w"] == ["echo", "ab"]
