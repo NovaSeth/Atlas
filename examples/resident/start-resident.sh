@@ -100,7 +100,18 @@ for prog in screen curl; do
 done
 
 # b. Never two sessions.
-if screen -ls 2>/dev/null | grep -qE "[0-9]+\.${RESIDENT_SESSION}[[:space:]]"; then
+# D-AM-22 (AG-17): the session name is compared as a string; it is never part of a regular expression
+# (a name such as `a.b` or `.*` would match other sessions).
+session_exists() {
+    local first
+    while read -r first _; do
+        if [[ $first =~ ^[0-9]+\.(.+)$ ]] && [[ ${BASH_REMATCH[1]} == "$RESIDENT_SESSION" ]]; then
+            return 0
+        fi
+    done < <(screen -ls 2>/dev/null)
+    return 1
+}
+if session_exists; then
     log "session '$RESIDENT_SESSION' already exists: not starting a second one"
     exit 0
 fi
