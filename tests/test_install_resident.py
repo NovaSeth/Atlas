@@ -155,6 +155,68 @@ class InstallResident(unittest.TestCase):
         self.assertIn(f"keeping existing {self.etc}/resident.env", r.stdout)
         self.assertNotRegex(r.stdout, r"install -m 0644 -o root -g root \S+ \S*/atlas/resident\.env")
 
+    def kept(self, text, *flags):
+        self.etc.mkdir(parents=True)
+        (self.etc / "resident.env").write_text(text)
+        return self.run_install("--resident-user", "ops-test", *flags)
+
+    def test_kept_env_reports_the_file_not_the_flags(self):
+        # D-AM-25 (IN-8): the summary names what is on disk, and says which flags were not applied
+        r = self.kept("RESIDENT_PERMISSION_MODE=plan\n", "--permission-mode", "acceptEdits", "--model", "opus")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"keeping existing {self.etc}/resident.env; flags ignored (the file decides):", r.stdout)
+        self.assertIn("--permission-mode acceptEdits (file: plan)", r.stdout)
+        self.assertIn("--model opus (file: account default)", r.stdout)
+        self.assertIn("AI resident for ops-test (trust level: plan, from the existing resident.env)", r.stdout)
+        summary = next(ln for ln in r.stdout.splitlines() if ln.startswith("==> AI resident: trust level"))
+        self.assertEqual(summary, "==> AI resident: trust level plan, model account default, effort account default")
+        self.assertIn(f"WARNING: flags not applied: {self.etc}/resident.env exists and is kept", r.stderr)
+        self.assertIn("rendered resident.env (not installed: the existing file is kept):", r.stdout)
+
+    def test_kept_env_with_matching_flags_has_no_warning(self):
+        r = self.kept(
+            'RESIDENT_PERMISSION_MODE="plan"\nRESIDENT_MODEL="opus"\n', "--permission-mode", "plan", "--model", "opus"
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("flags ignored", r.stdout)
+        self.assertNotIn("flags not applied", r.stderr)
+        self.assertIn("==> AI resident: trust level plan, model opus, effort account default", r.stdout)
+
+    def test_kept_env_lists_a_differing_resident_name(self):
+        r = self.kept(
+            'RESIDENT_PERMISSION_MODE=plan\nRESIDENT_NAME="box"\n',
+            "--permission-mode",
+            "plan",
+            "--resident-name",
+            "other",
+        )
+        self.assertIn("--resident-name other (file: box)", r.stdout)
+
+    def test_kept_env_that_cannot_be_read_lists_every_flag(self):
+        self.etc.mkdir(parents=True)
+        env = self.etc / "resident.env"
+        env.write_text("RESIDENT_PERMISSION_MODE=plan\n")
+        env.chmod(0)
+        self.addCleanup(env.chmod, 0o600)
+        if os.access(env, os.R_OK):
+            self.skipTest("the file is readable anyway (root)")
+        r = self.run_install("--resident-user", "ops-test", "--permission-mode", "plan", "--model", "opus")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("--permission-mode plan (file: unknown (not readable))", r.stdout)
+        self.assertIn("--model opus (file: unknown (not readable))", r.stdout)
+        self.assertIn("trust level unknown (not readable)", r.stdout)
+
+    def test_kept_bypass_env_still_warns(self):
+        r = self.kept("RESIDENT_PERMISSION_MODE=bypassPermissions\n", "--permission-mode", "plan")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WITHOUT asking", r.stdout + r.stderr)
+        self.assertIn("trust level: bypassPermissions, from the existing resident.env", r.stdout)
+
+    def test_kept_plan_env_with_bypass_flag_does_not_warn(self):
+        r = self.kept("RESIDENT_PERMISSION_MODE=plan\n", "--permission-mode", "bypassPermissions")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("WITHOUT asking", r.stdout + r.stderr)
+
     def test_bypass_adds_allow_flag_and_warning(self):
         r = self.run_install("--resident-user", "ops-test", "--permission-mode", "bypassPermissions")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
