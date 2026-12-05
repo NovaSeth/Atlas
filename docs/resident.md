@@ -18,8 +18,8 @@ service user. Give that account read access to the state directory and let it ac
 ```bash
 sudo usermod -aG atlas ops                 # read ALERT, events.jsonl, drift.log (state dir is 0750 atlas:atlas)
 # state changes (bless, ack) are made as the atlas user, for example:
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py bless
-sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas python3 /opt/atlas/atlas/atlas.py ack
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py bless
+sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py ack
 ```
 
 Give the agent its instructions: point it at `/opt/atlas/AGENTS.md` (or paste the example block in section 8).

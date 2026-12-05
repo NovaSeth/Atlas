@@ -33,7 +33,15 @@ class FirstRun(unittest.TestCase):
             self.sites.mkdir()
             (self.sites / "a.conf").write_text("<VirtualHost *:443>\n ServerName www.example.org\n</VirtualHost>\n")
         r = subprocess.run(
-            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state)]
+            [
+                "bash",
+                str(INSTALL),
+                "--dry-run",
+                "--code",
+                "/opt/atlas",
+                "--state",
+                str(self.state),
+            ]
             + ["--user", "atlas-test-nobody", *args],
             capture_output=True,
             text=True,
@@ -58,7 +66,8 @@ class FirstRun(unittest.TestCase):
         out = self.run_install("--resident-user", "ops-test", "--permission-mode", "plan").stdout
         self.assertNotRegex(out, r"\[dry-run\].*sed.*SENTINEL_RESIDENT_UNIT")
         self.assertRegex(
-            out, r"(?s)systemctl enable --now atlas-resident.*SENTINEL_RESIDENT_UNIT=atlas-resident\.service"
+            out,
+            r"(?s)systemctl enable --now atlas-resident.*SENTINEL_RESIDENT_UNIT=atlas-resident\.service",
         )
 
     def test_ssh_address_added_with_yes(self):
@@ -88,7 +97,8 @@ class FirstRun(unittest.TestCase):
             r = self.run_install("--yes", ssh="%s 1 203.0.113.2 22" % bad)
             self.assertNotRegex(
                 r.stdout,
-                r"\[dry-run\] (?!install -m).*known-ips\.txt|\[dry-run\] sudo.* sh .*%s" % re.escape(bad or "-"),
+                r"\[dry-run\] (?!install -m|runuser -u \S+ -- install -m).*known-ips\.txt|\[dry-run\] sudo.* sh .*%s"
+                % re.escape(bad or "-"),
                 bad,
             )
             self.assertIn("not a valid IP address", r.stderr, bad)
@@ -100,11 +110,18 @@ class FirstRun(unittest.TestCase):
             ("::ffff:192.0.2.1", "::ffff:192.0.2.1"),
         ):
             out = self.run_install("--yes", ssh="%s 1 203.0.113.2 22" % given).stdout
-            self.assertRegex(out, r"\[dry-run\] sudo.* %s /\S*known-ips\.txt" % re.escape(written), given)
+            self.assertRegex(
+                out,
+                r"\[dry-run\] sudo.* %s /\S*known-ips\.txt" % re.escape(written),
+                given,
+            )
 
     def test_without_ssh_it_prints_how_to_add(self):
         out = self.run_install("--yes").stdout
-        self.assertNotRegex(out, r"\[dry-run\] (?!install -m).*known-ips\.txt")
+        self.assertNotRegex(
+            out,
+            r"\[dry-run\] (?!install -m|runuser -u \S+ -- install -m).*known-ips\.txt",
+        )
         self.assertIn("known-ips.txt", out)
 
     def test_http_expectations_learned_on_fresh_state_with_vhosts(self):
@@ -122,10 +139,15 @@ class FirstRun(unittest.TestCase):
 
     def test_upgrade_keeps_existing_files(self):
         self.state.mkdir()
+        # D-AM-9: an upgrade target always has sentinel.env (the installer writes it); it marks a foreign-owned dir
+        (self.state / "sentinel.env").write_text("SENTINEL_EMAIL=ops@example.com\n")
         (self.state / "known-ips.txt").write_text("203.0.113.9\n")
         (self.state / "http-expected.json").write_text('{"my.host": [200]}\n')
         out = self.run_install("--yes", "--with-apache", ssh="198.51.100.7 1 203.0.113.2 22").stdout
-        self.assertNotRegex(out, r"\[dry-run\] (?!install -m).*known-ips\.txt")
+        self.assertNotRegex(
+            out,
+            r"\[dry-run\] (?!install -m|runuser -u \S+ -- install -m).*known-ips\.txt",
+        )
         self.assertNotRegex(out, r"\[dry-run\].*python3 -I.*http-expected")
         self.assertEqual((self.state / "known-ips.txt").read_text(), "203.0.113.9\n")
 
@@ -149,7 +171,12 @@ class LearnSnippet(unittest.TestCase):
         fetch.chmod(0o755)
         out = tmp / "http-expected.json"
         out.write_text("{}")
-        env = {**os.environ, "HTTP_SITES_DIR": str(sites), "HTTP_FETCH_CMD": str(fetch), "SENTINEL_ATLAS": str(tmp)}
+        env = {
+            **os.environ,
+            "HTTP_SITES_DIR": str(sites),
+            "HTTP_FETCH_CMD": str(fetch),
+            "SENTINEL_ATLAS": str(tmp),
+        }
         r = subprocess.run(
             ["python3", "-I", "-c", self.snippet(), str(ROOT), str(out)],
             capture_output=True,

@@ -31,7 +31,9 @@ SDIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ATLAS=${SENTINEL_ATLAS:-$SDIR/../atlas}
 # shellcheck source-path=SCRIPTDIR source=../atlas/lib.sh
 . "$SDIR/../atlas/lib.sh"
-atlas_load_env "$ATLAS"
+# D-AM-8: this runs as the operator, sentinel.env belongs to the Atlas account: settings only, never a command or a
+# loader variable (SENTINEL_BUS_CMD, LD_PRELOAD, PYTHONPATH, BASH_ENV ...). SENTINEL_BUS_CMD stays environment-only.
+atlas_load_env_restricted "$ATLAS"
 ESCALATION_LOG=${SENTINEL_ESCALATION_LOG:-${SENTINEL_STATE:-$ATLAS/runtime}/escalation.log}
 # Interval overridable ONLY for tests; 120 s in production.
 INTERVAL=${SENTINEL_INTERVAL:-120}
@@ -44,9 +46,9 @@ INTERVAL=${SENTINEL_INTERVAL:-120}
 # old events on every restart. --redact-untrusted: events from sensors that carry attacker text show only
 # their sensor name and a digest (audit 3). --max-per-hour: at most N lines an hour reach the agent, plus
 # one summary line when an hour closes with suppressed events (audit 9).
-# When bus.py is absent the sensor works exactly as before. SENTINEL_BUS_CMD overrides it (tests).
+# When bus.py is absent the sensor works exactly as before. SENTINEL_BUS_CMD (environment only) overrides it (tests).
 REPO_ROOT=$(cd "$SDIR/.." && pwd)
-BUS_CMD=${SENTINEL_BUS_CMD:-"python3 $REPO_ROOT/sentinel/bus.py"}
+BUS_CMD=${SENTINEL_BUS_CMD:-"python3 -I $REPO_ROOT/sentinel/bus.py"}
 MAIN_PID=$$
 BUS_FILE=${SENTINEL_BUS_FILE:-$ATLAS/events.jsonl}
 STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/session-sensor.XXXXXX")
@@ -62,8 +64,12 @@ if [ "$ONCE" = 1 ]; then
         once_notice_done=1
         echo "ATLAS SENSOR: once state not usable ($1); running in memory, a re-arm may repeat a standing alert"
     }
+    # a state file that is a symlink is never written through: the whole once state is unusable then
+    safe_write_target() { [ ! -L "$1" ]; }
     cand=${SENTINEL_SENSOR_STATE_DIR:-$(python3 -I "$SDIR/bus.py" wake-dir "$BUS_FILE" 2>/dev/null)}
     if [ -n "$cand" ] && { [ -d "$cand" ] || mkdir -m 700 "$cand" 2>/dev/null; } && [ -d "$cand" ] \
+        && safe_write_target "$cand/sensor-seen" && safe_write_target "$cand/sensor-key" \
+        && safe_write_target "$cand/sensor-bus-mark" \
         && ( : >> "$cand/sensor-seen" ) 2>/dev/null && ( : >> "$cand/sensor-key" ) 2>/dev/null; then
         ONCE_DIR=$cand
         KEYF="$ONCE_DIR/sensor-key"; MARKF="$ONCE_DIR/sensor-bus-mark"
@@ -72,7 +78,9 @@ if [ "$ONCE" = 1 ]; then
         awk -v c="$(( $(date +%s) - 3600 ))" '$1 >= c' "$ONCE_DIR/sensor-seen" > "$STATE_DIR/seen.new" 2>/dev/null \
             && cat "$STATE_DIR/seen.new" > "$ONCE_DIR/sensor-seen" 2>/dev/null
     else
-        once_unusable "${cand:-no state directory}"
+        if [ -n "$cand" ] && [ -d "$cand" ] && { [ -L "$cand/sensor-seen" ] || [ -L "$cand/sensor-key" ] \
+            || [ -L "$cand/sensor-bus-mark" ]; }; then once_unusable "symlink in $cand"; else
+            once_unusable "${cand:-no state directory}"; fi
     fi
     # Stops everything this run started, however it ends (normal, SIGTERM, SIGINT); SIGKILL is covered by
     # the orphan guard below.
@@ -108,16 +116,27 @@ if [ -n "${SENTINEL_BUS_CMD:-}" ] || [ -f "$REPO_ROOT/sentinel/bus.py" ]; then
     replay_gap() {
         python3 -I "$SDIR/bus.py" replay "$BUS_FILE" "$1" "$2" "$SEEN" --redact-untrusted 2>/dev/null
     }
-    # Records every printed follower line's fingerprint (the trailing [..]) so a replay after a
-    # restart does not print it again.
+    # Passes the follower's lines through. --once: the follower records seen keys itself, BEFORE it prints
+    # (D-AM-7), so this only marks the burst. Monitor form: records every printed line's fingerprint (the
+    # trailing [..]) so a replay after a follower restart does not print it again.
     track_seen() {
         local line fp
         while IFS= read -r line; do
             printf '%s\n' "$line"
-            [ "$ONCE" = 1 ] && : > "$FIRED"
+            if [ "$ONCE" = 1 ]; then
+                : > "$FIRED"
+                continue
+            fi
             fp=${line##*\[}; fp=${fp%\]*}
             printf '%s %s\n' "$(date +%s)" "$fp" >> "$SEEN"
         done
+    }
+    # Sets start_off/start_ino from the mark file ("offset inode [size]"); empty when there is none or it is damaged.
+    load_mark() {
+        start_off=""; start_ino=""
+        if [ -n "$MARKF" ] && [ -r "$MARKF" ]; then read -r start_off start_ino _ < "$MARKF" || true; fi
+        case "$start_off$start_ino" in *[!0-9]*) start_off=""; start_ino="" ;; esac
+        [ -n "$start_ino" ] || start_off=""
     }
     (
         # A follower that exits (crash, EOF) is restarted after 30 s: a dead follower would be silence
@@ -125,13 +144,12 @@ if [ -n "${SENTINEL_BUS_CMD:-}" ] || [ -f "$REPO_ROOT/sentinel/bus.py" ]; then
         # --from-end alone would lose everything emitted during that gap, so the size and inode of the
         # bus file are recorded when each follower starts; the next one first replays what was
         # appended since (`bus.py replay`, with the same redaction). The first start has nothing to replay.
-        start_off=""; start_ino=""
-        # --once: the gap since the previous run is replayed first (mark = size and inode of the bus file
-        # when its follower started, never moved at exit); --reset keeps the mark, only the key goes.
-        if [ -n "$MARKF" ] && [ -r "$MARKF" ]; then read -r start_off start_ino < "$MARKF" || true; fi
-        case "$start_off$start_ino" in *[!0-9]*) start_off=""; start_ino="" ;; esac
-        [ -n "$start_ino" ] || start_off=""
+        # --once: the gap since the previous run is replayed first. The mark is the bus position the previous
+        # follower had handled (it saves it as it goes, D-AM-7), so a re-arm replays only what is new; it is read
+        # again after every follower restart. --reset keeps the mark, only the key goes.
+        load_mark
         while kill -0 "$MAIN_PID" 2>/dev/null; do
+            [ "$ONCE" = 1 ] && load_mark
             cur_ino=$(stat -c %i "$BUS_FILE" 2>/dev/null || echo 0)
             cur_off=$(stat -c %s "$BUS_FILE" 2>/dev/null || echo 0)
             if [ -n "$start_off" ]; then
@@ -143,9 +161,15 @@ if [ -n "${SENTINEL_BUS_CMD:-}" ] || [ -f "$REPO_ROOT/sentinel/bus.py" ]; then
             fi
             start_off=$cur_off; start_ino=$cur_ino
             [ -n "$MARKF" ] && printf '%s %s\n' "$cur_off" "$cur_ino" > "$MARKF" 2>/dev/null
+            # --once: the follower dedups through the seen file and saves its position in the mark file (D-AM-7)
+            once_args=()
+            if [ "$ONCE" = 1 ]; then
+                once_args=(--seen-file "$SEEN")
+                [ -n "$MARKF" ] && once_args+=(--mark-file "$MARKF")
+            fi
             # shellcheck disable=SC2086  # BUS_CMD is deliberately word-split
             PYTHONUNBUFFERED=1 $BUS_CMD follow --min-severity alert --dedup-seconds 3600 --from-end \
-                --redact-untrusted --max-per-hour "${SENTINEL_WAKE_MAX_PER_HOUR:-12}" > >(track_seen) &
+                --redact-untrusted --max-per-hour "${SENTINEL_WAKE_MAX_PER_HOUR:-12}" "${once_args[@]}" > >(track_seen) &
             FPID=$!
             # Orphan guard: when this script is killed (even SIGKILL, which runs no trap), the
             # follower must not live on. Poll the parent every 2 s; cheap, no busy loop.
@@ -188,7 +212,9 @@ while true; do
     fi
     last=$(tail -1 "$ESCALATION_LOG" 2>/dev/null || true)
     if [ -n "$last" ] && ! printf '%s' "$last" | grep -q ' ok ('; then
-        cur="${cur:+$cur | }ESCALATION REPORTS: $last"
+        # the log line is host text too: same filter as the ALERT excerpt (ANSI, control and format characters)
+        last_clean=$(printf '%s' "$last" | python3 -I "$SDIR/untrusted.py" clean-unicode 300)
+        cur="${cur:+$cur | }ESCALATION REPORTS: $last_clean"
         # the leading ISO timestamp differs on every run: compare the rest only
         key="${key:+$key | }escalation:${last#* }"
     fi

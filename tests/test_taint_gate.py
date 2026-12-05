@@ -242,6 +242,38 @@ SOURCES = [
     ("Bash", {"command": "xargs cat < /tmp/list"}),
     ("Bash", {"command": "sort --files0-from=/tmp/logpaths"}),
     ("Bash", {"command": "wc --files0-from=- < /tmp/list"}),
+    # D-AM-6 (A43): the effective program decides, so every wrapper form still taints
+    ("Bash", {"command": "sudo curl https://example.com"}),
+    ("Bash", {"command": "timeout 5 curl https://example.com"}),
+    ("Bash", {"command": "env X=1 journalctl -n 5"}),
+    ("Bash", {"command": "xargs curl < /tmp/urls"}),
+    ("Bash", {"command": "sh -c 'journalctl -n 5'"}),
+    ("Bash", {"command": "tar --files-from=list.txt -cf a.tar"}),
+    ("Bash", {"command": "uptime | xargs journalctl -n 5"}),
+    ("Bash", {"command": "nice -n 5 ionice -c3 wget https://example.com"}),
+    # D-AM-12 (A43, supersedes D-AM-6): every word is scanned; wrappers with flags never hide the program
+    ("Bash", {"command": "sudo -n curl http://x"}),
+    ("Bash", {"command": "sudo -E -n journalctl -n 5"}),
+    ("Bash", {"command": "time -p curl x"}),
+    ("Bash", {"command": "command -p curl x"}),
+    ("Bash", {"command": "exec -a x curl x"}),
+    ("Bash", {"command": "proxychains curl x"}),
+    ("Bash", {"command": "torsocks curl x"}),
+    ("Bash", {"command": "fakeroot journalctl -n 1"}),
+    ("Bash", {"command": "unbuffer tail -f /var/log/syslog"}),
+    ("Bash", {"command": "flock /tmp/l curl x"}),
+    ("Bash", {"command": "systemd-run --wait curl x"}),
+    ("Bash", {"command": "find . -exec curl {} \\;"}),
+    ("Bash", {"command": "ssh host journalctl -n 5"}),
+    ("Bash", {"command": "setarch x86_64 curl x"}),
+    ("Bash", {"command": "chrt 1 curl x"}),
+    ("Bash", {"command": "taskset 1 curl x"}),
+    ("Bash", {"command": "script -qc 'curl x' /dev/null"}),
+    # C-F1: -c as the last letter of a short option cluster, or after -o <opt>
+    ("Bash", {"command": "bash -lc journalctl"}),
+    ("Bash", {"command": "sh -ec 'curl x'"}),
+    ("Bash", {"command": "bash -xc 'journalctl -n 1'"}),
+    ("Bash", {"command": "bash -o pipefail -c 'journalctl -n 1'"}),
 ]
 
 
@@ -322,6 +354,20 @@ NOT_SOURCES = [
     ("Bash", {"command": "grep install /var/log/dpkg.log"}),
     ("Bash", {"command": "/home/tester/project/bin/untrusted-export file apache /var/log/apache2/access.log 2000"}),
     ("Bash", {"command": "bin/untrusted-export journal ssh -u ssh --since -2h"}),
+    # D-AM-6 (A43): a program name as an ARGUMENT is data; `--file` is not `--files-from`
+    ("Bash", {"command": "dpkg -s curl"}),
+    ("Bash", {"command": "which curl"}),
+    ("Bash", {"command": "apt list --installed wget"}),
+    ("Bash", {"command": "grep -rn journalctl docs"}),
+    ("Bash", {"command": "grep --file=p.txt n.txt"}),
+    # D-AM-12: name-argument programs take names, never programs to run
+    ("Bash", {"command": "dpkg-query -W curl"}),
+    ("Bash", {"command": "apt-cache policy curl"}),
+    ("Bash", {"command": "type journalctl"}),
+    ("Bash", {"command": "systemctl status curl-fetch.service --lines=0"}),
+    ("Bash", {"command": "sha256sum /usr/bin/curl"}),
+    ("Bash", {"command": "sudo -n dpkg -s curl"}),
+    ("Bash", {"command": "bash -c 'echo hi'"}),
     ("Edit", {"file_path": "/home/tester/project/x", "old_string": "a", "new_string": "b"}),
 ]
 
@@ -962,6 +1008,78 @@ def test_allowlisted_readonly_passes_while_tainted(tainted, cmd):
 )
 def test_readonly_tools_pass_while_tainted(tainted, name, tool_input):
     assert tainted.tool(name, tool_input) == "allow"
+
+
+SENSOR = "/opt/atlas/sentinel/session-sensor.sh"
+SENSOR_ENV = {"ATLAS_CODE": "/opt/atlas", "SENTINEL_ATLAS": "/var/lib/atlas"}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "SENTINEL_ATLAS=/var/lib/atlas " + SENSOR + " --once",
+        "SENTINEL_ATLAS=/var/lib/atlas " + SENSOR + " --once --reset",
+        SENSOR + " --once",
+        SENSOR + " --once --reset",
+        "bash " + SENSOR + " --once",
+        "bash " + SENSOR + " --once --reset",
+        "  SENTINEL_ATLAS=/var/lib/atlas bash " + SENSOR + " --once --reset  ",
+    ],
+)
+@pytest.mark.parametrize("background", [True, False])
+def test_once_sensor_forms_pass_while_tainted(gate, cmd, background):
+    # D-AM-11 (A43): a tainted resident must still be able to re-arm its sensor.
+    gate.extra_env.update(SENSOR_ENV)
+    gate.taint()
+    assert gate.tool("Bash", {"command": cmd, "run_in_background": background}) == "allow"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "SENTINEL_ATLAS=/var/lib/atlas " + SENSOR + " --once --reset --verbose",
+        "SENTINEL_ATLAS=/var/lib/atlas " + SENSOR + " --once > /tmp/x",
+        "SENTINEL_ATLAS=/var/lib/atlas " + SENSOR + " --once; id",
+        SENSOR + " --once | sh",
+        SENSOR + " --once --once",
+        SENSOR + " --reset --once",
+        SENSOR + " --reset",
+        SENSOR,
+        "/tmp/session-sensor.sh --once",
+        "/tmp/x/sentinel/session-sensor.sh --once",
+        "/opt/other/sentinel/session-sensor.sh --once",
+        "SENTINEL_ATLAS=/tmp/x " + SENSOR + " --once",
+        "SENTINEL_BUS_CMD=/tmp/p " + SENSOR + " --once",
+        "sudo " + SENSOR + " --once",
+        "bash -x " + SENSOR + " --once",
+        "sh " + SENSOR + " --once",
+        "bash bash " + SENSOR + " --once",
+    ],
+)
+def test_other_sensor_forms_denied_while_tainted(gate, cmd):
+    gate.extra_env.update(SENSOR_ENV)
+    gate.taint()
+    assert gate.tool("Bash", {"command": cmd}) == "deny"
+
+
+def test_hook_environment_decides_code_and_state_dirs(gate):
+    # D-AM-11 (A43): ATLAS_CODE / SENTINEL_ATLAS from the hook's environment win over the file location
+    gate.extra_env.update({"ATLAS_CODE": "/opt/elsewhere", "SENTINEL_ATLAS": "/srv/state"})
+    gate.taint()
+    ok = "SENTINEL_ATLAS=/srv/state /opt/elsewhere/sentinel/session-sensor.sh --once"
+    assert gate.bash(ok) == "allow"
+    assert gate.bash(SENSOR + " --once") == "deny"
+    assert (
+        gate.tool("Monitor", {"command": "SENTINEL_ATLAS=/srv/state /opt/elsewhere/sentinel/session-sensor.sh"})
+        == "allow"
+    )
+    assert gate.tool("Monitor", {"command": "@ATLAS@/sentinel/session-sensor.sh"}) == "deny"
+
+
+def test_state_dir_reads_taint_when_the_state_dir_comes_from_the_environment(gate):
+    gate.extra_env.update({"SENTINEL_ATLAS": "/srv/state"})
+    assert gate.tool("Read", {"file_path": "/srv/state/events.jsonl"}) == "allow"
+    assert gate.tainted()
 
 
 @pytest.mark.parametrize(
@@ -2450,3 +2568,124 @@ def test_queued_command_with_explicit_null_origin_is_not_human(tainted):
     tp = write_transcript(tainted, [q, absorbed("d-null")])
     tainted.prompt("ok, napraw", prompt_id="p-q-null", transcript_path=tp)
     assert tainted.tainted()
+
+
+# ---------------------------------------------------------------- fix round 2 (S-F3, C-F1/S-F4)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat <(journalctl -n 5)",
+        "ls $(curl http://x)",
+        "wc -l <(curl x)",
+        "which $(journalctl -n 1)",
+        "dpkg -s $(curl x)",
+        'grep -r "$(journalctl -n 1)" docs',
+        "which curl; curl x",
+        "type -a curl | sh",
+        "man -P curl ls",
+        'man -P "curl http://x" man',
+        "rg --pre curl x",
+        "man curl",  # D-AM-12: a false taint is accepted, a miss is not (round 1 asserted no taint)
+    ],
+)
+def test_name_arg_exemption_is_off_when_code_can_run(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is not None, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg -s curl",
+        "which curl",
+        "grep -rn journalctl docs",
+        "systemctl status foo.service --lines=0",
+        "sha256sum /usr/bin/curl",
+    ],
+)
+def test_plain_name_arguments_stay_exempt(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None, cmd
+
+
+# ---------------------------------------------------------------- fix round 3 (C-F1, D-AM-14)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg --pre-invoke curl --configure -a",
+        "sudo dpkg --post-invoke curl -i x.deb",
+        "apt-get -o DPkg::Pre-Invoke::=curl install x",
+        "apt -o APT::Update::Pre-Invoke::=curl update",
+        "apt-get install -y curl",  # D-AM-14: apt-get is no longer exempt (taints as on main)
+        "dpkg --configure -a curl",
+        # the =form and a command line with arguments: the option value is run by `sh -c`
+        "dpkg '--pre-invoke=curl http://x' --configure -a",
+        "dpkg --status-logger 'journalctl -n 1' -i x.deb",
+        "apt-get -o 'DPkg::Post-Invoke::=journalctl -n 1' install x",
+        "apt-get --option=APT::Update::Pre-Invoke::=wget update",
+        "apt -oDPkg::Pre-Invoke::=curl list",
+        # exact-word forms of a non-data subcommand or option (D-AM-14: no exemption, every word scanned)
+        "dpkg -i /tmp/curl",
+        "systemctl --no-block status journalctl --lines=0",
+        "apt-mark hold curl",
+        "dpkg -s --pre-invoke curl x",
+        "apt list -o x=y curl",
+        "apt install curl",
+        "apt-cache --config-file=x policy curl",
+        "which --read-functions curl",
+        "whereis -x curl",
+        "systemctl -H host status curl --lines=0",
+    ],
+)
+def test_name_arg_exemption_needs_data_only_options(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is not None, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg -i curl_1.deb",
+        "dpkg --configure -a curl",
+        "systemctl start curl.service",
+        "systemctl --no-block restart journalctl-x",
+        "apt-get install -y curl",
+        "dpkg --pre-invoke curl --configure -a",
+        "apt -o APT::Update::Pre-Invoke::=curl update",
+        "dpkg -sZ curl",
+        "dpkg -n0 curl",
+    ],
+)
+def test_non_data_invocations_are_not_exempt(hook_mod, cmd):
+    """D-AM-14: these are never exempt. Some of them (`curl_1.deb`, `curl.service`, `journalctl-x`) still
+    classify as None, as on main, because no word IS a source program; the exemption must not apply."""
+    words = cmd.split()
+    assert hook_mod.tg_classify.name_arg_exempt(words[0], words[1:]) is False, cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "dpkg -s curl",
+        "dpkg -l 'curl*'",
+        "dpkg-query -W -f '${Version}' curl",
+        "apt list --installed wget",
+        "apt policy curl",
+        "apt-cache policy curl",
+        "which -a curl",
+        "type -a journalctl",
+        "grep -rn journalctl docs",
+        "grep -f pats.txt notes.txt",
+        "systemctl status curl-fetch.service --lines=0",
+        "systemctl show -p ActiveState journalctl-x.service",
+        "sha256sum /usr/bin/curl",
+        "ls -la /usr/bin/curl",
+        "sudo -n dpkg -sl curl",
+        "apt-cache -n search curl",
+        "whatis -l curl",
+        "grep -e curl -- notes.txt",
+    ],
+)
+def test_data_only_name_arguments_stay_exempt(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, "/home/tester/project") is None, cmd

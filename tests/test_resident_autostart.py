@@ -126,6 +126,27 @@ class StartScript(unittest.TestCase):
         self.assertIn("screen -DmS claude", self.trace.read_text())
         self.assertEqual(os.listdir(self.state), [], "nothing may be written under the state dir")
 
+    def test_harness_environment_carries_state_and_code_dirs(self):
+        # D-AM-11 (A43): the script unsets both names to ignore the caller's values, then must export the validated
+        # ones again; without them the taint gate derives the wrong state dir and the first `check` falls back.
+        dump = self.tmp / "env-dump"
+        stub(self.bin / "screen", f'[ "$1" = -ls ] && exit 1\nenv > {dump}\nexit 0')
+        r = self.run_script()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = dict(ln.split("=", 1) for ln in dump.read_text().splitlines() if "=" in ln and ln[0].isalpha())
+        self.assertEqual(got.get("SENTINEL_ATLAS"), str(self.state))
+        self.assertEqual(got.get("ATLAS_CODE"), "/opt/atlas")
+        given = {
+            "PATH",
+            "RESIDENT_ENV",
+            "HOME",
+            "XDG_STATE_HOME",
+            "RESIDENT_ENV_TRUSTED_UID",
+            "RESIDENT_ENV_TRUSTED_ROOT",
+        }
+        shell = {"PWD", "SHLVL", "OLDPWD", "LC_ALL", "LANG"}  # added by the shell itself, not by the script
+        self.assertEqual(set(got) - given - shell - {"SENTINEL_ATLAS", "ATLAS_CODE"}, set(), "no other new variable")
+
     def test_permission_mode_is_configurable(self):
         self.write_env("RESIDENT_PERMISSION_MODE=plan\n")
         r = self.run_script("--dry-run")
