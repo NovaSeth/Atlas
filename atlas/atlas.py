@@ -1374,39 +1374,85 @@ def report_bridges(raw):
     return names[:BRIDGE_LIMIT]
 
 
-def cmd_delivered():
-    # D-AM-23: the resident cannot delete in the atlas-owned state dir; this verb runs as the atlas user (same sudoers
-    # pattern as ack), deletes only REPORT-TO-SEND, and leaves a trail.
-    # T-AM-12 fix r1: the deletion is bound to the sha of the report the resident delivered, so a report the patrol
-    # wrote after that delivery is never deleted unseen.
-    given = sys.argv[2] if len(sys.argv) == 3 else ""
-    if not DELIVERED_SHA_RE.fullmatch(given):
-        print(t("atlas.delivered_usage"), file=sys.stderr)
-        return 2
-    report = os.path.join(BASE, "REPORT-TO-SEND")
+LEFTOVER_RE = re.compile(r"\.REPORT-TO-SEND\.delivered\.(\d+)\.[0-9a-f]+")  # a delivered run's private temp name
+
+
+def read_regular(path):
+    """Bytes of a regular file, never through a symlink and never blocking on a fifo (D-AM-40); OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        return f.read()
+
+
+def drift_line(text):
     try:
-        raw = open(report, "rb").read()
-        st = os.stat(report)
-    except OSError:
-        print(t("atlas.delivered_nothing"), file=sys.stderr)
-        return 1
-    if not hashlib.sha256(raw).hexdigest().startswith(given):
-        print(t("atlas.delivered_mismatch"), file=sys.stderr)
-        return 3
+        with open(os.path.join(BASE, "drift.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (now_iso(), text))
+    except OSError as e:
+        print("atlas: drift.log line not written: %s" % e, file=sys.stderr)
+
+
+def restore_undelivered(tmp, report, tag):
+    """Put an undelivered report back without clobbering a newer one (D-AM-40, B-AM-12). A hard link fails with
+    FileExistsError when a newer REPORT-TO-SEND exists: that one stays the report (the patrol and the sensor read
+    only that name), and the older content is kept under the visible name REPORT-TO-SEND.undelivered.<tag> and
+    named in drift.log, so nothing is lost silently. link keeps the file mode; the temp name is removed afterwards.
+    Returns False when the temp file had to stay (the next `delivered` retries)."""
     try:
-        st2 = os.stat(report)
-        raced = (st2.st_mtime_ns, st2.st_ino) != (st.st_mtime_ns, st.st_ino) or open(report, "rb").read() != raw
+        os.link(tmp, report)
+    except FileExistsError:
+        keep = "%s.undelivered.%s" % (report, tag)
+        try:
+            os.link(tmp, keep)
+        except FileExistsError:
+            pass  # the same content was kept before
+        except OSError:
+            return False
+        drift_line("report not delivered, kept next to a newer one: %s" % os.path.basename(keep))
     except OSError:
-        raced = True
-    if raced:
-        # the patrol wrote a new report after we read this one: it was not delivered, so it is kept
-        print(t("atlas.delivered_raced"), file=sys.stderr)
-        return 3
+        return False
     try:
-        os.unlink(report)
+        os.unlink(tmp)
     except OSError:
-        print(t("atlas.delivered_nothing"), file=sys.stderr)
-        return 1
+        return False
+    return True
+
+
+def recover_leftovers(report, given):
+    """A crash between the rename and the unlink/restore of an earlier run leaves its temp file (D-AM-40, B-AM-12):
+    one with the delivered sha is removed (it was delivered), any other is restored like a raced one. A temp file
+    of a run that is still alive is left alone."""
+    try:
+        names = sorted(os.listdir(os.path.dirname(report)))
+    except OSError:
+        return
+    for name in names:
+        m = LEFTOVER_RE.fullmatch(name)
+        if not m:
+            continue
+        try:
+            os.kill(int(m.group(1)), 0)
+            continue  # alive (or not ours to signal)
+        except (ProcessLookupError, OverflowError, ValueError):
+            pass
+        except OSError:
+            continue
+        tmp = os.path.join(os.path.dirname(report), name)
+        try:
+            sha256 = hashlib.sha256(read_regular(tmp)).hexdigest()
+        except OSError:
+            continue
+        if sha256.startswith(given):
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+        else:
+            restore_undelivered(tmp, report, sha256[:12])
+
+
+def record_delivered(raw):
+    """The trail of a delivered report: one drift.log line and one bus event; prints the confirmation."""
     sha256 = hashlib.sha256(raw).hexdigest()
     names = report_bridges(raw)
     try:
@@ -1423,6 +1469,50 @@ def cmd_delivered():
     )
     print("report delivered")
     return 0
+
+
+def cmd_delivered():
+    # D-AM-23: the resident cannot delete in the atlas-owned state dir; this verb runs as the atlas user (same sudoers
+    # pattern as ack), deletes only REPORT-TO-SEND, and leaves a trail.
+    # T-AM-12 fix r1: the deletion is bound to the sha of the report the resident delivered, so a report the patrol
+    # wrote after that delivery is never deleted unseen.
+    # D-AM-40 (B-AM-12): the order is the contract: compare, rename to a private name in the same directory (atomic;
+    # from then on a writer creates a NEW REPORT-TO-SEND that our unlink never touches), re-read and re-verify the
+    # sha of what was renamed, then unlink it, or put it back without clobbering (restore_undelivered).
+    given = sys.argv[2] if len(sys.argv) == 3 else ""
+    if not DELIVERED_SHA_RE.fullmatch(given):
+        print(t("atlas.delivered_usage"), file=sys.stderr)
+        return 2
+    report = os.path.join(BASE, "REPORT-TO-SEND")
+    recover_leftovers(report, given)
+    try:
+        raw = read_regular(report)
+        os.stat(report, follow_symlinks=False)
+    except OSError:
+        print(t("atlas.delivered_nothing"), file=sys.stderr)
+        return 1
+    if not hashlib.sha256(raw).hexdigest().startswith(given):
+        print(t("atlas.delivered_mismatch"), file=sys.stderr)
+        return 3
+    tmp = os.path.join(BASE, ".REPORT-TO-SEND.delivered.%d.%s" % (os.getpid(), os.urandom(6).hex()))
+    try:
+        os.rename(report, tmp)
+    except OSError:
+        print(t("atlas.delivered_nothing"), file=sys.stderr)
+        return 1
+    try:
+        raw = read_regular(tmp)
+        tag = hashlib.sha256(raw).hexdigest()
+    except OSError:  # a symlink or special file was swapped in: never followed, put back as it is
+        raw, tag = None, os.urandom(6).hex() + "0" * 6
+    if raw is None or not tag.startswith(given):
+        # the report changed between the compare and the rename: it was not delivered, so it is kept
+        restore_undelivered(tmp, report, tag[:12])
+        print(t("atlas.delivered_raced"), file=sys.stderr)
+        return 3
+    with contextlib.suppress(OSError):
+        os.unlink(tmp)  # a failure leaves the temp file: the next run removes it as delivered
+    return record_delivered(raw)
 
 
 def snapshot_unknowns(snap):
