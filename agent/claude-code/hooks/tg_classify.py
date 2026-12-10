@@ -288,7 +288,19 @@ WRAPPER_VALUE_OPTS = {
     "time": frozenset({"-f", "-o"}),
 }
 WRAPPER_LONG_VALUE_OPTS = frozenset(
-    {"--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user", "--unset", "--signal"}
+    {
+        "--user",
+        "--group",
+        "--chdir",
+        "--host",
+        "--prompt",
+        "--role",
+        "--type",
+        "--other-user",
+        "--unset",
+        "--signal",
+        "--split-string",
+    }
 )
 
 
@@ -304,8 +316,26 @@ GLOB_ROOTS = (
 WORDS_PER_SEGMENT_MAX = 64
 
 
-def effective_program(words):
-    """(index, basename) of the program after env assignments and wrappers such as sudo/timeout."""
+def wrapper_option(value_opts, a):
+    """(option, attached value) of the first value-taking option in the wrapper word `a`, or (None, None).
+    The value is None when it is the next word. A short cluster is read like getopt does: the first letter that
+    takes a value ends the cluster (`-nD /x`, `-D/x`); a long option may be abbreviated (`--chd`)."""
+    if a.startswith("--"):
+        name, eq, val = a.partition("=")
+        for full in sorted(WRAPPER_LONG_VALUE_OPTS):
+            if name == full or (len(name) >= 4 and full.startswith(name)):  # D-AM-42: `--chd` is `--chdir`
+                return full, (val if eq else None)
+        return None, None
+    for k in range(1, len(a)):
+        if "-" + a[k] in value_opts:
+            return "-" + a[k], (a[k + 1 :] or None)
+    return None, None
+
+
+def effective_program(words, steps=None):
+    """(index, basename) of the program after env assignments and wrappers such as sudo/timeout. `steps`, a
+    list, receives (wrapper, option, value) for every value-taking wrapper option passed on the way
+    (value None = missing); wrapper_cwds reads it (D-AM-42)."""
     i = 0
     while i < len(words):
         w = words[i]
@@ -320,8 +350,13 @@ def effective_program(words):
                 if words[i] == "--":
                     i += 1
                     break
-                takes = words[i] in value_opts or words[i] in WRAPPER_LONG_VALUE_OPTS
-                i += 2 if takes else 1
+                opt, val = wrapper_option(value_opts, words[i])
+                i += 1
+                if opt is not None and val is None and i < len(words):
+                    val = words[i]  # the value is the next word
+                    i += 1
+                if opt is not None and steps is not None:
+                    steps.append((b, opt, val))
             if b == "timeout" and i < len(words):
                 i += 1  # duration
             continue
@@ -623,10 +658,57 @@ def _merge_cwds(cwds, new):
     return tuple(out)
 
 
-def _segment_cwds(words, pi, cwds):
-    """D-AM-22: `env -C DIR cmd` and `sudo -D DIR cmd` run cmd in DIR, like a `cd` for this segment only."""
-    wd = chdir_option(words, pi) if pi else None
-    return _merge_cwds(cwds, cd_targets(["cd", wd], 0, cwds)) if wd else cwds
+# D-AM-42: wrappers that change the directory of the program they run. `env -C`/`--chdir` and `sudo -D`/`--chdir`
+# are modelled exactly, in execution order, for every member of the incoming set. `env -S` runs a string the
+# gate does not follow. Programs that change the directory themselves and are recognised cheaply fall to
+# UNKNOWN_CWD (a relative word or destination after them is judged unresolved): chroot, `nsenter`/`unshare` with a
+# working-directory option, `systemd-run` with a working directory, `su`/`runuser` with a login shell, `bwrap
+# --chdir`, `start-stop-daemon --chdir`. Anything else about a directory option that is not understood is UNKNOWN too.
+CHDIR_WRAPPER_OPTS = {"env": "-C", "sudo": "-D"}
+
+
+def _chdir_step(wrapper, opt, val, cwds):
+    """The set after one wrapper option, or None when the option does not change the directory."""
+    if opt in ("-S", "--split-string") and wrapper == "env":
+        return _merge_cwds(cwds, (UNKNOWN_CWD,))  # the string is parsed into words the gate does not see
+    if opt != "--chdir" and CHDIR_WRAPPER_OPTS.get(wrapper) != opt:
+        return None
+    if wrapper not in CHDIR_WRAPPER_OPTS or not val or val[0] in "-+" or CD_UNRESOLVED.search(val):
+        return _merge_cwds(cwds, (UNKNOWN_CWD,))  # missing, expanding or odd value, or a wrapper we do not model
+    return _merge_cwds(cwds, cd_targets(["cd", val], 0, cwds))
+
+
+def _program_changes_directory(prog, args):
+    """True for a program that runs its command in another directory in a way we do not resolve (D-AM-42)."""
+    if prog == "chroot":
+        return True
+    if prog in ("nsenter", "unshare"):
+        return any(a.startswith("--wd") or (short_cluster(a, "w")) for a in args)
+    if prog == "systemd-run":
+        return any(a.startswith("--working") or "WorkingDirectory" in a for a in args)
+    if prog in ("su", "runuser"):
+        return any(a == "-" or a == "--login" or short_cluster(a, "l") for a in args)
+    if prog in ("bwrap", "start-stop-daemon"):
+        return any(a.startswith("--chdir") or a == "-d" for a in args)
+    return False
+
+
+def wrapper_cwds(words, pi, cwds):
+    """D-AM-22, D-AM-42: the directories the program at words[pi] may run in: the segment's set plus every
+    `env -C DIR` / `sudo -D DIR` (and `--chdir`) before it, a relative DIR against the result of the one before.
+    It applies to the wrapped program's arguments only, never to a redirection of the segment."""
+    cwds = tuple(cwds)
+    if pi is None:
+        return cwds
+    steps = []
+    effective_program(words, steps)
+    for wrapper, opt, val in steps:
+        nxt = _chdir_step(wrapper, opt, val, cwds)
+        if nxt is not None:
+            cwds = nxt
+    if _program_changes_directory(os.path.basename(words[pi]), words[pi + 1 :]):
+        cwds = _merge_cwds(cwds, (UNKNOWN_CWD,))
+    return cwds
 
 
 def _heredoc_source(wobjs, cwds, depth, latent, exempt_ok):
@@ -681,7 +763,7 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
         if prog == "untrusted-export":
             continue
         src = _segment_source(
-            words, wobjs, pi, prog, text_only, _segment_cwds(words, pi, cwds), depth, latent, exempt_ok, plain
+            words, wobjs, pi, prog, text_only, wrapper_cwds(words, pi, cwds), depth, latent, exempt_ok, plain
         )
         if src:
             return src
@@ -866,25 +948,68 @@ def _mail_container_source(words, idx, b, eff):
     if b in CONTAINER_LOG_PROGRAMS and any(w in CONTAINER_LOG_VERBS for w in words[idx + 1 :]):
         return "container-logs"
     if b in CONTAINER_CP_PROGRAMS and _copies_out_of_container(words[idx + 1 :]):
-        return "container-logs"  # taint only: the destination is not recorded as a copy
+        return "container-logs"  # D-AM-42: its destination is recorded by _container_cp_targets
     return None
+
+
+# D-AM-42: `docker|podman|nerdctl [container|compose] cp [flags] SRC DEST`. The flags known to take no value; `--index N`
+# (compose) takes one. Any other option, a global option before `cp` or a count of operands other than two is a form
+# the gate does not parse: the copy is still a source, its destination is unresolved (denied).
+CONTAINER_CP_FLAGS = frozenset(
+    {"-a", "--archive", "-L", "--follow-link", "-q", "--quiet", "--overwrite", "--all", "--dry-run"}
+)
+
+
+def _container_cp_operands(args):
+    """(operands, parsed) of the words after the program, for the first `cp`; (None, False) without one."""
+    if "cp" not in args:
+        return None, False
+    k = args.index("cp")
+    parsed = args[:k] in ([], ["container"], ["compose"])
+    operands, rest, skip = [], False, False
+    for a in args[k + 1 :]:
+        if skip:
+            skip = False
+        elif rest or not a.startswith("-") or a == "-":
+            operands.append(a)
+        elif a == "--":
+            rest = True
+        elif a == "--index":
+            skip = True
+        elif not (a in CONTAINER_CP_FLAGS or a.startswith("--index=")):
+            parsed = False
+    return operands, parsed and not skip and len(operands) == 2
+
+
+def _is_container_ref(word):
+    return word.find(":") > 0 and not word.startswith(("/", "."))
 
 
 def _copies_out_of_container(args):
-    if "cp" not in args:
-        return False
-    src = positionals(args[args.index("cp") + 1 :])[:1]
-    return bool(src) and not src[0].startswith(("/", ".")) and src[0].find(":") > 0
+    operands, _ = _container_cp_operands(args)
+    return bool(operands) and _is_container_ref(operands[0])
 
 
-def chdir_option(words, pi):
-    """The directory named by `env -C DIR`, `sudo -D DIR` or `--chdir[=]DIR` before the effective program, or None."""
-    for i, w in enumerate(words[:pi]):
-        if w in ("-C", "-D", "--chdir") and i + 1 < pi:
-            return words[i + 1]
-        if w.startswith("--chdir="):
-            return w.split("=", 1)[1]
-    return None
+def _container_cp_targets(args, cwd):
+    """Host destinations of a copy out of a container (call only when _copies_out_of_container); UNKNOWN_CWD
+    stands for a destination that cannot be recorded (D-AM-42)."""
+    operands, parsed = _container_cp_operands(args)
+    if not parsed:
+        return [UNKNOWN_CWD]
+    src, dest = operands
+    if dest == "-":
+        return []  # a tar stream on stdout; a redirection after it is recorded by the caller
+    if not dest or CD_UNRESOLVED.search(dest) or _is_container_ref(dest):
+        return [UNKNOWN_CWD]
+    path = _abs(dest, cwd)
+    if path == UNKNOWN_CWD:
+        return [UNKNOWN_CWD]
+    leaf = os.path.basename(src.split(":", 1)[1].rstrip("/"))
+    if not leaf or leaf == ".":
+        return [path]  # the contents of a directory: names unknown, the directory is the artifact
+    if dest.endswith("/") or os.path.isdir(path):
+        return [os.path.join(path, leaf)]
+    return [path]  # (a directory made earlier on the same line is covered: a registered path covers what is under it)
 
 
 # D-AM-12: programs that run a command given as ONE word (`script -c 'curl x'`, `su -c`, `ssh host 'cmd'`):
@@ -1056,24 +1181,53 @@ def write_targets(cmd, cwd):
     return write_targets_ex(cmd, cwd)[0]
 
 
-def _segment_targets(seg, sep, cwds, cmd_flat):
-    """Destinations of one simple command, resolved against every directory it may run in."""
+def _nested_targets(words, pi, cwds):
+    """D-AM-42: command lines that a program runs from one word (`bash -c '...'`, `su -c`, `ssh host '...'`)
+    write like the line would; a container copy in such a line must be recorded or flagged, as it taints."""
     out = []
-    words, bodies = [], []
-    for c in cwds:
-        words, bodies, redirects = _write_segment(seg, c)
-        out += redirects
-        pi, prog = effective_program(words)
-        if pi is not None:
-            out += _program_targets(prog, words[pi + 1 :], c)
+    for idx, w in enumerate(words):
+        b = os.path.basename(w)
+        lines = []
+        if b in RUN_STRING_PROGRAMS:
+            lines = [x for x in words[idx + 1 :] if " " in x]
+        elif b in SHELLS:
+            cmd = _shell_command_string(words[idx + 1 :])
+            lines = [cmd] if cmd is not None else []
+        for line in lines:
+            found, unresolved = write_targets_ex(line, cwds)
+            out += found + ([UNKNOWN_CWD] if unresolved else [])
+    return out
+
+
+def _segment_targets(seg, sep, cwds, cmd_flat):
+    """Destinations of one simple command. Redirections are opened by the shell, in every directory the shell may
+    be in; the arguments of the program are resolved in the directories of its wrapper chain (D-AM-42)."""
+    out = []
+    words, bodies, _ = _write_segment(seg, cwds[0])
     pi, prog = effective_program(words)
+    pcwds = wrapper_cwds(words, pi, cwds)
+    for c in cwds:
+        out += _write_segment(seg, c)[2]
+    if pi is not None:
+        for c in pcwds:
+            out += _program_targets(prog, words[pi + 1 :], c)
+        out += _nested_targets(words, pi, pcwds)
+        # a container copy at any other position (`xargs docker cp ...`, `find -exec`, `if docker cp`) taints; it
+        # cannot be followed to its destination, so it is unresolved
+        for idx, w in enumerate(words):
+            if (
+                idx != pi
+                and os.path.basename(w) in CONTAINER_CP_PROGRAMS
+                and _copies_out_of_container(words[idx + 1 :])
+            ):
+                out.append(UNKNOWN_CWD)
     if (
         pi is not None
         and bodies
         and not _is_data_segment(seg, sep, prog, cmd_flat, bool(_seg_write_dests(seg, prog, words, pi, cwds[0])))
     ):
         for body in bodies:  # executed or interpreted text: its redirections write too
-            found, unresolved = write_targets_ex(body, cwds)
+            found, unresolved = write_targets_ex(body, pcwds)
             out += found + ([UNKNOWN_CWD] if unresolved else [])
     return out, words, pi, prog
 
@@ -1134,6 +1288,8 @@ def _program_targets(prog, args, cwd):
         out += [_abs(a, cwd) for a in pos if a != "-"]
     elif prog in COPY_PROGRAMS:
         out += _copy_targets(args, pos, cwd)
+    elif prog in CONTAINER_CP_PROGRAMS and _copies_out_of_container(args):
+        out += _container_cp_targets(args, cwd)
     elif prog == "dd":
         out += [_abs(a[3:], cwd) for a in args if a.startswith("of=")]
     elif prog == "sort":
