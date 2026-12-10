@@ -3604,3 +3604,102 @@ def test_container_copy_at_a_position_that_may_run_it_stays_unresolved(hook_mod,
 def test_docker_cp_to_a_stream_through_a_pipe_is_denied_end_to_end(gate):
     assert gate.bash("docker cp c:/var/log/x - | tar xf - -C %s" % gate.tmp) == "deny"
     assert "copy-unresolved" in gate.log_text()
+
+
+# D-AM-42 (fix r2): the stream of `docker cp c:/x -` is resolved only by a redirect of stdout itself.
+# Table (no row records a destination unless stdout goes to a plain file word of the same simple command):
+#   > f, >> f, 1> f, &> f, >& f, >| f   no pipe       -> [f], resolved
+#   > /dev/null                        no pipe       -> [], resolved (decided: no copy exists)
+#   2> f, 2>> f, 3> f, 2>&1, >&2       no stdout redirect -> the stream reaches the output or a pipe: unresolved
+#   no redirect                        -> unresolved (as before)
+#   any of the above followed by a pipe -> unresolved
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("docker cp c:/var/log/x - > /tmp/o", (["/tmp/o"], False)),
+        ("docker cp c:/var/log/x - >> /tmp/o", (["/tmp/o"], False)),
+        ("docker cp c:/var/log/x - 1> /tmp/o", (["/tmp/o"], False)),
+        ("docker cp c:/var/log/x - &> /tmp/o", (["/tmp/o"], False)),
+        ("docker cp c:/var/log/x - >& /tmp/o", (["/tmp/o"], False)),
+        ("docker cp c:/var/log/x - >| /tmp/o", (["/tmp/o"], False)),
+        # no copy exists when stdout goes to /dev/null: ([], False) is correct and decided (D-AM-42 fix r2)
+        ("docker cp c:/var/log/x - > /dev/null", ([], False)),
+        ("docker cp c:/var/log/x - > /tmp/o 2> /tmp/e", (["/tmp/o", "/tmp/e"], False)),
+    ],
+)
+def test_container_copy_stream_resolved_only_by_a_stdout_redirect(hook_mod, cmd, expected):
+    found, unresolved = targets(hook_mod, cmd)
+    assert (sorted(found), unresolved) == (sorted(expected[0]), expected[1])
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "docker cp c:/var/log/x - 2> /tmp/e",
+        "docker cp c:/var/log/x - 2>> /tmp/e",
+        "docker cp c:/var/log/x - 3> /tmp/e",
+        "docker cp c:/var/log/x - 2>&1",
+        "docker cp c:/var/log/x - >&2",
+        "docker cp c:/var/log/x -",
+        "docker cp c:/var/log/x - > /dev/null | cat",
+        "docker cp c:/var/log/x - > /tmp/o | cat",
+        "docker cp c:/var/log/x - 2> /tmp/e | tar x",
+    ],
+)
+def test_container_copy_stream_without_a_stdout_file_is_unresolved(hook_mod, cmd):
+    assert targets(hook_mod, cmd)[1] is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -S 'cp\\_/tmp/fixture\\_/tmp/copy'",
+        "env -S 'cp$IFS/tmp/a$IFS/tmp/b'",
+        "env -S 'cp \"/tmp/a b\" /tmp/c'",
+        "env --split-string='cp /tmp/a #x /tmp/c'",
+        "sudo env -S 'tee\\_/tmp/o'",
+    ],
+)
+def test_env_split_string_with_special_syntax_is_unresolved(hook_mod, cmd):
+    """D-AM-42 (fix r2): GNU split-string syntax (backslash, $, quotes, #) is not modelled: fail closed."""
+    assert targets(hook_mod, cmd)[1] is True
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -S 'cat\\_/var/log/syslog'",
+        "env -S 'cat\\_/var/lo\"\"g/syslog'",
+        "env --split-string='cat $X /var/log/syslog'",
+    ],
+)
+def test_env_split_string_with_special_syntax_may_name_a_reader(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, PROJECT) == "var-log"
+
+
+def test_env_split_string_plain_stays_modelled(hook_mod):
+    assert targets(hook_mod, "env -S 'cp /var/log/syslog /tmp/y'") == (["/tmp/y"], False)
+    assert hook_mod.bash_source("env -S 'echo hi'", PROJECT) is None
+
+
+@pytest.mark.parametrize("root", ["sudo -R /tmp", "sudo --chroot=/tmp", "chroot /tmp", "nsenter -m -t 1"])
+@pytest.mark.parametrize(
+    "prog",
+    [
+        "sort /tmp/fixture -o /tmp/out",
+        "sort --output=/tmp/out /tmp/fixture",
+        "tee /tmp/out",
+        "dd if=/tmp/fixture of=/tmp/out",
+        "cp /tmp/fixture /tmp/out",
+    ],
+)
+def test_every_destination_under_a_root_change_is_unresolved(hook_mod, root, prog):
+    """D-AM-42 (fix r2): the destination belongs to the changed root, not to the host."""
+    found, unresolved = targets(hook_mod, "%s %s" % (root, prog))
+    assert unresolved is True
+    assert "/tmp/out" not in found
+
+
+def test_redirection_stays_shell_side_under_a_root_change(hook_mod):
+    found, _ = targets(hook_mod, "sudo -R /tmp sort /tmp/f -o /tmp/o > /tmp/red")
+    assert "/tmp/red" in found
