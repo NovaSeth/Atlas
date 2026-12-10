@@ -157,11 +157,12 @@ class TimingTableMatchesUnits(unittest.TestCase):
 
     def test_escalation_timeout_and_run_budget(self):
         budget_cell = self.row("escalation.sh")[2]
-        timeout = int(re.search(r"(\d+) s \(`TimeoutStartSec`", budget_cell).group(1))
-        run_budget = int(re.search(r"run budget is (\d+) s", budget_cell).group(1))
+        timeout = int(re.search(r"(?<![\w.])(\d+) s \(`TimeoutStartSec`", budget_cell).group(1))
+        run_budget = int(re.search(r"run budget is (\d+) s(?![\w])", budget_cell).group(1))
         unit = unit_value("sentinel/units/sentinel-escalation.service", "TimeoutStartSec")
         script = (ROOT / "sentinel" / "escalation.sh").read_text()
-        code_budget = int(re.search(r"^RUN_BUDGET=(\d+)", script, re.M).group(1))
+        code_budget = int(re.search(r"^RUN_BUDGET=(\d+)[ \t]*(?:#.*)?$", script, re.M).group(1))
+        self.assertRegex(unit, r"\d+\Z")
         self.assertEqual(timeout, int(unit))
         self.assertEqual(run_budget, code_budget)
         self.assertLess(code_budget, int(unit))
@@ -172,13 +173,14 @@ class TimingTableMatchesUnits(unittest.TestCase):
         self.assertEqual(cal, unit_value("sentinel/units/sentinel-escalation.timer", "OnCalendar"))
         mem = unit_value("sentinel/units/sentinel-escalation.service", "MemoryMax")
         self.assertTrue(mem.endswith("M"))
-        self.assertIn(", %s MB" % mem.rstrip("M"), row[2])
+        self.assertRegex(row[2], r", %s MB(?!\w)" % re.escape(mem.rstrip("M")))
 
     def test_stream_watchdog_and_memory(self):
         cell = " ".join(self.row("stream.py")[1:])
         unit = "sentinel/units/sentinel-stream.service"
-        self.assertIn("systemd watchdog %s s" % unit_value(unit, "WatchdogSec"), cell)
-        self.assertIn("%s MB" % unit_value(unit, "MemoryMax").rstrip("M"), cell)
+        for fmt, key in (("systemd watchdog %s s", "WatchdogSec"), ("%s MB", "MemoryMax"), ("%s CPU", "CPUQuota")):
+            value = unit_value(unit, key).rstrip("M").replace("%", " %")
+            self.assertRegex(cell, r"(?<![\w.])%s(?!\w)" % re.escape(fmt % value), key)
 
     def test_cron_lines(self):
         cron = (ROOT / "sentinel" / "units" / "crontab.example").read_text()
