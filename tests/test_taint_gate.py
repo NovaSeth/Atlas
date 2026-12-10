@@ -3176,3 +3176,250 @@ def test_more_container_log_forms_taint(hook_mod, cmd):
 @pytest.mark.parametrize("cmd", ["docker cp /tmp/x c:/tmp/y", "docker cp ./a ./b", "crictl ps"])
 def test_container_copy_into_a_container_is_clean(hook_mod, cmd):
     assert hook_mod.bash_source(cmd, "/home/tester/project") is None
+
+
+# ---------------------------------------------------------------- D-AM-42: wrapper directory chains, copy targets
+# (T-AM-14: Codex review r4 of T-AM-11, B-AM-8, B-AM-9, B-AM-10)
+
+PROJECT = "/home/tester/project"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env -C /tmp sudo -D /var/log cat syslog",
+        "env -C /var sudo -D log cat syslog",
+        "sudo -D /var env -C log cat syslog",
+        "env --chdir=/var sudo --chdir=log cat syslog",
+        "env --chdir /var sudo --chdir log cat syslog",
+        "env -C /var env -C log cat syslog",
+        "sudo -D /var timeout 5 sudo -D log cat syslog",
+        "env -C /var/log sudo -n cat syslog",
+        "sudo -nD /var/log cat syslog",
+        "sudo -D/var/log cat syslog",
+        "env -C/var/log cat syslog",
+        "env --chd=/var/log cat syslog",
+        "env --chd /var/log cat syslog",
+    ],
+)
+def test_wrapper_directory_chain_resolves_every_option(hook_mod, cmd):
+    """B-AM-8 (D-AM-42): every directory change before the program counts, in execution order."""
+    assert hook_mod.bash_source(cmd, PROJECT) == "var-log"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'env -C /tmp sudo -D "$X" cat syslog',
+        'env -C "$X" sudo -D /tmp cat syslog',
+        "env -C /tmp sudo -D cat",
+        "env -S 'cat syslog'",
+        "sudo -nD cat syslog",
+        "chroot /srv cat syslog",
+        "nsenter --wd=/srv cat syslog",
+        "systemd-run -p WorkingDirectory=/srv cat syslog",
+        "su - svc -c 'cat syslog'",
+        "su -l svc cat syslog",
+    ],
+)
+def test_wrapper_directory_chain_that_is_not_modelled_is_unresolved(hook_mod, cmd):
+    """D-AM-42: what the chain cannot resolve exactly is UNKNOWN_CWD, never a clean None."""
+    assert hook_mod.bash_source(cmd, PROJECT) is not None
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    ["env -C /tmp sudo -D /srv cat syslog", "env -C /tmp sudo -n cat README.md", "sudo -D /srv env -C . cat syslog"],
+)
+def test_wrapper_directory_chain_control_stays_clean(hook_mod, cmd):
+    assert hook_mod.bash_source(cmd, PROJECT) is None
+
+
+def targets(hook_mod, cmd, cwd=PROJECT):
+    return hook_mod.write_targets_ex(cmd, cwd)
+
+
+def test_wrapper_directory_moves_the_copy_destination(hook_mod):
+    """B-AM-9: `env -C /tmp cp a copy` writes /tmp/copy."""
+    found, unresolved = targets(hook_mod, "env -C /tmp cp /var/log/syslog copy")
+    assert "/tmp/copy" in found and not unresolved
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("env -C /tmp sudo -D /srv cp /var/log/syslog copy", "/srv/copy"),
+        ("env -C /var sudo -D tmp cp /var/log/syslog copy", "/var/tmp/copy"),
+        ("sudo -D /srv env -C data cp /var/log/syslog copy", "/srv/data/copy"),
+        ("env --chdir=/srv install /var/log/syslog copy", "/srv/copy"),
+        ("sudo --chdir /srv mv /var/log/syslog copy", "/srv/copy"),
+        ("sudo -nD /srv cp /var/log/syslog copy", "/srv/copy"),
+        ("env -C /srv tee copy", "/srv/copy"),
+        ("env -C /srv dd if=/var/log/syslog of=copy", "/srv/copy"),
+    ],
+)
+def test_wrapper_directory_chain_resolves_copy_destinations(hook_mod, cmd, expected):
+    found, unresolved = targets(hook_mod, cmd)
+    assert expected in found and not unresolved
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'env -C "$X" cp /var/log/syslog copy',
+        'env -C /tmp sudo -D "$X" cp /var/log/syslog copy',
+        "env -C /tmp sudo -D cp /var/log/syslog copy",
+        "chroot /srv cp /var/log/syslog copy",
+    ],
+)
+def test_wrapper_directory_chain_unresolved_destination_is_flagged(hook_mod, cmd):
+    assert targets(hook_mod, cmd)[1] is True
+
+
+def test_wrapper_directory_does_not_apply_to_the_redirection(hook_mod):
+    """The shell opens `> out` in the shell's directory, not in the wrapper's."""
+    found, unresolved = targets(hook_mod, "env -C /tmp cat /var/log/syslog > out")
+    assert PROJECT + "/out" in found and "/tmp/out" not in found and not unresolved
+    found, _ = targets(hook_mod, "env -C /tmp cp /var/log/syslog copy > log.txt")
+    assert "/tmp/copy" in found and PROJECT + "/log.txt" in found and "/tmp/log.txt" not in found
+    found, unresolved = targets(hook_mod, 'env -C "$X" cat /var/log/syslog > out')
+    assert PROJECT + "/out" in found and not unresolved
+
+
+@pytest.mark.parametrize("tool", ["docker", "podman", "nerdctl", "/usr/bin/docker"])
+def test_container_copy_records_the_host_destination(hook_mod, tool):
+    """B-AM-10: the destination of a copy out of a container is registered."""
+    assert targets(hook_mod, "%s cp c:/var/log/x /tmp/y" % tool) == (["/tmp/y"], False)
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("docker cp c:/var/log/x y", PROJECT + "/y"),
+        ("docker cp c:/var/log/x ../y", "/home/tester/y"),
+        ("docker cp -L c:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker cp --archive -q c:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker cp -- c:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker container cp c:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker compose cp web:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker compose cp --index 2 web:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker compose cp --all web:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker cp c:/var/log/x /tmp/dir/", "/tmp/dir/x"),
+        ("docker cp c:/var/log/x/ /tmp/dir/", "/tmp/dir/x"),
+        ("sudo -D /tmp docker cp c:/var/log/x y", "/tmp/y"),
+        ("env -C /srv sudo -D data docker cp c:/var/log/x y", "/srv/data/y"),
+        ("sudo docker cp c:/var/log/x /tmp/y", "/tmp/y"),
+        ("env A=1 docker cp c:/var/log/x /tmp/y", "/tmp/y"),
+        ("docker cp c:/var/log/x /tmp/y && cat /tmp/y", "/tmp/y"),
+        ("cd /srv && docker cp c:/var/log/x y", "/srv/y"),
+    ],
+)
+def test_container_copy_destination_forms(hook_mod, cmd, expected):
+    found, unresolved = targets(hook_mod, cmd)
+    assert expected in found and not unresolved
+
+
+def test_container_copy_into_an_existing_directory_lands_under_it(hook_mod, tmp_path):
+    assert targets(hook_mod, "docker cp c:/var/log/x %s" % tmp_path) == ([str(tmp_path / "x")], False)
+    found, _ = targets(hook_mod, "docker cp c:/var/log/x .", str(tmp_path))
+    assert str(tmp_path / "x") in found
+
+
+def test_container_copy_to_a_stream_records_only_the_redirection(hook_mod):
+    assert targets(hook_mod, "docker cp c:/var/log/x -") == ([], False)
+    assert targets(hook_mod, "docker cp c:/var/log/x - > /tmp/out") == (["/tmp/out"], False)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'docker cp c:/var/log/x "$D"',
+        "docker cp c:/var/log/x $(mktemp)",
+        "docker cp c:/var/log/x /tmp/*",
+        "docker cp c:/var/log/x",
+        "docker cp c:/var/log/x a b",
+        "docker cp c:/var/log/x other:/y",
+        "docker cp --follow c:/var/log/x /tmp/y",
+        "docker -H tcp://h cp c:/var/log/x /tmp/y",
+        "docker --context k cp c:/var/log/x /tmp/y",
+        "docker compose -f f.yml cp web:/var/log/x /tmp/y",
+        'cd "$D" && docker cp c:/var/log/x y',
+        'env -C "$D" docker cp c:/var/log/x y',
+        "echo docker cp c:/var/log/x /tmp/y",
+        "find . -exec docker cp c:/var/log/x /tmp/y ;",
+        "bash -c 'docker cp c:/var/log/x \"$D\"'",
+    ],
+)
+def test_container_copy_that_cannot_be_recorded_is_unresolved(hook_mod, cmd):
+    assert targets(hook_mod, cmd)[1] is True
+
+
+PAIRED_CONTAINER_COPIES = [
+    "docker cp c:/var/log/x /tmp/y",
+    "podman cp c:/x y",
+    "nerdctl cp c:/x /tmp/",
+    "docker cp -L c:/x y",
+    "docker cp --archive c:/x y",
+    "docker cp -- c:/x y",
+    "docker cp c:/x -",
+    "docker cp c:/x - > /tmp/out",
+    "docker cp c:/x",
+    "docker cp c:/x a b",
+    "docker cp c:/x $D",
+    "docker cp --bogus c:/x y",
+    "docker container cp c:/x y",
+    "docker compose cp web:/x y",
+    "docker compose cp --index 2 web:/x y",
+    "docker compose -f f.yml cp web:/x y",
+    "docker -H h cp c:/x y",
+    "docker --context k cp c:/x y",
+    "sudo docker cp c:/x y",
+    "sudo -D /tmp docker cp c:/x y",
+    "env FOO=1 docker cp c:/x y",
+    "/usr/bin/docker cp c:/x y",
+    "time docker cp c:/x y",
+    "docker cp c:/x y && cat y",
+    "true; docker cp c:/x y",
+    "if docker cp c:/x y; then true; fi",
+    "docker cp c:/x y | cat",
+    "find . -exec docker cp c:/x y ;",
+    "echo docker cp c:/x y",
+    "bash -c 'docker cp c:/x y'",
+    "sh -c 'docker cp c:/x \"$D\"'",
+    "su svc -c 'docker cp c:/x y'",
+    "docker cp $(echo c:/x) y",
+]
+
+
+@pytest.mark.parametrize("cmd", PAIRED_CONTAINER_COPIES)
+def test_container_copy_taint_and_target_recording_agree(hook_mod, cmd):
+    """B-AM-10 (D-AM-42): a copy that taints through `container-logs` records a target or is unresolved."""
+    if cmd.endswith("c:/x -"):
+        assert targets(hook_mod, cmd) == ([], False)  # a tar stream on stdout writes nothing by itself
+        return
+    assert hook_mod.bash_source(cmd, PROJECT) == "container-logs"
+    found, unresolved = targets(hook_mod, cmd)
+    assert found or unresolved, "a container copy that taints must register its destination or fail closed"
+
+
+def test_container_copy_destination_stays_tainted_after_a_human_clear(gate):
+    """B-AM-10 end to end: reading the copy taints again."""
+    dest = gate.tmp / "y"
+    assert gate.bash("docker cp c:/var/log/x %s" % dest) == "allow"
+    assert gate.tainted()
+    gate.prompt("Alice: ok")
+    assert not gate.tainted()
+    assert gate.tool("Read", {"file_path": str(dest)}) == "allow"
+    assert gate.state()["source"] == "artifact"
+
+
+def test_container_copy_with_an_unresolvable_destination_is_denied(gate):
+    assert gate.bash('docker cp c:/var/log/x "$D"') == "deny"
+    assert "copy-unresolved" in gate.log_text()
+
+
+def test_wrapper_directory_copy_destination_stays_tainted_after_a_human_clear(gate):
+    assert gate.bash("env -C %s cp /var/log/syslog copy" % gate.tmp) == "allow"
+    gate.prompt("Alice: ok")
+    assert gate.tool("Read", {"file_path": str(gate.tmp / "copy")}) == "allow"
+    assert gate.state()["source"] == "artifact"
