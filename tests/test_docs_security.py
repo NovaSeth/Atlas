@@ -98,7 +98,7 @@ class DocsSweepA27(unittest.TestCase):
 import sys  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_sudoers_rules import ATLAS, RESIDENT, rules  # noqa: E402
+from test_sudoers_rules import ATLAS, RESIDENT, sudo_rules  # noqa: E402
 
 # D-AM-40: one entry per command line of examples/sudoers.d/atlas. A new line fails the test until this list
 # and docs/security.md ("Through sudo") name its program.
@@ -125,14 +125,8 @@ ATLAS_COMMAND_BASENAMES = (
 
 
 def command_lines(path):
-    """Command lines of a sudoers template: every rule line that starts with an absolute path."""
-    lines = []
-    for ln in rules(path).splitlines():
-        ln = ln.strip()
-        ln = re.sub(r"^Cmnd_Alias \w+ = ", "", ln).rstrip("\\").rstrip().rstrip(",")
-        if ln.startswith("/usr/"):
-            lines.append(ln)
-    return lines
+    """Every Cmnd_Alias entry of a sudoers template as `program args`, whatever its path prefix (D-AM-40)."""
+    return [(prog + " " + args).strip() for prog, args in sudo_rules(path)]
 
 
 def render(path):
