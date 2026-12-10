@@ -161,7 +161,7 @@ class TimingTableMatchesUnits(unittest.TestCase):
         run_budget = int(re.search(r"run budget is (\d+) s(?![\w])", budget_cell).group(1))
         unit = unit_value("sentinel/units/sentinel-escalation.service", "TimeoutStartSec")
         script = (ROOT / "sentinel" / "escalation.sh").read_text()
-        code_budget = int(re.search(r"^RUN_BUDGET=(\d+)[ \t]*(?:#.*)?$", script, re.M).group(1))
+        code_budget = int(re.search(r"^RUN_BUDGET=(\d+)(?:[ \t]+#.*|[ \t]*)$", script, re.M).group(1))
         self.assertRegex(unit, r"\d+\Z")
         self.assertEqual(timeout, int(unit))
         self.assertEqual(run_budget, code_budget)
