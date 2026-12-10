@@ -132,5 +132,63 @@ class VersionAgreement(unittest.TestCase):
             self.assertNotRegex((ROOT / rel).read_text(), r"v0\.3\.", rel)
 
 
+def timing_rows():
+    """The README timing table rows, keyed by the first cell without its backticks."""
+    table = README.split("| What | When | Budget |", 1)[1].split("\n\n", 1)[0]
+    rows = {}
+    for ln in table.splitlines():
+        cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+        if len(cells) == 3 and not set(cells[0]) <= set("-"):
+            rows[cells[0].strip("`")] = cells
+    return rows
+
+
+def unit_value(rel, key):
+    found = re.findall(r"^%s=(.*?)\s*$" % re.escape(key), (ROOT / rel).read_text(), re.M)
+    assert len(found) == 1, (rel, key, found)
+    return found[0]
+
+
+class TimingTableMatchesUnits(unittest.TestCase):
+    """D-AM-40: the README timing table states values that live as single literals in units and scripts."""
+
+    def row(self, name):
+        return timing_rows()[name]
+
+    def test_escalation_timeout_and_run_budget(self):
+        budget_cell = self.row("escalation.sh")[2]
+        timeout = int(re.search(r"(\d+) s \(`TimeoutStartSec`", budget_cell).group(1))
+        run_budget = int(re.search(r"run budget is (\d+) s", budget_cell).group(1))
+        unit = unit_value("sentinel/units/sentinel-escalation.service", "TimeoutStartSec")
+        script = (ROOT / "sentinel" / "escalation.sh").read_text()
+        code_budget = int(re.search(r"^RUN_BUDGET=(\d+)", script, re.M).group(1))
+        self.assertEqual(timeout, int(unit))
+        self.assertEqual(run_budget, code_budget)
+        self.assertLess(code_budget, int(unit))
+
+    def test_escalation_schedule_and_memory(self):
+        row = self.row("escalation.sh")
+        cal = re.search(r"`OnCalendar=([^`]+)`", row[1]).group(1)
+        self.assertEqual(cal, unit_value("sentinel/units/sentinel-escalation.timer", "OnCalendar"))
+        mem = unit_value("sentinel/units/sentinel-escalation.service", "MemoryMax")
+        self.assertTrue(mem.endswith("M"))
+        self.assertIn(", %s MB" % mem.rstrip("M"), row[2])
+
+    def test_stream_watchdog_and_memory(self):
+        cell = " ".join(self.row("stream.py")[1:])
+        unit = "sentinel/units/sentinel-stream.service"
+        self.assertIn("systemd watchdog %s s" % unit_value(unit, "WatchdogSec"), cell)
+        self.assertIn("%s MB" % unit_value(unit, "MemoryMax").rstrip("M"), cell)
+
+    def test_cron_lines(self):
+        cron = (ROOT / "sentinel" / "units" / "crontab.example").read_text()
+        patrol = re.search(r"cron `([^`]+)`", self.row("patrol.sh")[1]).group(1)
+        self.assertRegex(cron, r"(?m)^%s " % re.escape(patrol))
+        retention = self.row("snapshot retention")
+        sched = re.search(r"cron `([^`]+)`", retention[1]).group(1)
+        days = re.search(r"older than (\d+) days", retention[2]).group(1)
+        self.assertRegex(cron, r"(?m)^%s .*-mtime \+%s " % (re.escape(sched), days))
+
+
 if __name__ == "__main__":
     unittest.main()
