@@ -103,7 +103,19 @@ from test_sudoers_rules import ATLAS, RESIDENT, rules  # noqa: E402
 # D-AM-40: one entry per command line of examples/sudoers.d/atlas. A new line fails the test until this list
 # and docs/security.md ("Through sudo") name its program.
 ATLAS_COMMAND_BASENAMES = (
-    ["ss", "sha256sum", "ls", "ls", "test", "find", "certbot", "ufw", "fail2ban-client", "docker", "journalctl"]  # FIXED
+    [
+        "ss",
+        "sha256sum",
+        "ls",
+        "ls",
+        "test",
+        "find",
+        "certbot",
+        "ufw",
+        "fail2ban-client",
+        "docker",
+        "journalctl",
+    ]  # FIXED
     + ["cat", "sha256sum"]  # APACHE
     + ["sha256sum"] * 4  # HASH
     + ["test", "test", "test", "ls", "find"]  # LIST
