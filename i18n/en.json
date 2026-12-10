@@ -120,5 +120,8 @@
   "atlas.delivered_nothing": "no REPORT-TO-SEND: there is no report to mark as delivered",
   "atlas.delivered_raced": "REPORT-TO-SEND changed while it was being marked as delivered; it was kept, deliver the new content first",
   "atlas.delivered_usage": "usage: atlas.py delivered <sha256 of the delivered report, at least 12 hex digits> (sha256sum REPORT-TO-SEND)",
-  "atlas.delivered_mismatch": "REPORT-TO-SEND changed since it was delivered; it was kept, read and deliver the current one"
+  "atlas.delivered_mismatch": "REPORT-TO-SEND changed since it was delivered; it was kept, read and deliver the current one",
+  "atlas.delivered_kept": "an undelivered report was kept as {name}: deliver it, then delete it by hand",
+  "atlas.delivered_retained": "the delivered report's temp file {name} could not be removed; the next delivered run removes it",
+  "atlas.delivered_unreadable": "{name} was left in place: it could not be read as a regular file or put back; check it by hand"
 }

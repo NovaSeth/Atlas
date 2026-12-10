@@ -1375,6 +1375,7 @@ def report_bridges(raw):
 
 
 LEFTOVER_RE = re.compile(r"\.REPORT-TO-SEND\.delivered\.(\d+)\.[0-9a-f]+")  # a delivered run's private temp name
+DONE_RE = re.compile(r"\.REPORT-TO-SEND\.done\.\d+\.[0-9a-f]+")  # the same file once its sha was verified
 
 
 def read_regular(path):
@@ -1394,23 +1395,52 @@ def drift_line(text):
         print("atlas: drift.log line not written: %s" % e, file=sys.stderr)
 
 
-def restore_undelivered(tmp, report, tag):
+def same_bytes(path, raw):
+    """True when `path` is a regular file (never through a symlink) holding exactly `raw`."""
+    try:
+        return raw is not None and read_regular(path) == raw
+    except OSError:
+        return False
+
+
+def note_retained(path, key):
+    """A file this verb could not deal with stays where it is and is named on stderr and in drift.log (D-AM-40)."""
+    name = os.path.basename(path)
+    print(t(key, name=name), file=sys.stderr)
+    drift_line("delivered: %s: %s" % (key, name))
+
+
+ARCHIVE_TRIES = 5  # the archive name, then .1 .. .4
+
+
+def restore_undelivered(tmp, report, raw):
     """Put an undelivered report back without clobbering a newer one (D-AM-40, B-AM-12). A hard link fails with
     FileExistsError when a newer REPORT-TO-SEND exists: that one stays the report (the patrol and the sensor read
-    only that name), and the older content is kept under the visible name REPORT-TO-SEND.undelivered.<tag> and
-    named in drift.log, so nothing is lost silently. link keeps the file mode; the temp name is removed afterwards.
+    only that name), and the older content is kept under the visible name REPORT-TO-SEND.undelivered.<sha256>
+    (a taken name is reused only when it holds the same bytes, else .1 .. .4 is tried), named in drift.log and on
+    stderr, so nothing is lost silently. link keeps the file mode. The temp name is removed only when its content
+    exists under one of those names. `raw` is the content of tmp (None when it could not be read).
     Returns False when the temp file had to stay (the next `delivered` retries)."""
     try:
         os.link(tmp, report)
     except FileExistsError:
-        keep = "%s.undelivered.%s" % (report, tag)
-        try:
-            os.link(tmp, keep)
-        except FileExistsError:
-            pass  # the same content was kept before
-        except OSError:
+        tag = hashlib.sha256(raw).hexdigest() if raw is not None else os.urandom(32).hex()
+        keep = None
+        for i in range(ARCHIVE_TRIES):
+            cand = "%s.undelivered.%s%s" % (report, tag, ".%d" % i if i else "")
+            try:
+                os.link(tmp, cand)
+            except FileExistsError:
+                if not same_bytes(cand, raw):
+                    continue  # another report holds this name
+            except OSError:
+                return False
+            keep = cand
+            break
+        if keep is None:
             return False
         drift_line("report not delivered, kept next to a newer one: %s" % os.path.basename(keep))
+        print(t("atlas.delivered_kept", name=os.path.basename(keep)), file=sys.stderr)
     except OSError:
         return False
     try:
@@ -1420,35 +1450,57 @@ def restore_undelivered(tmp, report, tag):
     return True
 
 
-def recover_leftovers(report, given):
-    """A crash between the rename and the unlink/restore of an earlier run leaves its temp file (D-AM-40, B-AM-12):
-    one with the delivered sha is removed (it was delivered), any other is restored like a raced one. A temp file
-    of a run that is still alive is left alone."""
+def pid_is_dead(pid):
+    """True when no process has this pid; pids 0 and 1 never are a delivered run, and a pid we may not signal is alive."""
+    if pid <= 1:
+        return True
     try:
-        names = sorted(os.listdir(os.path.dirname(report)))
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError, ValueError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def recover_leftovers(report, given):
+    """A crash between the rename and the unlink/restore of an earlier run leaves its temp file (D-AM-40, B-AM-12).
+    A `.done.` file was verified as delivered: it is removed. A `.delivered.` file of a dead run with the delivered
+    sha is removed, any other is restored like a raced one; one of a run that is still alive is left alone. A file
+    that cannot be read as a regular file or cannot be restored stays in place and is named on stderr and in
+    drift.log; it is never followed and never deleted."""
+    d = os.path.dirname(report)
+    try:
+        names = sorted(os.listdir(d))
     except OSError:
         return
     for name in names:
-        m = LEFTOVER_RE.fullmatch(name)
-        if not m:
-            continue
-        try:
-            os.kill(int(m.group(1)), 0)
-            continue  # alive (or not ours to signal)
-        except (ProcessLookupError, OverflowError, ValueError):
-            pass
-        except OSError:
-            continue
-        tmp = os.path.join(os.path.dirname(report), name)
-        try:
-            sha256 = hashlib.sha256(read_regular(tmp)).hexdigest()
-        except OSError:
-            continue
-        if sha256.startswith(given):
-            with contextlib.suppress(OSError):
+        tmp = os.path.join(d, name)
+        if DONE_RE.fullmatch(name):
+            try:
                 os.unlink(tmp)
-        else:
-            restore_undelivered(tmp, report, sha256[:12])
+            except FileNotFoundError:
+                pass
+            except OSError:
+                note_retained(tmp, "atlas.delivered_retained")
+            continue
+        m = LEFTOVER_RE.fullmatch(name)
+        if not m or not pid_is_dead(int(m.group(1))):
+            continue
+        try:
+            raw = read_regular(tmp)
+        except OSError:
+            note_retained(tmp, "atlas.delivered_unreadable")
+            continue
+        if hashlib.sha256(raw).hexdigest().startswith(given):
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                note_retained(tmp, "atlas.delivered_retained")
+        elif not restore_undelivered(tmp, report, raw):
+            note_retained(tmp, "atlas.delivered_unreadable")
 
 
 def record_delivered(raw):
@@ -1469,6 +1521,21 @@ def record_delivered(raw):
     )
     print("report delivered")
     return 0
+
+
+def remove_delivered(tmp):
+    """Remove the temp file of a verified delivery. The sha matched, so the report WAS delivered: the file is renamed
+    to `.REPORT-TO-SEND.done.` first, so a failure of the unlink (or of this rename) leaves a file the next run removes
+    without comparing it with its own argument. A failure is named on stderr and never changes the exit code (D-AM-40)."""
+    done = os.path.join(BASE, ".REPORT-TO-SEND.done.%d.%s" % (os.getpid(), os.urandom(6).hex()))
+    try:
+        os.rename(tmp, done)
+    except OSError:
+        done = tmp
+    try:
+        os.unlink(done)
+    except OSError:
+        note_retained(done, "atlas.delivered_retained")
 
 
 def cmd_delivered():
@@ -1507,11 +1574,10 @@ def cmd_delivered():
         raw, tag = None, os.urandom(6).hex() + "0" * 6
     if raw is None or not tag.startswith(given):
         # the report changed between the compare and the rename: it was not delivered, so it is kept
-        restore_undelivered(tmp, report, tag[:12])
+        restore_undelivered(tmp, report, raw)
         print(t("atlas.delivered_raced"), file=sys.stderr)
         return 3
-    with contextlib.suppress(OSError):
-        os.unlink(tmp)  # a failure leaves the temp file: the next run removes it as delivered
+    remove_delivered(tmp)
     return record_delivered(raw)
 
 
