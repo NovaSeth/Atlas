@@ -95,5 +95,83 @@ class DocsSweepA27(unittest.TestCase):
         self.assertNotIn("**Private repository?**", self._doc("docs", "quickstart.md"))
 
 
+import sys  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_sudoers_rules import ATLAS, RESIDENT, rules  # noqa: E402
+
+# D-AM-40: one entry per command line of examples/sudoers.d/atlas. A new line fails the test until this list
+# and docs/security.md ("Through sudo") name its program.
+ATLAS_COMMAND_BASENAMES = (
+    ["ss", "sha256sum", "ls", "ls", "test", "find", "certbot", "ufw", "fail2ban-client", "docker", "journalctl"]  # FIXED
+    + ["cat", "sha256sum"]  # APACHE
+    + ["sha256sum"] * 4  # HASH
+    + ["test", "test", "test", "ls", "find"]  # LIST
+    + ["ssh-keygen", "ssh-keygen"]  # KEYS
+    + ["crontab", "journalctl", "journalctl"]  # LOGS
+)
+
+
+def command_lines(path):
+    """Command lines of a sudoers template: every rule line that starts with an absolute path."""
+    lines = []
+    for ln in rules(path).splitlines():
+        ln = ln.strip()
+        ln = re.sub(r"^Cmnd_Alias \w+ = ", "", ln).rstrip("\\").rstrip().rstrip(",")
+        if ln.startswith("/usr/"):
+            lines.append(ln)
+    return lines
+
+
+def render(path):
+    return (
+        path.read_text()
+        .replace("@ATLAS_USER@", "atlas")
+        .replace("@RESIDENT_USER@", "ops")
+        .replace("@ATLAS_STATE@", "/var/lib/atlas")
+        .replace("@ATLAS_CODE@", "/opt/atlas")
+    )
+
+
+class SudoersQuotesMatchTemplates(unittest.TestCase):
+    """D-AM-40: docs/security.md quotes sudoers lines and lists the commands; both follow the templates."""
+
+    def through_sudo(self):
+        return SEC.split("Through `sudo`", 1)[1].split("Without `sudo`", 1)[0]
+
+    def test_verbatim_quotes_occur_in_the_named_template(self):
+        quoted = []
+        for m in re.finditer(FENCE + r"\n(.*?)" + FENCE, SEC, re.S):
+            lead = SEC[: m.start()].rsplit("\n\n", 1)[-1]
+            for ln in m.group(1).splitlines():
+                if ln.strip().startswith("/usr/"):
+                    quoted.append((ln.strip(), lead))
+        prose = re.sub(FENCE + r".*?" + FENCE, "", SEC, flags=re.S)
+        for m in re.finditer(r"`(/usr/s?bin/[^`\n]* [^`\n]+)`", prose):
+            quoted.append((m.group(1), prose[max(0, m.start() - 200) : m.start()]))
+        self.assertTrue(quoted)
+        atlas, resident = command_lines(ATLAS), render(RESIDENT)
+        for line, lead in quoted:
+            if "verbatim" in lead and "sudoers.d/atlas-resident" in lead:
+                self.assertIn(line, resident, line)
+            else:
+                self.assertIn(line, atlas, line)
+        self.assertTrue(any(ln.startswith("/usr/bin/sha256sum ^/etc/(crontab|") for ln, _ in quoted))
+
+    def test_every_template_command_is_named_in_the_docs(self):
+        lines = command_lines(ATLAS)
+        names = [ln.split()[0].rsplit("/", 1)[-1] for ln in lines]
+        self.assertEqual(names, ATLAS_COMMAND_BASENAMES)
+        section = self.through_sudo()
+        for name in sorted(set(names)):
+            self.assertRegex(section, r"(?<![\w-])%s(?![\w-])" % re.escape(name), name)
+
+    def test_resident_verbs_match_the_docs(self):
+        m = re.search(r"atlas\[\.\]py \(([^)]*)\)\$", render(RESIDENT))
+        code = [alt.split()[0] for alt in m.group(1).split("|")]
+        doc = re.search(r"`atlas\.py ([a-z]+(?:\|[a-z]+)+)`", SEC).group(1).split("|")
+        self.assertEqual(doc, code)
+
+
 if __name__ == "__main__":
     unittest.main()
