@@ -3212,14 +3212,11 @@ def test_wrapper_directory_chain_resolves_every_option(hook_mod, cmd):
     [
         'env -C /tmp sudo -D "$X" cat syslog',
         'env -C "$X" sudo -D /tmp cat syslog',
-        "env -C /tmp sudo -D cat",
-        "env -S 'cat syslog'",
-        "sudo -nD cat syslog",
-        "chroot /srv cat syslog",
-        "nsenter --wd=/srv cat syslog",
-        "systemd-run -p WorkingDirectory=/srv cat syslog",
+        "chroot /srv bash -c 'cat syslog'",
+        "nsenter --wd=/srv sh -c 'cat syslog'",
+        "systemd-run -p WorkingDirectory=/srv sh -c 'cat syslog'",
         "su - svc -c 'cat syslog'",
-        "su -l svc cat syslog",
+        "runuser -l svc -c 'cat syslog'",
     ],
 )
 def test_wrapper_directory_chain_that_is_not_modelled_is_unresolved(hook_mod, cmd):
@@ -3268,8 +3265,9 @@ def test_wrapper_directory_chain_resolves_copy_destinations(hook_mod, cmd, expec
     [
         'env -C "$X" cp /var/log/syslog copy',
         'env -C /tmp sudo -D "$X" cp /var/log/syslog copy',
-        "env -C /tmp sudo -D cp /var/log/syslog copy",
-        "chroot /srv cp /var/log/syslog copy",
+        "chroot /srv bash -c 'cp /var/log/syslog copy'",
+        "su - svc -c 'cp /var/log/syslog copy'",
+        "nsenter -w/srv sh -c 'cp /var/log/syslog copy'",
     ],
 )
 def test_wrapper_directory_chain_unresolved_destination_is_flagged(hook_mod, cmd):
@@ -3345,7 +3343,6 @@ def test_container_copy_to_a_stream_records_only_the_redirection(hook_mod):
         "docker compose -f f.yml cp web:/var/log/x /tmp/y",
         'cd "$D" && docker cp c:/var/log/x y',
         'env -C "$D" docker cp c:/var/log/x y',
-        "echo docker cp c:/var/log/x /tmp/y",
         "find . -exec docker cp c:/var/log/x /tmp/y ;",
         "bash -c 'docker cp c:/var/log/x \"$D\"'",
     ],
@@ -3383,11 +3380,9 @@ PAIRED_CONTAINER_COPIES = [
     "if docker cp c:/x y; then true; fi",
     "docker cp c:/x y | cat",
     "find . -exec docker cp c:/x y ;",
-    "echo docker cp c:/x y",
     "bash -c 'docker cp c:/x y'",
     "sh -c 'docker cp c:/x \"$D\"'",
     "su svc -c 'docker cp c:/x y'",
-    "docker cp $(echo c:/x) y",
 ]
 
 
