@@ -120,5 +120,8 @@
   "atlas.delivered_nothing": "brak REPORT-TO-SEND: nie ma raportu do oznaczenia jako dostarczony",
   "atlas.delivered_raced": "REPORT-TO-SEND zmienił się w trakcie oznaczania jako dostarczony; plik zostawiono, najpierw dostarcz nową treść",
   "atlas.delivered_usage": "użycie: atlas.py delivered <sha256 dostarczonego raportu, co najmniej 12 cyfr hex> (sha256sum REPORT-TO-SEND)",
-  "atlas.delivered_mismatch": "REPORT-TO-SEND zmienił się od dostarczenia; plik zostawiono, przeczytaj i dostarcz aktualny"
+  "atlas.delivered_mismatch": "REPORT-TO-SEND zmienił się od dostarczenia; plik zostawiono, przeczytaj i dostarcz aktualny",
+  "atlas.delivered_kept": "niedostarczony raport zachowano jako {name}: dostarcz go, potem usuń ręcznie",
+  "atlas.delivered_retained": "nie udało się usunąć pliku tymczasowego dostarczonego raportu {name}; usunie go następne uruchomienie delivered",
+  "atlas.delivered_unreadable": "{name} zostawiono na miejscu: nie dało się go odczytać jako zwykły plik ani odłożyć; sprawdź ręcznie"
 }
