@@ -2,6 +2,7 @@
 
 import os
 import re
+import shlex
 
 import tg_core
 import tg_lexer
@@ -273,19 +274,30 @@ READERS = frozenset(
 WRAPPERS = frozenset({"sudo", "doas", "env", "nice", "nohup", "timeout", "stdbuf", "ionice", "command", "exec", "time"})
 
 
-# D-AM-12: a per-wrapper table; an option takes a value only where that wrapper's option really does.
-# Flags such as `sudo -n`, `sudo -E`, `time -p`, `command -p` take none. An unknown option is a flag: a wrong guess
-# can only make the effective program look different, and every non-exempt command is scanned word by word anyway.
+# D-AM-12, D-AM-42: a per-wrapper table of the options that take a value and of the flags that take none. An option
+# in neither table is UNKNOWN: it makes the wrapper chain inexact (see `chain_is_inexact`), so a wrong guess about
+# where the wrapped program starts can no longer hide a copy. Short flags may be clustered (`sudo -nE`).
 WRAPPER_VALUE_OPTS = {
-    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-R", "-T"}),
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-R", "-T", "-a"}),
     "doas": frozenset({"-u", "-C"}),
-    "env": frozenset({"-u", "-C", "-S"}),
+    "env": frozenset({"-u", "-C", "-S", "-a", "-P"}),
     "nice": frozenset({"-n"}),
     "timeout": frozenset({"-k", "-s"}),
     "stdbuf": frozenset({"-i", "-o", "-e"}),
     "ionice": frozenset({"-c", "-n", "-p", "-P", "-u"}),
     "exec": frozenset({"-a"}),
     "time": frozenset({"-f", "-o"}),
+}
+WRAPPER_FLAG_LETTERS = {
+    "sudo": "AbBEeHiKklnPSsVv",
+    "doas": "nsL",
+    "env": "i0v",
+    "nice": "0123456789",
+    "timeout": "fpv",
+    "ionice": "t",
+    "command": "pvV",
+    "exec": "cl",
+    "time": "apvV",
 }
 WRAPPER_LONG_VALUE_OPTS = frozenset(
     {
@@ -300,8 +312,44 @@ WRAPPER_LONG_VALUE_OPTS = frozenset(
         "--unset",
         "--signal",
         "--split-string",
+        "--close-from",
+        "--login-class",
+        "--chroot",
+        "--command-timeout",
+        "--auth-type",
+        "--argv0",
+        "--block-signal",
+        "--default-signal",
+        "--ignore-signal",
+        "--path",
+        "--adjustment",
+        "--kill-after",
+        "--input",
+        "--output",
+        "--error",
+        "--format",
+        "--class",
+        "--classdata",
+        "--pid",
+        "--pgid",
+        "--uid",
     }
 )
+WRAPPER_LONG_FLAGS = {
+    "sudo": (
+        "--askpass --background --bell --edit --help --list --login --non-interactive --preserve-env "
+        "--preserve-groups --remove-timestamp --reset-timestamp --set-home --shell --stdin --validate --version "
+        "--no-update --stop-processing-args"
+    ).split(),
+    "doas": [],
+    "env": "--ignore-environment --null --debug --help --version --list-signal-handling".split(),
+    "nice": "--help --version".split(),
+    "nohup": "--help --version".split(),
+    "timeout": "--foreground --preserve-status --verbose --help --version".split(),
+    "stdbuf": "--help --version".split(),
+    "ionice": "--help --version --ignore".split(),
+    "time": "--portability --append --verbose --quiet --help --version".split(),
+}
 
 
 GLOB_ROOTS = (
@@ -316,26 +364,35 @@ GLOB_ROOTS = (
 WORDS_PER_SEGMENT_MAX = 64
 
 
-def wrapper_option(value_opts, a):
-    """(option, attached value) of the first value-taking option in the wrapper word `a`, or (None, None).
-    The value is None when it is the next word. A short cluster is read like getopt does: the first letter that
-    takes a value ends the cluster (`-nD /x`, `-D/x`); a long option may be abbreviated (`--chd`)."""
+def wrapper_option(wrapper, a):
+    """(option, attached value, known) of the wrapper word `a`. `option` is the first value-taking option in it (the
+    value is None when it is the next word), or None; `known` is False when a word of it is in no table of
+    `wrapper`. A short cluster is read like getopt does: the first letter that takes a value ends the cluster
+    (`-nD /x`, `-D/x`); a long option may be abbreviated (`--chd`)."""
     if a.startswith("--"):
         name, eq, val = a.partition("=")
+        flags = WRAPPER_LONG_FLAGS.get(wrapper, ())
+        if name in flags:
+            return None, None, True  # an exact name wins over a longer option it abbreviates (`--login`)
         for full in sorted(WRAPPER_LONG_VALUE_OPTS):
             if name == full or (len(name) >= 4 and full.startswith(name)):  # D-AM-42: `--chd` is `--chdir`
-                return full, (val if eq else None)
-        return None, None
+                return full, (val if eq else None), True
+        return None, None, any(len(name) >= 4 and f.startswith(name) for f in flags)
+    value_opts = WRAPPER_VALUE_OPTS.get(wrapper, frozenset())
+    letters = WRAPPER_FLAG_LETTERS.get(wrapper, "")
     for k in range(1, len(a)):
         if "-" + a[k] in value_opts:
-            return "-" + a[k], (a[k + 1 :] or None)
-    return None, None
+            return "-" + a[k], (a[k + 1 :] or None), True
+        if a[k] not in letters:
+            return None, None, False
+    return None, None, True
 
 
 def effective_program(words, steps=None):
     """(index, basename) of the program after env assignments and wrappers such as sudo/timeout. `steps`, a
-    list, receives (wrapper, option, value) for every value-taking wrapper option passed on the way
-    (value None = missing); wrapper_cwds reads it (D-AM-42)."""
+    list, receives (wrapper, option, value, end) for every value-taking wrapper option passed on the way (value
+    None = missing, end = index after it) and (wrapper, "?", word, end) for an option in no table; wrapper_cwds,
+    chain_is_inexact and env_split_lines read it (D-AM-42)."""
     i = 0
     while i < len(words):
         w = words[i]
@@ -345,18 +402,20 @@ def effective_program(words, steps=None):
             continue
         if b in WRAPPERS:
             i += 1
-            value_opts = WRAPPER_VALUE_OPTS.get(b, frozenset())
             while i < len(words) and words[i].startswith("-"):
                 if words[i] == "--":
                     i += 1
                     break
-                opt, val = wrapper_option(value_opts, words[i])
+                opt, val, known = wrapper_option(b, words[i])
                 i += 1
                 if opt is not None and val is None and i < len(words):
                     val = words[i]  # the value is the next word
                     i += 1
-                if opt is not None and steps is not None:
-                    steps.append((b, opt, val))
+                if steps is not None:
+                    if opt is not None:
+                        steps.append((b, opt, val, i))
+                    elif not known:
+                        steps.append((b, "?", words[i - 1], i))
             if b == "timeout" and i < len(words):
                 i += 1  # duration
             continue
@@ -659,22 +718,59 @@ def _merge_cwds(cwds, new):
 
 
 # D-AM-42: wrappers that change the directory of the program they run. `env -C`/`--chdir` and `sudo -D`/`--chdir`
-# are modelled exactly, in execution order, for every member of the incoming set. `env -S` runs a string the
-# gate does not follow. Programs that change the directory themselves and are recognised cheaply fall to
-# UNKNOWN_CWD (a relative word or destination after them is judged unresolved): chroot, `nsenter`/`unshare` with a
-# working-directory option, `systemd-run` with a working directory, `su`/`runuser` with a login shell, `bwrap
-# --chdir`, `start-stop-daemon --chdir`. Anything else about a directory option that is not understood is UNKNOWN too.
+# are modelled exactly, in execution order, for every member of the incoming set. The same option of another
+# wrapper (`doas -C FILE`, `sudo -C N`) is not a directory, but its value stays a candidate directory as at the base,
+# so the path it names is still judged as a source. An option in no table, or a program that changes root,
+# namespace or directory itself (CHAIN_RUNNERS, `sudo -R`) makes the chain inexact: UNKNOWN_CWD, and a copy-like
+# word after it is unresolved (chain_is_inexact).
 CHDIR_WRAPPER_OPTS = {"env": "-C", "sudo": "-D"}
+
+
+CHAIN_RUNNERS = frozenset(
+    {
+        "chroot",
+        "nsenter",
+        "unshare",
+        "systemd-run",
+        "run0",
+        "bwrap",
+        "runuser",
+        "su",
+        "sg",
+        "setsid",
+        "flock",
+        "eatmydata",
+        "strace",
+        "ltrace",
+        "busybox",
+        "pkexec",
+        "firejail",
+        "proot",
+        "fakeroot",
+        "unbuffer",
+        "chrt",
+        "taskset",
+        "numactl",
+        "setpriv",
+        "watch",
+        "xargs",
+        "parallel",
+        "runcon",
+        "capsh",
+        "setarch",
+        "chpst",
+    }
+)
 
 
 def _chdir_step(wrapper, opt, val, cwds):
     """The set after one wrapper option, or None when the option does not change the directory."""
-    if opt in ("-S", "--split-string") and wrapper == "env":
-        return _merge_cwds(cwds, (UNKNOWN_CWD,))  # the string is parsed into words the gate does not see
-    if opt != "--chdir" and CHDIR_WRAPPER_OPTS.get(wrapper) != opt:
+    if opt == "?":
+        return _merge_cwds(cwds, (UNKNOWN_CWD,))
+    if opt not in ("-C", "-D", "--chdir"):
         return None
-    if wrapper not in CHDIR_WRAPPER_OPTS or not val or val[0] in "-+" or CD_UNRESOLVED.search(val):
-        return _merge_cwds(cwds, (UNKNOWN_CWD,))  # missing, expanding or odd value, or a wrapper we do not model
+    if not val or val[0] in "-+" or CD_UNRESOLVED.search(val):
+        return _merge_cwds(cwds, (UNKNOWN_CWD,))  # missing, expanding or odd value
     return _merge_cwds(cwds, cd_targets(["cd", val], 0, cwds))
 
 
@@ -698,17 +794,43 @@ def wrapper_cwds(words, pi, cwds):
     `env -C DIR` / `sudo -D DIR` (and `--chdir`) before it, a relative DIR against the result of the one before.
     It applies to the wrapped program's arguments only, never to a redirection of the segment."""
     cwds = tuple(cwds)
-    if pi is None:
-        return cwds
     steps = []
     effective_program(words, steps)
-    for wrapper, opt, val in steps:
+    for wrapper, opt, val, _ in steps:
         nxt = _chdir_step(wrapper, opt, val, cwds)
         if nxt is not None:
             cwds = nxt
-    if _program_changes_directory(os.path.basename(words[pi]), words[pi + 1 :]):
+    if pi is not None and _program_changes_directory(os.path.basename(words[pi]), words[pi + 1 :]):
         cwds = _merge_cwds(cwds, (UNKNOWN_CWD,))
     return cwds
+
+
+def chain_changes_root(steps, prog):
+    """D-AM-42: the wrapped program does not see the host's paths: `sudo -R DIR`, or a runner such as `chroot`,
+    `nsenter` or `flock` (it may change root or namespace): its destinations are unresolved."""
+    return prog in CHAIN_RUNNERS or any(w == "sudo" and o in ("-R", "--chroot") for w, o, _, _ in steps)
+
+
+def chain_is_inexact(steps, prog):
+    """D-AM-42: the effective program of a segment cannot be determined exactly: an option of a wrapper is in no
+    table, or the root may change (chain_changes_root)."""
+    return chain_changes_root(steps, prog) or any(o == "?" for _, o, _, _ in steps)
+
+
+def _shell_word(w):
+    return w if re.fullmatch(r"[\w@%+=:,./~-]+", w) else shlex.quote(w)
+
+
+def env_split_lines(words):
+    """D-AM-42: `env -S STRING [words]` (also `-iS`, `--split-string=STRING`) runs STRING, split into words, as a
+    command: the command lines `env STRING words` to classify like a `sh -c` string."""
+    steps = []
+    effective_program(words, steps)
+    return [
+        " ".join(["env", val] + [_shell_word(x) for x in words[end:]])
+        for wrapper, opt, val, end in steps
+        if wrapper == "env" and opt in ("-S", "--split-string") and val
+    ]
 
 
 def _heredoc_source(wobjs, cwds, depth, latent, exempt_ok):
@@ -990,6 +1112,12 @@ def _copies_out_of_container(args):
     return bool(operands) and _is_container_ref(operands[0])
 
 
+STREAM_DEST = "\0stream"
+
+
+STDOUT_PATH = tg_core.Lazy(r"^/(dev/(stdout|fd/\d+)|proc/[^/]+/fd/\d+)$")
+
+
 def _container_cp_targets(args, cwd):
     """Host destinations of a copy out of a container (call only when _copies_out_of_container); UNKNOWN_CWD
     stands for a destination that cannot be recorded (D-AM-42)."""
@@ -997,8 +1125,8 @@ def _container_cp_targets(args, cwd):
     if not parsed:
         return [UNKNOWN_CWD]
     src, dest = operands
-    if dest == "-":
-        return []  # a tar stream on stdout; a redirection after it is recorded by the caller
+    if dest == "-" or STDOUT_PATH.match(dest):
+        return [STREAM_DEST]  # a tar stream on stdout: _segment_targets decides (a plain redirect, no pipe)
     if not dest or CD_UNRESOLVED.search(dest) or _is_container_ref(dest):
         return [UNKNOWN_CWD]
     path = _abs(dest, cwd)
@@ -1098,6 +1226,11 @@ def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exemp
     src = _program_source(words, text_only, cwds, depth, latent, exempt_ok, pi, prog, simple)
     if src:
         return src
+    if depth < 3:  # D-AM-42: `env -S STRING` runs STRING as a command line
+        for line in env_split_lines(words):
+            src = _classify(line, cwds, depth + 1, latent, exempt_ok)
+            if src:
+                return src
     exempt = prog in PATH_EXEMPT_PROGRAMS
     for idx, wobj in enumerate(wobjs):
         if idx <= (pi or 0) or idx in text_only:
@@ -1181,21 +1314,34 @@ def write_targets(cmd, cwd):
     return write_targets_ex(cmd, cwd)[0]
 
 
-def _nested_targets(words, pi, cwds):
-    """D-AM-42: command lines that a program runs from one word (`bash -c '...'`, `su -c`, `ssh host '...'`)
-    write like the line would; a container copy in such a line must be recorded or flagged, as it taints."""
+COPY_LIKE_PROGRAMS = COPY_PROGRAMS | frozenset({"tee", "dd"})
+
+
+def _non_exec_programs():
+    """D-AM-42: programs that only read or print their arguments; a copy command named in them is text."""
+    return SIMPLE_READERS | DATA_PROGRAMS | frozenset({"ls", "less", "more", "grep", "egrep", "fgrep"})
+
+
+def _copy_like(words, idx):
+    b = os.path.basename(words[idx])
+    return b in COPY_LIKE_PROGRAMS or (b in CONTAINER_CP_PROGRAMS and _copies_out_of_container(words[idx + 1 :]))
+
+
+def _nested_targets(words, pcwds):
+    """D-AM-42: command lines that run from one word write like the line would: `bash -c '...'`, `su -c`,
+    `ssh host '...'`, `env -S '...'`."""
     out = []
+    lines = [(line, pcwds) for line in env_split_lines(words)]
     for idx, w in enumerate(words):
         b = os.path.basename(w)
-        lines = []
         if b in RUN_STRING_PROGRAMS:
-            lines = [x for x in words[idx + 1 :] if " " in x]
+            lines += [(x, pcwds) for x in words[idx + 1 :] if " " in x]
         elif b in SHELLS:
             cmd = _shell_command_string(words[idx + 1 :])
-            lines = [cmd] if cmd is not None else []
-        for line in lines:
-            found, unresolved = write_targets_ex(line, cwds)
-            out += found + ([UNKNOWN_CWD] if unresolved else [])
+            lines += [(cmd, pcwds)] if cmd is not None else []
+    for line, dirs in lines:
+        found, unresolved = write_targets_ex(line, dirs)
+        out += found + ([UNKNOWN_CWD] if unresolved else [])
     return out
 
 
@@ -1204,23 +1350,28 @@ def _segment_targets(seg, sep, cwds, cmd_flat):
     be in; the arguments of the program are resolved in the directories of its wrapper chain (D-AM-42)."""
     out = []
     words, bodies, _ = _write_segment(seg, cwds[0])
-    pi, prog = effective_program(words)
+    steps = []
+    pi, prog = effective_program(words, steps)
     pcwds = wrapper_cwds(words, pi, cwds)
     for c in cwds:
         out += _write_segment(seg, c)[2]
     if pi is not None:
+        found = []
         for c in pcwds:
-            out += _program_targets(prog, words[pi + 1 :], c)
-        out += _nested_targets(words, pi, pcwds)
-        # a container copy at any other position (`xargs docker cp ...`, `find -exec`, `if docker cp`) taints; it
-        # cannot be followed to its destination, so it is unresolved
-        for idx, w in enumerate(words):
-            if (
-                idx != pi
-                and os.path.basename(w) in CONTAINER_CP_PROGRAMS
-                and _copies_out_of_container(words[idx + 1 :])
-            ):
+            found += _program_targets(prog, words[pi + 1 :], c)
+        if STREAM_DEST in found:
+            # a tar stream on stdout is recorded only through a plain redirect of this segment, with no pipe after it
+            redirected = any(k == "op" and v in WRITE_REDIRECTS for k, v in seg)
+            found = [x for x in found if x != STREAM_DEST] + ([] if redirected and sep not in PIPES else [UNKNOWN_CWD])
+        out += found
+        inexact, root = chain_is_inexact(steps, prog), chain_changes_root(steps, prog)
+        for idx in range(len(words)):
+            if not _copy_like(words, idx) or (idx == pi and not root):
+                continue
+            # a copy-like word the effective program may run: inexact chain, or (container copy) not a printer
+            if inexact or (os.path.basename(words[idx]) in CONTAINER_CP_PROGRAMS and prog not in _non_exec_programs()):
                 out.append(UNKNOWN_CWD)
+    out += _nested_targets(words, pcwds)
     if (
         pi is not None
         and bodies
@@ -1230,6 +1381,35 @@ def _segment_targets(seg, sep, cwds, cmd_flat):
             found, unresolved = write_targets_ex(body, pcwds)
             out += found + ([UNKNOWN_CWD] if unresolved else [])
     return out, words, pi, prog
+
+
+def _paren_pieces(seg, sep):
+    """D-AM-42: a segment cut at its parentheses: `echo $(cp a b)` is `echo $` and `cp a b`, each judged as a command
+    of its own (a substitution or process substitution runs; the lexer leaves its body in the segment)."""
+    pieces, cur = [], []
+    for item in seg:
+        if item[0] == "op" and item[1] in ("(", ")"):
+            pieces.append(cur)
+            cur = []
+        else:
+            cur.append(item)
+    pieces.append(cur)
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return [(seg, sep)]
+    return [(p, ";" if k < len(pieces) - 1 else sep) for k, p in enumerate(pieces)]
+
+
+def _substitution_lines(cmd, toks):
+    """D-AM-42: the bodies of substitutions the segment cut cannot see: inside a word (`"$(cp a b)"`) and between
+    backticks."""
+    lines = []
+    if "`" in cmd:
+        lines += cmd.split("`")[1::2]
+    for kind, v in toks:
+        if kind == "w" and v.expands and any(m in v.text() for m in ("$(", "<(", ">(")):
+            lines.append(_flatten_substitutions(v.text()))
+    return lines
 
 
 def write_targets_ex(cmd, cwd):
@@ -1248,10 +1428,14 @@ def write_targets_ex(cmd, cwd):
         or _dests_blocked(toks, cwds[0])
     )
     for seg, sep in tg_lexer.segments_with_sep(toks):
-        found, words, pi, prog = _segment_targets(seg, sep, cwds, cmd_flat)
-        out += found
-        if pi is not None and prog in CD_PROGRAMS:
-            cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
+        for part, psep in _paren_pieces(seg, sep):
+            found, words, pi, prog = _segment_targets(part, psep, cwds, cmd_flat)
+            out += found
+            if pi is not None and prog in CD_PROGRAMS:
+                cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
+    for line in _substitution_lines(cmd, toks):
+        found, unresolved = write_targets_ex(line, cwds)  # the final set holds every directory the shell was in
+        out += found + ([UNKNOWN_CWD] if unresolved else [])
     unresolved = any(x == UNKNOWN_CWD or x.startswith(UNKNOWN_CWD + "/") for x in out)
     kept = [x for x in dict.fromkeys(out) if x != "/dev/null" and not x.startswith(UNKNOWN_CWD)]
     return kept, unresolved
