@@ -341,6 +341,41 @@ class State(Base):
         self.assertEqual(self.notices(), [])
 
 
+class SendThenSave(Base):
+    """D-AM-41 (B-AM-13): the order is send, then save (at-least-once). These tests pin the current behaviour."""
+
+    def test_the_state_is_saved_only_after_the_send(self):
+        self.add()
+        seen = []
+        real = notify.send_or_queue
+
+        def spy(*a, **k):
+            seen.append(self.state_file().read_text() if self.state_file().exists() else None)
+            return real(*a, **k)
+
+        with mock.patch.object(notify, "send_or_queue", spy):
+            self.assertEqual(self.send(), (0, "bus alerts: sent 1"))
+        self.assertEqual(len(seen), 1)
+        if seen[0] is not None:  # a file may exist, but it holds neither this notice's fingerprint nor a last_mail
+            st = json.loads(seen[0])
+            self.assertEqual((st.get("sent"), st.get("last_mail")), ({}, 0))
+        saved = json.loads(self.state_file().read_text())
+        self.assertEqual(len(saved["sent"]), 1)
+        self.assertGreater(saved["last_mail"], 0)
+
+    def test_a_kill_between_the_send_and_the_save_sends_the_notice_again(self):
+        self.add()
+        with mock.patch.object(bus_alerts, "save_state", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.send()
+        self.assertEqual(len(self.notices()), 1)
+        self.assertFalse(self.state_file().exists() and json.loads(self.state_file().read_text())["sent"])
+        self.assertEqual(self.send(), (0, "bus alerts: sent 1"))  # the next run mails it again, never silence
+        self.assertEqual(len(self.notices()), 2)
+        self.assertEqual(self.send(), (0, ""))  # and then it is recorded: nothing due, nothing sent
+        self.assertEqual(len(self.notices()), 2)
+
+
 class Scan(Base):
     def test_rotated_generation_and_prefilter(self):  # acceptance 8
         self.add(path=str(self.bus) + ".2", fp="auth.sudo.command:rot")
