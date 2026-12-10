@@ -3323,9 +3323,10 @@ def test_container_copy_into_an_existing_directory_lands_under_it(hook_mod, tmp_
     assert str(tmp_path / "x") in found
 
 
-def test_container_copy_to_a_stream_records_only_the_redirection(hook_mod):
-    assert targets(hook_mod, "docker cp c:/var/log/x -") == ([], False)
+def test_container_copy_to_a_stream_records_only_a_plain_redirection(hook_mod):
+    """D-AM-42 (fix r1): a tar stream on stdout is recorded only through a plain redirect without a pipe."""
     assert targets(hook_mod, "docker cp c:/var/log/x - > /tmp/out") == (["/tmp/out"], False)
+    assert targets(hook_mod, "docker cp c:/var/log/x -")[1] is True
 
 
 @pytest.mark.parametrize(
@@ -3360,6 +3361,11 @@ PAIRED_CONTAINER_COPIES = [
     "docker cp -- c:/x y",
     "docker cp c:/x -",
     "docker cp c:/x - > /tmp/out",
+    "docker cp c:/x - | tar xf - -C /tmp/d",
+    "docker cp c:/x -; cd /tmp",
+    'echo "$(docker cp c:/x /tmp/y)"',
+    "cat <(docker cp c:/x -)",
+    'env -S "docker cp c:/x /tmp/y"',
     "docker cp c:/x",
     "docker cp c:/x a b",
     "docker cp c:/x $D",
@@ -3389,9 +3395,6 @@ PAIRED_CONTAINER_COPIES = [
 @pytest.mark.parametrize("cmd", PAIRED_CONTAINER_COPIES)
 def test_container_copy_taint_and_target_recording_agree(hook_mod, cmd):
     """B-AM-10 (D-AM-42): a copy that taints through `container-logs` records a target or is unresolved."""
-    if cmd.endswith("c:/x -"):
-        assert targets(hook_mod, cmd) == ([], False)  # a tar stream on stdout writes nothing by itself
-        return
     assert hook_mod.bash_source(cmd, PROJECT) == "container-logs"
     found, unresolved = targets(hook_mod, cmd)
     assert found or unresolved, "a container copy that taints must register its destination or fail closed"
@@ -3418,3 +3421,186 @@ def test_wrapper_directory_copy_destination_stays_tainted_after_a_human_clear(ga
     gate.prompt("Alice: ok")
     assert gate.tool("Read", {"file_path": str(gate.tmp / "copy")}) == "allow"
     assert gate.state()["source"] == "artifact"
+
+
+# ---------------------------------------------------------------- D-AM-42 fix round 1 (reviews r1 and r2 of T-AM-14)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "docker cp c:/var/log/x - | tar xf - -C /tmp/d",
+        "docker cp c:/x - | tar xf -",
+        "docker cp c:/x - | bsdtar -x",
+        "docker cp c:/x - | cpio -i",
+        "docker cp c:/x - | sponge /tmp/z",
+        "docker cp c:/x - | split - /tmp/p",
+        "docker cp c:/x -- -",
+        "docker cp c:/x -; cd /tmp",
+        "docker cp c:/x - > /tmp/f | cat",
+        "docker cp c:/x /dev/stdout | tar x",
+        "docker cp c:/x /dev/fd/1 | tar x",
+        "docker cp c:/x /proc/self/fd/1 | tar x",
+    ],
+)
+def test_container_copy_to_a_stream_that_is_piped_is_unresolved(hook_mod, cmd):
+    """Security F1a: the stream ends in a consumer the gate does not follow."""
+    assert targets(hook_mod, cmd)[1] is True
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("echo $(docker cp c:/x /tmp/y)", "/tmp/y"),
+        ('echo "$(docker cp c:/x /tmp/y)"', "/tmp/y"),
+        ("echo `docker cp c:/x /tmp/y`", "/tmp/y"),
+        ("x=$(docker cp c:/x /tmp/y)", "/tmp/y"),
+        ("echo $(cp /var/log/syslog /tmp/z)", "/tmp/z"),
+        ("echo $(env -C /srv cp /var/log/syslog z)", "/srv/z"),
+        ("cat <(cp /var/log/syslog /tmp/z)", "/tmp/z"),
+    ],
+)
+def test_copy_inside_a_substitution_is_recorded(hook_mod, cmd, expected):
+    """Security F1b: a substitution runs; its copies are recorded like the top level's."""
+    found, unresolved = targets(hook_mod, cmd)
+    assert expected in found and not unresolved
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat <(docker cp c:/x -)",
+        'echo $(docker cp c:/x "$D")',
+        "echo $(docker cp c:/x -)",
+    ],
+)
+def test_unrecordable_copy_inside_a_substitution_is_unresolved(hook_mod, cmd):
+    assert targets(hook_mod, cmd)[1] is True
+
+
+ENV_SPLIT = [
+    'env -S "cat /var/log/syslog"',
+    'env -S"cat /var/log/syslog"',
+    'env --split-string="cat /var/log/syslog"',
+    'env --split-string "cat /var/log/syslog"',
+    'env -iS "cat /var/log/syslog"',
+    'sudo env -S "cat /var/log/syslog"',
+    'sudo -D /tmp env -S "cat /var/log/syslog"',
+    'env -S "-C /var/log cat syslog"',
+    "env -S cat /var/log/syslog",
+]
+
+
+@pytest.mark.parametrize("cmd", ENV_SPLIT)
+def test_env_split_string_is_a_command_line(hook_mod, cmd):
+    """Security F2: `env -S STRING` runs STRING; it is classified like `sh -c STRING`."""
+    assert hook_mod.bash_source(cmd, PROJECT) == "var-log"
+
+
+def test_env_split_string_control_stays_clean(hook_mod):
+    assert hook_mod.bash_source('env -S "echo hi"', PROJECT) is None
+    assert hook_mod.bash_source('env -S "ls /srv"', PROJECT) is None
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ('env -S "cp /var/log/syslog /tmp/y"', "/tmp/y"),
+        ('env -iS "cp /var/log/syslog /tmp/y"', "/tmp/y"),
+        ('env --split-string="cp /var/log/syslog /tmp/y"', "/tmp/y"),
+        ('env -S "docker cp c:/x /tmp/y"', "/tmp/y"),
+        ('sudo env -S "cp /var/log/syslog /tmp/y"', "/tmp/y"),
+        ('env -C /srv -S "cp /var/log/syslog y"', "/srv/y"),
+        ('env -S "-C /srv cp /var/log/syslog y"', "/srv/y"),
+    ],
+)
+def test_env_split_string_copy_is_recorded(hook_mod, cmd, expected):
+    found, unresolved = targets(hook_mod, cmd)
+    assert expected in found and not unresolved
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("env -P /usr/bin -C /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("env -a x -C /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("env --argv0 x -C /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("env --argv0=x --chdir=/tmp cp /var/log/syslog out", "/tmp/out"),
+        ("sudo --close-from 5 -D /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("sudo --login-class x -D /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("sudo -a x -D /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("sudo -E -H -D /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("sudo --login -D /tmp cp /var/log/syslog out", "/tmp/out"),
+        ("sudo --preserve-env=PATH -D /tmp cp /var/log/syslog out", "/tmp/out"),
+    ],
+)
+def test_wrapper_option_tables_cover_the_value_options(hook_mod, cmd, expected):
+    """Security F3: a value option is skipped with its value; the wrapped program and later -C/-D are seen."""
+    found, unresolved = targets(hook_mod, cmd)
+    assert expected in found and not unresolved
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "env --frobnicate -C /tmp cp /var/log/syslog out",
+        "env -Z -C /tmp cp /var/log/syslog out",
+        "sudo -Z -D /tmp cp /var/log/syslog out",
+        "sudo --chroot /x -D /tmp cp /var/log/syslog out",
+        "sudo -R /x cp /var/log/syslog /tmp/out",
+        "nice --frobnicate cp /var/log/syslog out",
+        "chroot /tmp cp /var/log/syslog out",
+        "chroot /srv tee /tmp/out",
+        "systemd-run -p WorkingDirectory=/x cp /var/log/syslog out",
+        "nsenter --wd=/x cp /var/log/syslog out",
+        "nsenter -m -t 1 docker cp c:/x /tmp/y",
+        "unshare -m cp /var/log/syslog out",
+        "run0 --chdir=/tmp cp /var/log/syslog out",
+        "flock /tmp/l cp /var/log/syslog out",
+        "setsid cp /var/log/syslog out",
+        "setpriv --reuid=0 cp /var/log/syslog out",
+        "watch cp /var/log/syslog out",
+        "runuser -u svc cp /var/log/syslog out",
+        "bwrap --chdir /x cp /var/log/syslog out",
+    ],
+)
+def test_wrapper_chain_that_is_inexact_makes_a_copy_unresolved(hook_mod, cmd):
+    """Security F3 (D-AM-42): an unknown option or a root/namespace changer plus a copy-like word is unresolved."""
+    assert targets(hook_mod, cmd)[1] is True
+
+
+def test_wrapper_option_values_are_still_scanned_as_paths(hook_mod):
+    """Security F4: the values of non-directory wrapper options are source paths as before."""
+    assert hook_mod.bash_source("doas -C /var/log/auth.log true", PROJECT) == "var-log"
+    assert hook_mod.bash_source("sudo -C /var/log/syslog true", PROJECT) == "var-log"
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "echo docker cp c:/fixture/x y",
+        "printf %s docker cp c:/fixture/x y",
+        "cat docker cp c:/fixture/x y",
+        "echo podman cp c:/fixture/x y",
+    ],
+)
+def test_container_copy_in_the_text_of_a_printing_program_is_not_a_copy(hook_mod, cmd):
+    """External F1: printed text is no copy, so nothing is flagged as an unrecordable destination."""
+    assert targets(hook_mod, cmd) == ([], False)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "xargs docker cp c:/x y",
+        "if docker cp c:/x y; then true; fi",
+        "find . -exec docker cp c:/x y ;",
+    ],
+)
+def test_container_copy_at_a_position_that_may_run_it_stays_unresolved(hook_mod, cmd):
+    assert targets(hook_mod, cmd)[1] is True
+
+
+def test_docker_cp_to_a_stream_through_a_pipe_is_denied_end_to_end(gate):
+    assert gate.bash("docker cp c:/var/log/x - | tar xf - -C %s" % gate.tmp) == "deny"
+    assert "copy-unresolved" in gate.log_text()
