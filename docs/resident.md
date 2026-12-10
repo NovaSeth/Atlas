@@ -310,7 +310,7 @@ The full procedure is in `AGENTS.md` (and in the plugin's skill). In short:
    fault inside its mandate is fixed and verified; anything unexplained is reported as a possible intrusion and
    left unacknowledged, so escalation still reaches the human.
 5. Report: verdict, evidence, what it did, what it did not do. Deliver `REPORT-TO-SEND`, then run `atlas.py delivered <sha256>` as the atlas user with the `sha256sum` of the report you delivered
-   (it deletes the file only while it still has that sha256, appends a line to `drift.log` and emits an `atlas.report-delivered` event).
+   (it renames the file aside, re-checks the sha256 and deletes it only while it still has that sha256, otherwise it puts it back and keeps any newer report; it appends a line to `drift.log` and emits an `atlas.report-delivered` event).
 
 `atlas.py ack` records the SHA-256 of the current ALERT content in `ALERT.acked` and tells the human who acknowledged it
 (the same trail as `bless`). Creating the file by hand is not recorded: escalation sends an "ack-unrecorded" notice for it.

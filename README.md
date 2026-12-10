@@ -666,7 +666,7 @@ an OOM kill, an unreadable log source) used to reach a live session only. Each r
 
 - **Resident dead, switched off, unresponsive or not configured:** at once, on the next run. A host without a resident gets these notices too.
 - **Resident present:** an event is mailed when it is older than `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45; `0` = never while a resident responds) and not handled. Handled means the resident re-armed its session sensor after the event (the sensor process started later) or ran `atlas.py ack` or `atlas.py bless` at or after it.
-- **Limits:** at most one notice per 30 minutes, 20 lines each (the rest is counted and comes in a later notice), one mention per event fingerprint per 6 h. Delivery is at-least-once: a kill between the send and the save of the state re-sends once. Event text in the mail is cleaned and bounded, and the subject carries only the count.
+- **Limits:** at most one notice per 30 minutes, 20 lines each (the rest is counted and comes in a later notice), one mention per event fingerprint per 6 h. Delivery is at-least-once: if an escalation run is killed or times out right after sending, you get the same `bus-alert` mail again about 10 minutes later, never a silently dropped notice. Event text in the mail is cleaned and bounded, and the subject carries only the count.
 
 The unit exits with **1 when it reported a problem** (the human was told: for systemd that is success, `SuccessExitStatus=1`, so the
 unit does not sit in `failed` after every working alarm), with **2 when it could not do its job** (no recipient configured, or an
