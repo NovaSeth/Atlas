@@ -216,6 +216,9 @@ def _lock(state_dir):
 def _deliver(due, args, state, state_path, problem, now):
     shown, more = due[:MAX_LINES], max(0, len(due) - MAX_LINES)
     subject, body = render(shown, more, args.resident, args.max_age)
+    # D-AM-41 (B-AM-13): the order stays send, then save: at-least-once. A kill after the send and before the save
+    # (the outer timeout, SIGKILL) re-sends the same notice on the next run. The intent-first order (record, then
+    # send) would turn a kill between the two into a notice silenced for 6 h (the fingerprint window), which is worse.
     result = notify.send_or_queue(subject, body, kind="bus-alert", timeout=max(1, args.max_seconds - 5))
     if result == "lost":
         print("bus alerts: lost %d (retried next run)" % len(shown))
