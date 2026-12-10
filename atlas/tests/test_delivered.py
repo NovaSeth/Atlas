@@ -150,5 +150,149 @@ class TestBoundToTheDeliveredReport(Case):
         self.assertFalse(self.report.exists())
 
 
+class TestRenameThenVerify(Case):
+    """T-AM-15 B-AM-12 (D-AM-40): rename to a private name, re-verify the sha, then unlink or restore without clobbering."""
+
+    NEWER = REPORT + "NEW REPORT (gamma) - x\nfresh\n"
+
+    def temps(self):
+        return sorted(p.name for p in self.tmp.glob(".REPORT-TO-SEND.delivered.*"))
+
+    def kept(self):
+        return sorted(p.name for p in self.tmp.glob("REPORT-TO-SEND.undelivered.*"))
+
+    def writer(self, before=None, after=None):
+        """A bridge that writes REPORT-TO-SEND (rename over, like patrol.sh) just before and/or just after our rename."""
+
+        def put(text):
+            side = self.tmp / "REPORT-TO-SEND.tmp"
+            side.write_text(text)
+            os.replace(side, self.report)
+
+        def hook(m):
+            real = os.rename
+            done = []
+
+            def rename(src, dst, *a, **k):
+                if str(src).endswith("REPORT-TO-SEND") and not done:
+                    done.append(1)
+                    if before:
+                        put(before)
+                    real(src, dst, *a, **k)
+                    if after:
+                        put(after)
+                    return None
+                return real(src, dst, *a, **k)
+
+            def unlink(p, *a, **k):
+                # the pre-fix code deletes REPORT-TO-SEND itself: the bridge writes in that gap
+                if str(p).endswith("REPORT-TO-SEND") and not done:
+                    done.append(1)
+                    if before:
+                        put(before)
+                return real_unlink(p, *a, **k)
+
+            real_unlink = os.unlink
+            for name, fn in (("rename", rename), ("unlink", unlink)):
+                p = mock.patch.object(os, name, fn)
+                p.start()
+                self.addCleanup(p.stop)
+
+        return hook
+
+    def test_a_report_replaced_just_before_the_rename_survives(self):  # (b)
+        self.report.write_text(REPORT)
+        rc, out, err = self.run_verb(sha(REPORT), hook=self.writer(before=self.NEWER))
+        self.assertEqual(rc, 3)
+        self.assertIn("changed while", err)
+        self.assertEqual(self.report.read_text(), self.NEWER)
+        self.assertEqual((self.temps(), self.kept()), ([], []))
+        self.assertEqual([e for e in self.bus() if e["sensor"] == "atlas.report-delivered"], [])
+
+    def test_a_new_report_after_the_rename_survives_a_matching_delivery(self):  # (d)
+        self.report.write_text(REPORT)
+        rc, out, _ = self.run_verb(sha(REPORT), hook=self.writer(after=self.NEWER))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "report delivered")
+        self.assertEqual(self.report.read_text(), self.NEWER)
+        self.assertEqual((self.temps(), self.kept()), ([], []))
+        self.assertEqual(len([e for e in self.bus() if e["sensor"] == "atlas.report-delivered"]), 1)
+
+    def test_a_mismatch_and_a_newer_report_lose_neither(self):  # (c)
+        changed = REPORT + "NEW REPORT (delta) - x\nmid\n"
+        newest = REPORT + "NEW REPORT (omega) - x\nlast\n"
+        self.report.write_text(REPORT)
+        rc, _, err = self.run_verb(sha(REPORT), hook=self.writer(before=changed, after=newest))
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.report.read_text(), newest)
+        self.assertEqual(self.kept(), ["REPORT-TO-SEND.undelivered." + sha(changed)[:12]])
+        self.assertEqual((self.tmp / self.kept()[0]).read_text(), changed)
+        self.assertEqual(self.temps(), [])
+        self.assertIn("undelivered", (self.tmp / "drift.log").read_text())
+
+    def test_the_restored_report_keeps_its_mode(self):
+        self.report.write_text(REPORT)
+        # the report is swapped for a mismatching file with another mode, then restored: the mode travels with the file
+        side = self.tmp / "side"
+        side.write_text(self.NEWER)
+        os.chmod(side, 0o600)
+
+        def hook(m):
+            real = os.rename
+
+            def rename(src, dst, *a, **k):
+                if str(src).endswith("REPORT-TO-SEND"):
+                    os.replace(side, src)
+                return real(src, dst, *a, **k)
+
+            p = mock.patch.object(os, "rename", rename)
+            p.start()
+            self.addCleanup(p.stop)
+
+        self.assertEqual(self.run_verb(sha(REPORT), hook=hook)[0], 3)
+        self.assertEqual(os.stat(self.report).st_mode & 0o777, 0o600)
+
+    def test_a_symlink_swapped_in_is_never_followed_or_deleted(self):
+        target = self.tmp / "elsewhere"
+        target.write_text(REPORT)
+        self.report.write_text(REPORT)
+
+        def hook(m):
+            real = os.rename
+
+            def rename(src, dst, *a, **k):
+                if str(src).endswith("REPORT-TO-SEND"):
+                    os.unlink(src)
+                    os.symlink(target, src)
+                return real(src, dst, *a, **k)
+
+            p = mock.patch.object(os, "rename", rename)
+            p.start()
+            self.addCleanup(p.stop)
+
+        rc, _, _ = self.run_verb(sha(REPORT), hook=hook)
+        self.assertEqual(rc, 3)
+        self.assertEqual(target.read_text(), REPORT)
+        self.assertTrue(self.report.is_symlink())
+        self.assertEqual(self.temps(), [])
+
+    def test_a_leftover_temp_that_was_not_delivered_is_restored_next_time(self):
+        left = self.tmp / ".REPORT-TO-SEND.delivered.99999999.abc"
+        left.write_text(self.NEWER)
+        rc, _, _ = self.run_verb(sha(REPORT))
+        self.assertEqual(rc, 3)  # the restored report is not the delivered one
+        self.assertEqual(self.report.read_text(), self.NEWER)
+        self.assertEqual(self.temps(), [])
+
+    def test_a_leftover_temp_that_was_delivered_is_removed_and_a_live_one_is_left(self):
+        (self.tmp / ".REPORT-TO-SEND.delivered.99999999.abc").write_text(REPORT)
+        live = self.tmp / (".REPORT-TO-SEND.delivered.%d.abc" % os.getpid())
+        live.write_text(self.NEWER)
+        rc, _, _ = self.run_verb(sha(REPORT))
+        self.assertEqual(rc, 1)  # nothing left to deliver
+        self.assertFalse(self.report.exists())
+        self.assertEqual(self.temps(), [live.name])
+
+
 if __name__ == "__main__":
     unittest.main()
