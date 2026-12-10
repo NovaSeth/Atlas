@@ -2,6 +2,7 @@
 """D-AM-23: `atlas.py delivered` deletes REPORT-TO-SEND after delivery and leaves a trail (drift.log + bus event).
 Temp state dirs only: no sudo, no mail, no network."""
 
+import errno
 import hashlib
 import io
 import json
@@ -225,7 +226,7 @@ class TestRenameThenVerify(Case):
         rc, _, err = self.run_verb(sha(REPORT), hook=self.writer(before=changed, after=newest))
         self.assertEqual(rc, 3)
         self.assertEqual(self.report.read_text(), newest)
-        self.assertEqual(self.kept(), ["REPORT-TO-SEND.undelivered." + sha(changed)[:12]])
+        self.assertEqual(self.kept(), ["REPORT-TO-SEND.undelivered." + sha(changed)])
         self.assertEqual((self.tmp / self.kept()[0]).read_text(), changed)
         self.assertEqual(self.temps(), [])
         self.assertIn("undelivered", (self.tmp / "drift.log").read_text())
@@ -292,6 +293,142 @@ class TestRenameThenVerify(Case):
         self.assertEqual(rc, 1)  # nothing left to deliver
         self.assertFalse(self.report.exists())
         self.assertEqual(self.temps(), [live.name])
+
+
+class TestFixRound1(Case):
+    """T-AM-15 fix r1 (D-AM-40): archive collisions, a failed unlink, unreadable leftovers, the kept-report notice."""
+
+    OLD = REPORT + "NEW REPORT (old) - x\nolder\n"
+    NEWER = TestRenameThenVerify.NEWER
+
+    def module(self):
+        return load(ATLAS / "atlas.py", "atlas_delivered_fix", self.env)
+
+    def stage(self, text=REPORT, name=".REPORT-TO-SEND.delivered.99999999.abc"):
+        p = self.tmp / name
+        p.write_text(text)
+        return p
+
+    def restore(self, tmp, text):
+        m = self.module()
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.env), redirect_stderr(err):
+            ok = m.restore_undelivered(str(tmp), str(self.report), text.encode())
+        return ok, err.getvalue()
+
+    def archives(self):
+        return sorted(p.name for p in self.tmp.glob("REPORT-TO-SEND.undelivered.*"))
+
+    def test_an_archive_name_holding_other_bytes_is_never_taken_for_the_same_report(self):  # F1
+        self.report.write_text(REPORT)
+        base = "REPORT-TO-SEND.undelivered." + sha(self.OLD)
+        (self.tmp / base).write_text("something else\n")
+        tmp = self.stage(self.OLD)
+        ok, err = self.restore(tmp, self.OLD)
+        self.assertTrue(ok)
+        self.assertFalse(tmp.exists())
+        self.assertEqual((self.tmp / (base + ".1")).read_text(), self.OLD)
+        self.assertEqual((self.tmp / base).read_text(), "something else\n")
+        self.assertIn(base + ".1", err)  # S1: the kept report is named on stderr
+
+    def test_the_same_bytes_under_the_archive_name_are_already_kept(self):  # F1
+        self.report.write_text(REPORT)
+        base = "REPORT-TO-SEND.undelivered." + sha(self.OLD)
+        (self.tmp / base).write_text(self.OLD)
+        tmp = self.stage(self.OLD)
+        ok, _ = self.restore(tmp, self.OLD)
+        self.assertTrue(ok)
+        self.assertFalse(tmp.exists())
+        self.assertEqual(self.archives(), [base])
+
+    def test_with_every_archive_name_taken_the_temp_stays(self):  # F1
+        self.report.write_text(REPORT)
+        base = "REPORT-TO-SEND.undelivered." + sha(self.OLD)
+        for n in ("", ".1", ".2", ".3", ".4"):
+            (self.tmp / (base + n)).write_text("other" + n)
+        tmp = self.stage(self.OLD)
+        ok, _ = self.restore(tmp, self.OLD)
+        self.assertFalse(ok)
+        self.assertEqual(tmp.read_text(), self.OLD)
+
+    def test_a_failed_unlink_is_reported_and_the_next_run_does_not_restore_it(self):  # F2
+        self.report.write_text(REPORT)
+
+        def hook(m):
+            real = os.unlink
+            calls = []
+
+            def unlink(p, *a, **k):
+                if ".REPORT-TO-SEND.done." in str(p) and not calls:
+                    calls.append(1)
+                    raise PermissionError(errno.EACCES, "denied", str(p))
+                return real(p, *a, **k)
+
+            pt = mock.patch.object(os, "unlink", unlink)
+            pt.start()
+            self.addCleanup(pt.stop)
+
+        rc, out, err = self.run_verb(sha(REPORT), hook=hook)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "report delivered")
+        self.assertIn(".REPORT-TO-SEND.done.", err)
+        self.assertEqual(len([e for e in self.bus() if e["sensor"] == "atlas.report-delivered"]), 1)
+        self.assertIn("report delivered by", (self.tmp / "drift.log").read_text())
+        self.assertEqual(len(list(self.tmp.glob(".REPORT-TO-SEND.done.*"))), 1)
+        self.report.write_text(self.NEWER)  # a newer report arrives
+        rc, _, _ = self.run_verb(sha(self.NEWER + "x"))
+        self.assertEqual(rc, 3)
+        self.assertEqual(list(self.tmp.glob(".REPORT-TO-SEND.*")), [])
+        self.assertEqual(self.report.read_text(), self.NEWER)
+        self.assertEqual(self.archives(), [])
+
+    def test_a_leftover_symlink_is_left_alone_and_reported(self):  # F3
+        target = self.tmp / "elsewhere"
+        target.write_text(REPORT)
+        link = self.tmp / ".REPORT-TO-SEND.delivered.99999999.abc"
+        os.symlink(target, link)
+        rc, _, err = self.run_verb(sha(REPORT))
+        self.assertEqual(rc, 1)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(target.read_text(), REPORT)
+        self.assertIn(link.name, err)
+        self.assertIn(link.name, (self.tmp / "drift.log").read_text())
+
+    def test_a_leftover_that_cannot_be_restored_is_reported(self):  # F3
+        left = self.stage(self.NEWER)
+
+        def hook(m):
+            def link(*a, **k):
+                raise PermissionError(errno.EACCES, "denied")
+
+            pt = mock.patch.object(os, "link", link)
+            pt.start()
+            self.addCleanup(pt.stop)
+
+        rc, _, err = self.run_verb(sha(REPORT), hook=hook)
+        self.assertEqual(rc, 1)
+        self.assertTrue(left.exists())
+        self.assertIn(left.name, err)
+
+    def test_pid_0_is_dead_and_a_pid_not_ours_to_signal_is_alive(self):  # F3
+        zero = self.stage(self.NEWER, ".REPORT-TO-SEND.delivered.0.abc")
+        rc, _, _ = self.run_verb(sha(REPORT))
+        self.assertEqual(rc, 3)
+        self.assertFalse(zero.exists())
+        self.report.unlink()
+        other = self.stage(self.NEWER, ".REPORT-TO-SEND.delivered.4242.abc")
+
+        def hook(m):
+            def kill(pid, sig):
+                raise PermissionError(errno.EPERM, "not permitted")
+
+            pt = mock.patch.object(os, "kill", kill)
+            pt.start()
+            self.addCleanup(pt.stop)
+
+        rc, _, _ = self.run_verb(sha(REPORT), hook=hook)
+        self.assertEqual(rc, 1)
+        self.assertTrue(other.exists())
 
 
 if __name__ == "__main__":
