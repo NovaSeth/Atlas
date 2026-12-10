@@ -59,6 +59,9 @@ case $name in
         exec /usr/bin/stat "$@" ;;
     systemctl)
         if [ -n "${STUB_TERM_systemctl:-}" ] && [ "$1" = "$STUB_TERM_systemctl" ]; then kill -TERM "$PPID"; fi ;;
+    visudo)
+        # STUB_TERM_visudo=<signal>: the validation of the STAGED drop-in signals the installer (its parent) first
+        if [ -n "${STUB_TERM_visudo:-}" ] && [[ " $* " == *".atlas.new"* ]]; then kill -"$STUB_TERM_visudo" "$PPID"; fi ;;
     crontab)
         if [ "$3" = -l ]; then
             if [ -n "${STUB_CRONTAB_L_AFTER:-}" ] && [ "$n" -gt "$STUB_CRONTAB_L_AFTER" ]; then
@@ -280,6 +283,18 @@ class FailClosed(Harness):
         self.assertEqual(self.block(r)[0], "sudoers-validate")
         self.assertEqual(target.read_text(), "# known bytes\n")
         self.assertFalse((self.tmp / "sudoers" / ".atlas.new").exists())
+
+    def test_signal_in_the_staging_window_removes_the_staged_file(self):  # B-AM-7 (D-AM-40)
+        for sig in ("TERM", "INT"):
+            with self.subTest(sig=sig):
+                target = self.tmp / "sudoers" / "atlas"
+                target.write_text("# known bytes\n")
+                r = self.install(env={"STUB_TERM_visudo": sig})
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.block(r)  # the one block line (a check is no act: the step reads between-steps)
+                self.assertIn("interrupted by a signal", r.stderr)
+                self.assertFalse((self.tmp / "sudoers" / ".atlas.new").exists())
+                self.assertEqual(target.read_text(), "# known bytes\n")
 
     def test_configtest_failure_disables_the_snippet(self):  # acceptance 9
         r = self.install("--with-apache", env={"STUB_FAIL_NTH_apache2ctl": "2:1"})
