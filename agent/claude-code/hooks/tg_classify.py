@@ -821,16 +821,33 @@ def _shell_word(w):
     return w if re.fullmatch(r"[\w@%+=:,./~-]+", w) else shlex.quote(w)
 
 
-def env_split_lines(words):
-    """D-AM-42: `env -S STRING [words]` (also `-iS`, `--split-string=STRING`) runs STRING, split into words, as a
-    command: the command lines `env STRING words` to classify like a `sh -c` string."""
+# D-AM-42 (fix r2): GNU env splits its string with its own rules (backslash escapes, quotes, `$VAR`, `#` comments).
+# The gate does not model them: a string that holds one of these characters is judged as unknown executed text.
+_ENV_SPLIT_SPECIAL = re.compile(r"[\\$'\"#`]")
+
+
+def _env_split_steps(words):
     steps = []
     effective_program(words, steps)
     return [
-        " ".join(["env", val] + [_shell_word(x) for x in words[end:]])
-        for wrapper, opt, val, end in steps
-        if wrapper == "env" and opt in ("-S", "--split-string") and val
+        (val, end) for wrapper, opt, val, end in steps if wrapper == "env" and opt in ("-S", "--split-string") and val
     ]
+
+
+def env_split_lines(words):
+    """D-AM-42: `env -S STRING [words]` (also `-iS`, `--split-string=STRING`) runs STRING, split into words, as a
+    command: the command lines `env STRING words` to classify like a `sh -c` string. A string with GNU
+    split-string syntax is not modelled (env_split_unmodelled)."""
+    return [
+        " ".join(["env", val] + [_shell_word(x) for x in words[end:]])
+        for val, end in _env_split_steps(words)
+        if not _ENV_SPLIT_SPECIAL.search(val)
+    ]
+
+
+def env_split_unmodelled(words):
+    """D-AM-42 (fix r2): the `env -S` strings the gate cannot split like GNU env does."""
+    return [val for val, _ in _env_split_steps(words) if _ENV_SPLIT_SPECIAL.search(val)]
 
 
 def _heredoc_source(wobjs, cwds, depth, latent, exempt_ok):
@@ -1231,6 +1248,10 @@ def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exemp
             src = _classify(line, cwds, depth + 1, latent, exempt_ok)
             if src:
                 return src
+    for val in env_split_unmodelled(words):  # D-AM-42 (fix r2): fail closed on a name of a reader in it
+        src = raw_bash_source(val) or raw_bash_source(re.sub(r"[\\'\"$]", "", val))
+        if src:
+            return src
     exempt = prog in PATH_EXEMPT_PROGRAMS
     for idx, wobj in enumerate(wobjs):
         if idx <= (pi or 0) or idx in text_only:
@@ -1330,8 +1351,8 @@ def _copy_like(words, idx):
 def _nested_targets(words, pcwds):
     """D-AM-42: command lines that run from one word write like the line would: `bash -c '...'`, `su -c`,
     `ssh host '...'`, `env -S '...'`."""
-    out = []
     lines = [(line, pcwds) for line in env_split_lines(words)]
+    out = [UNKNOWN_CWD] if env_split_unmodelled(words) else []  # D-AM-42 (fix r2)
     for idx, w in enumerate(words):
         b = os.path.basename(w)
         if b in RUN_STRING_PROGRAMS:
@@ -1343,6 +1364,20 @@ def _nested_targets(words, pcwds):
         found, unresolved = write_targets_ex(line, dirs)
         out += found + ([UNKNOWN_CWD] if unresolved else [])
     return out
+
+
+STDOUT_REDIRECTS = frozenset({">", ">>", "1>", "1>>", "&>", "&>>", ">|", ">&"})
+
+
+def _stdout_to_file(seg):
+    """D-AM-42 (fix r2): stdout of the segment itself goes to a plain file word (`>`, `>>`, `1>`, `&>`, `>&f`, `>|`,
+    also /dev/null: no copy exists then). A redirect of another descriptor (`2> f`, `3> f`, `2>&1`, `>&2`) leaves
+    the stream on the tool output or a pipe."""
+    for i, (k, v) in enumerate(seg[:-1]):
+        if k == "op" and v in STDOUT_REDIRECTS and seg[i + 1][0] == "w":
+            if not (v == ">&" and seg[i + 1][1].text().isdigit()):
+                return True
+    return False
 
 
 def _segment_targets(seg, sep, cwds, cmd_flat):
@@ -1361,10 +1396,17 @@ def _segment_targets(seg, sep, cwds, cmd_flat):
             found += _program_targets(prog, words[pi + 1 :], c)
         if STREAM_DEST in found:
             # a tar stream on stdout is recorded only through a plain redirect of this segment, with no pipe after it
-            redirected = any(k == "op" and v in WRITE_REDIRECTS for k, v in seg)
+            redirected = _stdout_to_file(seg)
             found = [x for x in found if x != STREAM_DEST] + ([] if redirected and sep not in PIPES else [UNKNOWN_CWD])
-        out += found
         inexact, root = chain_is_inexact(steps, prog), chain_changes_root(steps, prog)
+        if root:
+            # D-AM-42 (fix r2): every destination of the wrapped program belongs to the changed root (`tee`, `dd of=`,
+            # `sort -o`, copies); a runner stops the chain, so each later word is tried as the program.
+            hit = any(
+                _program_targets(os.path.basename(words[i]), words[i + 1 :], pcwds[0]) for i in range(pi, len(words))
+            )
+            found = [UNKNOWN_CWD] if hit else []
+        out += found
         for idx in range(len(words)):
             if not _copy_like(words, idx) or (idx == pi and not root):
                 continue
