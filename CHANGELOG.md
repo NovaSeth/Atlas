@@ -4,6 +4,31 @@ All notable changes to Atlas are listed here, one section per release tag
 ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style). The release number is the `VERSION` file;
 `python3 atlas/atlas.py --version` prints it. The bracketed IDs name the work item behind each line.
 
+## [0.5.1] - 2026-12-10
+
+### Added
+
+- [T-AM-14] Taint gate copy tracking: `docker cp`, `podman cp` and `nerdctl cp` out of a container register the host destination as a copy of untrusted data. A destination the gate cannot resolve (an expanding word, `-`, an unknown wrapper option, `env -S`, a `chroot`, `nsenter` or `systemd-run` wrapper) denies the command with `copy-unresolved` while the session reads untrusted data (D-AM-40, D-AM-42).
+- [T-AM-16] Tests pin the README timing table to the unit files and `RUN_BUDGET`, and the sudoers lines quoted in `docs/security.md` to the sudoers examples (D-AM-40).
+
+### Changed
+
+- [T-AM-14] Nested directory wrappers (`env -C`, `sudo -D`, `--chdir`, chained) are resolved in execution order, both for source detection and for copy destinations (D-AM-40, D-AM-42).
+- [T-AM-15] The `bus-alert` notice stays at-least-once: after an escalation run killed between sending and saving its state, the same notice is mailed once more and never dropped. No behaviour change; the order (send, then save) is documented and pinned by tests (D-AM-41, B-AM-13).
+
+### Fixed
+
+- [T-AM-15] `install.sh` removes the staged `/etc/sudoers.d/.atlas.new` on every exit path, including TERM and INT; only the staged name is ever removed, never the live drop-in (B-AM-7; D-AM-40).
+- [T-AM-15] `atlas.py delivered` renames the report to a private name, checks the sha256 again and then deletes it, or puts it back without replacing a newer report. An older undelivered report next to a newer one is kept as `REPORT-TO-SEND.undelivered.<sha256>` and named on stderr and in `drift.log`; leftovers of an interrupted run are cleaned or reported by the next `delivered` (B-AM-12; D-AM-40).
+
+### Upgrade notes
+
+- Run from the new checkout of the tag (verify it first, see the README): re-run `sudo ./install.sh` with the same options as the existing installation (`--code`, `--state`, `--user`, and `--with-apache`, `--install-cron` or `--resident-user ...` only if you used them before). The sudoers drop-ins, the unit files and the timers are unchanged, and there is no new configuration.
+- The first `atlas.py check` after the upgrade shows the changed code tree. Review it with `atlas.py show`, then `bless` once.
+- New names in the state directory: the visible `REPORT-TO-SEND.undelivered.<sha256>` (an undelivered report that a newer one pushed aside: deliver it, then delete it by hand) and short-lived `.REPORT-TO-SEND.*` files that the next `atlas.py delivered` removes.
+- The Claude Code plugin is 0.5.1: restart the resident session (`sudo systemctl restart atlas-resident.service`) to load the new hooks.
+- With the taint gate enabled, a command that copies untrusted data to a destination the gate cannot resolve is now denied with `copy-unresolved`: run it again with a literal path.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
