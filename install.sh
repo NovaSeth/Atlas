@@ -358,7 +358,10 @@ if [ "$DRY" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
 fi
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/atlas-install.XXXXXX") || exit 1
-trap 'rm -rf "$TMP"' EXIT
+# D-AM-40 (B-AM-7): STAGED_OWN=1 while this run's staged sudoers drop-in exists and is not renamed yet; every exit
+# path (a signal reaches fail, which exits) removes it. Only the staged name is ever removed, never the live drop-in.
+STAGED='' STAGED_OWN=0
+trap 'rm -rf "$TMP"; [ "$STAGED_OWN" -eq 0 ] || rm -f "$STAGED"' EXIT
 # D-AM-25: a signal names the step it interrupted (SIGKILL prints nothing; the next run cleans its leftovers)
 trap 'fail "${CUR_STEP:-between-steps}" 130 "interrupted by a signal"' INT TERM
 # D-AM-25: a configuration that is broken before Atlas touches it stops the install with nothing changed
@@ -685,6 +688,7 @@ else
     # the target never holds unvalidated bytes: stage as .atlas.new (sudo skips names with a dot), validate that
     # copy (catches a partial write), then rename (atomic, same directory). A failure removes our staged file.
     STAGED="$SUDOERS_DIR/.atlas.new"
+    [ "$DRY" -eq 1 ] || STAGED_OWN=1
     act sudoers install -m 0440 -o root -g root "$TMP/sudoers-atlas" "$STAGED" || {
         rc=$?; rm -f "$STAGED"; fail sudoers "$rc" "cannot stage the sudoers drop-in; $SUDOERS_DIR/atlas is unchanged"; }
     check visudo -cf "$STAGED" || {
@@ -692,6 +696,7 @@ else
         fail sudoers-validate "$rc" "the staged sudoers drop-in does not parse; it was removed and $SUDOERS_DIR/atlas is unchanged"; }
     act sudoers mv -f "$STAGED" "$SUDOERS_DIR/atlas" || {
         rc=$?; rm -f "$STAGED"; fail sudoers "$rc" "cannot move the validated drop-in into place; $SUDOERS_DIR/atlas is unchanged"; }
+    STAGED_OWN=0   # renamed: the staged name no longer exists
 fi
 
 crontab_read() {   # D-AM-25: $TMP/crontab.old = the current crontab; 0 also when there is none yet, else the failing rc
