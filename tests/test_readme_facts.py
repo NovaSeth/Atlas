@@ -104,15 +104,14 @@ class VersionAgreement(unittest.TestCase):
         text = (ROOT / "CHANGELOG.md").read_text()
         self.assertIn("## [%s] - " % self.version(), text)
         section = text.split("## [%s]" % self.version(), 1)[1].split("\n## [", 1)[0]
-        # D-AM-3: the release section names the tasks of its own batch (0.5.0: T-AM-8..12);
-        # T-AM-1..6 belong to the 0.4.0 section, which stays in the file
-        for n in range(8, 13):
+        # D-AM-3: the release section names the tasks of its own batch (0.5.1: T-AM-14..16, D-AM-40);
+        # T-AM-8..13 belong to the 0.5.0 section, which stays in the file
+        for n in range(14, 17):
             self.assertIn("[T-AM-%d]" % n, section)
         for part in (
             "### Added",
             "### Changed",
             "### Fixed",
-            "### Security",
             "### Upgrade notes",
         ):
             self.assertIn(part, section)
@@ -124,7 +123,7 @@ class VersionAgreement(unittest.TestCase):
         section = text.split("## [%s]" % self.version(), 1)[1].split("\n## [", 1)[0]
         self.assertIn("### Upgrade notes", section)
         notes = section.split("### Upgrade notes", 1)[1]
-        for word in ("install.sh", "TimeoutStartSec=300", "SENTINEL_BUS_ALERT_MAX_AGE", "atlas.py delivered", "bless"):
+        for word in ("install.sh", "atlas.py check", "bless", "restart", "copy-unresolved"):
             self.assertIn(word, notes, word)
 
     def test_no_stale_release_number_in_the_docs(self):
