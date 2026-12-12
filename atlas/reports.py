@@ -22,6 +22,8 @@ from datetime import UTC, datetime
 REPORT = "REPORT-TO-SEND"
 ARCHIVE_PREFIX = REPORT + ".undelivered."
 ARCHIVE_RE = re.compile(r"REPORT-TO-SEND\.undelivered\.([0-9a-f]{64})(?:\.[1-4])?")  # the archive names, exactly
+ASIDE_RE = re.compile(r"\.REPORT-TO-SEND\.aside\.(\d+)\.[0-9a-f]+")  # a publish run's set-aside slot file
+STAGE_RE = re.compile(r"\.REPORT-TO-SEND\.new\.[A-Za-z0-9]{6,}")  # the patrol's staging file (mktemp)
 ARCHIVE_TRIES = 5  # the archive name, then .1 .. .4
 DEFAULT_KEEP = 20
 KEEP_ENV = "SENTINEL_UNDELIVERED_KEEP"
@@ -62,6 +64,19 @@ def copy_archive(path, dest):
     except OSError:
         _quiet_unlink(dest)
         raise
+
+
+def pid_is_dead(pid):
+    """True when no process has this pid; pids 0 and 1 never are a run, and a pid we may not signal is alive."""
+    if pid <= 1:
+        return True
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError, ValueError):
+        return True
+    except OSError:
+        return False
+    return False
 
 
 def _quiet_unlink(path):
@@ -131,12 +146,14 @@ def list_archives(base):
     return sorted(found)
 
 
-def prune(base, log):
+def prune(base, log, protect=()):
     """D-AM-48: keep the newest `keep_limit()` archives; each one removed is named in drift.log (its name carries
-    the sha256) before the unlink, and one that cannot be removed is named too."""
+    the sha256) before the unlink, and one that cannot be removed is named too. An archive named in `protect` (the
+    one this call just made: a hard link keeps the old mtime of its content) is never removed here."""
     limit = keep_limit()
     found = list_archives(base)
-    for _, name in found[: max(0, len(found) - limit)]:
+    surplus = max(0, len(found) - limit)
+    for _, name in [f for f in found if f[1] not in protect][:surplus]:
         log("undelivered report archive pruned (limit %d): %s" % (limit, name))
         try:
             os.unlink(os.path.join(base, name))
@@ -144,6 +161,101 @@ def prune(base, log):
             pass
         except OSError as e:
             log("undelivered report archive not removed (limit %d): %s: %s" % (limit, name, e.strerror or e))
+
+
+def _same_inode(a, b):
+    try:
+        x, y = os.stat(a, follow_symlinks=False), os.stat(b, follow_symlinks=False)
+    except OSError:
+        return False
+    return (x.st_dev, x.st_ino) == (y.st_dev, y.st_ino)
+
+
+def _recover_one(base, name, log):
+    """Archive then remove one leftover file; None when it is gone or stays (named in `log`), else the archive name."""
+    path = os.path.join(base, name)
+    try:
+        kept = archive_file(base, path)
+    except OSError as e:
+        log("report leftover could not be kept and stays in place: %s: %s" % (name, e.strerror or e))
+        return None
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log("report leftover kept as %s but not removed: %s: %s" % (os.path.basename(kept), name, e.strerror or e))
+    else:
+        log("report leftover kept before it is removed: %s -> %s" % (name, os.path.basename(kept)))
+    return os.path.basename(kept)
+
+
+def recover_asides(base, log):
+    """C-F2: `.REPORT-TO-SEND.aside.<pid>.<rand>` of a dead publish run may hold a report that arrived between its
+    rename and its archive step: archive the content, then unlink; one that cannot be archived stays and is named.
+    Returns the names of the archives made."""
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    made = []
+    for name in names:
+        m = ASIDE_RE.fullmatch(name)
+        if m and pid_is_dead(int(m.group(1))):
+            kept = _recover_one(base, name, log)
+            if kept:
+                made.append(kept)
+    return made
+
+
+def recover_stages(base, log, skip=""):
+    """C-F1: a staging file `.REPORT-TO-SEND.new.<rand>` of an earlier run (never `skip`, the one being published).
+    The same inode as REPORT-TO-SEND is only unlinked; any other is archived, then unlinked. Returns archive names."""
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return []
+    made = []
+    for name in names:
+        if name == skip or not STAGE_RE.fullmatch(name):
+            continue
+        path = os.path.join(base, name)
+        if _same_inode(path, os.path.join(base, REPORT)):
+            _quiet_unlink(path)
+            continue
+        kept = _recover_one(base, name, log)
+        if kept:
+            made.append(kept)
+    return made
+
+
+def _copy_into_slot(tmp, report, raw):
+    """No hard links here: create the slot file exclusively (never a clobbering rename), with the temp file's mode."""
+    mode = stat.S_IMODE(os.stat(tmp, follow_symlinks=False).st_mode)
+    fd = os.open(report, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+    except OSError:
+        _quiet_unlink(report)
+        raise
+
+
+def place(tmp, report, raw):
+    """Put the temp file into the EMPTY slot without clobbering: a hard link, else an exclusive copy. False when the
+    slot is taken; OSError when it cannot be done at all."""
+    try:
+        os.link(tmp, report, follow_symlinks=False)
+    except FileExistsError:
+        return False
+    except OSError:
+        try:
+            _copy_into_slot(tmp, report, raw)  # S-F1: a file system without hard links
+        except FileExistsError:
+            return False
+    return True
 
 
 def publish(base, tmpname, log):
@@ -161,18 +273,17 @@ def publish(base, tmpname, log):
     except OSError as e:
         log("report not published: %s is not readable: %s" % (tmpname, e.strerror or e))
         return 1
-    made = False
+    kept_names = recover_stages(base, log, skip=tmpname) + recover_asides(base, log)  # C-F1, C-F2
+    made = bool(kept_names)
     rc = 1
     try:
         for _ in range(ARCHIVE_TRIES):
             try:
-                os.link(tmp, report, follow_symlinks=False)  # an empty slot: no clobbering rename
-            except FileExistsError:
-                pass
+                placed = place(tmp, report, new)  # an empty slot: no clobbering rename
             except OSError as e:
                 log("report not published: %s: %s" % (REPORT, e.strerror or e))
                 return 1
-            else:
+            if placed:
                 _quiet_unlink(tmp)
                 rc = 0
                 break
@@ -191,6 +302,7 @@ def publish(base, tmpname, log):
                     )
                     return 1
                 made = True
+                kept_names.append(os.path.basename(kept))
                 _quiet_unlink(tmp)
                 log(
                     "report not published, %s is not a regular file; the new report was kept as %s"
@@ -207,6 +319,7 @@ def publish(base, tmpname, log):
                     )
                     return 1
                 made = True
+                kept_names.append(os.path.basename(kept))
                 log("undelivered report kept before a new one replaces it: %s" % os.path.basename(kept))
             aside = _private(base, "aside")
             try:
@@ -221,6 +334,7 @@ def publish(base, tmpname, log):
                 ):
                     kept = archive_file(base, aside)  # not the inode kept above: a report that arrived in between
                     made = True
+                    kept_names.append(os.path.basename(kept))
                     log("undelivered report kept before a new one replaces it: %s" % os.path.basename(kept))
             except OSError as e:
                 # cannot keep what was taken: put it back (never over a newer file) and leave the new text in the temp file
@@ -244,7 +358,7 @@ def publish(base, tmpname, log):
         return rc
     finally:
         if made:
-            prune(base, log)
+            prune(base, log, protect=kept_names)
 
 
 def _drift_logger(base):
