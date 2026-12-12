@@ -1334,6 +1334,28 @@ def _abs(path, cwd):
     return os.path.normpath(os.path.join(base, p))
 
 
+def _dest_abs(path, cwd):
+    """D-AM-47: the absolute path of a write destination, or UNKNOWN_CWD when the word is not a plain name: an
+    expansion, a glob, a brace or a quote left in it names files the classifier cannot state with certainty."""
+    if CD_UNRESOLVED.search(path):
+        return UNKNOWN_CWD
+    return _abs(path, cwd)
+
+
+WRITE_FD_REDIRECT = tg_core.Lazy(r"^(\d*(>>?|<>|>\|)|&>>?)$")
+
+
+FD_TARGET = tg_core.Lazy(r"^(\d+-?|-)$")
+
+
+def _opens_for_write(op, target):
+    """D-AM-47: the redirect operator `op` opens the file word `target` for writing: `>`, `>>`, `>|`, `&>`, `&>>`
+    and `<>` with or without a descriptor number; `>&word` when the word is a file name (not `1`, `1-` or `-`)."""
+    if op in WRITE_REDIRECTS or WRITE_FD_REDIRECT.match(op):
+        return True
+    return op.endswith(">&") and not FD_TARGET.match(target)
+
+
 def write_targets(cmd, cwd):
     """Where a command that read untrusted data writes: redirections, tee, cp/mv-like
     destinations, dd of=, sort -o. Best effort; unknown writers (scripts) are not covered."""
@@ -1499,8 +1521,8 @@ def _write_segment(seg, cwd):
                 t = seg[i + 1][1].text()
                 if seg[i + 1][1].heredoc:
                     bodies.append(seg[i + 1][1].heredoc)
-                if (v in WRITE_REDIRECTS or (v in (">&", "&>") and not t.isdigit())) and t != "/dev/null":
-                    out.append(_abs(t, cwd))
+                if _opens_for_write(v, t) and t != "/dev/null":
+                    out.append(_dest_abs(t, cwd))
                 i += 2
                 continue
             i += 1
@@ -1516,21 +1538,21 @@ def _program_targets(prog, args, cwd):
     out = []
     pos = positionals(args)
     if prog == "tee":
-        out += [_abs(a, cwd) for a in pos if a != "-"]
+        out += [_dest_abs(a, cwd) for a in pos if a != "-"]
     elif prog in COPY_PROGRAMS:
         out += _copy_targets(args, pos, cwd)
     elif prog in CONTAINER_CP_PROGRAMS and _copies_out_of_container(args):
         out += _container_cp_targets(args, cwd)
     elif prog == "dd":
-        out += [_abs(a[3:], cwd) for a in args if a.startswith("of=")]
+        out += [_dest_abs(a[3:], cwd) for a in args if a.startswith("of=")]
     elif prog == "sort":
         for j, a in enumerate(args):
             if a == "-o" and j + 1 < len(args):
-                out.append(_abs(args[j + 1], cwd))
+                out.append(_dest_abs(args[j + 1], cwd))
             elif a.startswith("--output="):
-                out.append(_abs(a.split("=", 1)[1], cwd))
+                out.append(_dest_abs(a.split("=", 1)[1], cwd))
             elif a.startswith("-o") and len(a) > 2 and not a.startswith("--"):
-                out.append(_abs(a[2:], cwd))
+                out.append(_dest_abs(a[2:], cwd))
     return out
 
 
@@ -1548,7 +1570,9 @@ def _copy_targets(args, pos, cwd):
         tdir, srcs = pos[-1], pos[:-1]
     else:
         return []
-    dest = _abs(tdir, cwd)
+    dest = _dest_abs(tdir, cwd)
+    if dest == UNKNOWN_CWD:
+        return [UNKNOWN_CWD]
     if (
         tdir.endswith("/")
         or os.path.isdir(dest)
