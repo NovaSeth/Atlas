@@ -1392,6 +1392,7 @@ WRITE_REDIRECTS = frozenset({">", ">>", "1>", "2>", "1>>", "2>>", "&>", "&>>", "
 
 
 COPY_PROGRAMS = frozenset({"cp", "mv", "install", "rsync", "scp"})
+ATTACHED_TARGET_PROGRAMS = frozenset({"cp", "mv", "install"})  # D-AM-47: only these read -tDIR
 
 
 def _abs(path, cwd):
@@ -1751,7 +1752,7 @@ def _program_targets(prog, args, cwd):
     if prog == "tee":
         out += [_dest_abs(a, cwd) for a in pos if a != "-"]
     elif prog in COPY_PROGRAMS:
-        out += _copy_targets(args, pos, cwd)
+        out += _copy_targets(args, pos, cwd, prog)
     elif prog in CONTAINER_CP_PROGRAMS and _copies_out_of_container(args):
         out += _container_cp_targets(args, cwd)
     elif prog == "dd":
@@ -1775,18 +1776,15 @@ def _program_targets(prog, args, cwd):
     return out
 
 
-def _attached_target(a):
-    """D-AM-47 (fix r2): the value of `-tDIR`, or of `-vtDIR` (a short cluster: `t` takes the rest of the word), or None.
-    `S` takes a value too, so a `t` after it is part of the suffix."""
-    if not a.startswith("-") or a.startswith("--"):
-        return None
-    for k, ch in enumerate(a[1:], 1):
-        if ch in "tS":
-            return a[k + 1 :] if ch == "t" and a[k + 1 :] else None
+def _attached_target(a, prog):
+    """D-AM-47 (fix r2, correction): the value of `-tDIR` of cp, mv or install, or None. Only a word that starts with
+    `-t` counts: rsync, scp and install give `t` or `o` other meanings, so every other form keeps the base reading."""
+    if prog in ATTACHED_TARGET_PROGRAMS and a.startswith("-t") and len(a) > 2:
+        return a[2:]
     return None
 
 
-def _copy_targets(args, pos, cwd):
+def _copy_targets(args, pos, cwd, prog=None):
     out = []
     tdir = None
     attached = None
@@ -1795,8 +1793,8 @@ def _copy_targets(args, pos, cwd):
             tdir = args[j + 1]
         elif a.startswith("--target-directory="):
             tdir = a.split("=", 1)[1]
-        elif _attached_target(a) is not None:
-            tdir = attached = _attached_target(a)
+        elif _attached_target(a, prog) is not None:
+            tdir = attached = _attached_target(a, prog)
     if tdir is not None:
         srcs = pos if attached is not None else [a for a in pos if a != tdir]
     elif len(pos) >= 2:
