@@ -20,3 +20,4 @@ tests/test_readme_facts.py::VersionAgreement.test_changelog_has_the_release_sect
 tests/test_readme_facts.py::VersionAgreement.test_release_section_has_upgrade_notes_with_the_deploy_steps  # D-AM-40
 tests/test_agent_package.py::PluginManifestTests.test_plugin_json_is_valid_with_required_fields  # D-AM-40
 tests/test_docs_security.py::DocsSweepA27.test_release_example_verifies_and_repo_is_public  # D-AM-40
+atlas/tests/test_iteration1.py::link_libs  # D-AM-47

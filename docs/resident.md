@@ -70,6 +70,8 @@ Without `--once` it prints a line only when something **changes**:
 - `HH:MM ALERT|CRITICAL <sensor>: <what> [<fingerprint>]` - a bus event of severity `alert` or higher (each
   fingerprint at most once an hour);
 - `REPORT waiting to be sent (REPORT-TO-SEND)` - a bridge produced a report for the human;
+- `UNDELIVERED REPORT archive: REPORT-TO-SEND.undelivered.<sha256> (<n> waiting)` - an older report nobody delivered was kept
+  when a newer one replaced it; it is printed again only when the set of archives changes (or after `--reset`);
 - `ESCALATION REPORTS: <line>` - the escalation path reported a problem (the line is cleaned: printable text, bounded);
 - `clear — previous event has subsided`.
 
@@ -311,6 +313,7 @@ The full procedure is in `AGENTS.md` (and in the plugin's skill). In short:
    left unacknowledged, so escalation still reaches the human.
 5. Report: verdict, evidence, what it did, what it did not do. Deliver `REPORT-TO-SEND`, then run `atlas.py delivered <sha256>` as the atlas user with the `sha256sum` of the report you delivered
    (it renames the file aside, re-checks the sha256 and deletes it only while it still has that sha256, otherwise it puts it back and keeps any newer report; it appends a line to `drift.log` and emits an `atlas.report-delivered` event).
+   An archive `REPORT-TO-SEND.undelivered.<sha256>` is an older report that was replaced before anyone delivered it: read it in the state directory, deliver it, then run the same command with the sha256 (the 64 hex digits in its file name). The command re-checks the content of every archive and removes only those whose content has that sha256, with the same trail; it needs no extra sudoers line.
 
 `atlas.py ack` records the SHA-256 of the current ALERT content in `ALERT.acked` and tells the human who acknowledged it
 (the same trail as `bless`). Creating the file by hand is not recorded: escalation sends an "ack-unrecorded" notice for it.

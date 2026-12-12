@@ -17,12 +17,14 @@ Contract:
 What the patrol does with non-empty output:
 
 - appends it to `drift.log` under `=== <time> NEW REPORT (<name>) ===`;
-- writes `REPORT-TO-SEND` (atomically) with a header per bridge,
+- writes `REPORT-TO-SEND` (atomically) with a header per bridge; a report nobody delivered yet is first kept as
+  `REPORT-TO-SEND.undelivered.<sha256>`, never replaced unseen,
   `NEW REPORT (<name>) - to be sent to the human:`, followed by the output;
 - the session sensor announces `REPORT waiting to be sent`, and the resident delivers it and then
   runs `sudo -u <atlas user> env SENTINEL_ATLAS=<state> /usr/bin/python3 <code>/atlas/atlas.py delivered <sha256>` (the sha256 from
   `sha256sum REPORT-TO-SEND`, taken before delivering), which deletes `REPORT-TO-SEND` only while it still has that
-  sha256 and leaves a trail.
+  sha256 and leaves a trail. The same command, given the 64 hex digits in the name of a kept
+  `REPORT-TO-SEND.undelivered.<sha256>`, clears that archive once it was delivered.
 
 `<name>` is the file name without its extension (`daily-report.sh` -> `daily-report`).
 
