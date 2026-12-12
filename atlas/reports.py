@@ -17,13 +17,15 @@ import os
 import re
 import stat
 import sys
+import time
 from datetime import UTC, datetime
 
 REPORT = "REPORT-TO-SEND"
 ARCHIVE_PREFIX = REPORT + ".undelivered."
 ARCHIVE_RE = re.compile(r"REPORT-TO-SEND\.undelivered\.([0-9a-f]{64})(?:\.[1-4])?")  # the archive names, exactly
 ASIDE_RE = re.compile(r"\.REPORT-TO-SEND\.aside\.(\d+)\.[0-9a-f]+")  # a publish run's set-aside slot file
-STAGE_RE = re.compile(r"\.REPORT-TO-SEND\.new\.[A-Za-z0-9]{6,}")  # the patrol's staging file (mktemp)
+STAGE_RE = re.compile(r"\.REPORT-TO-SEND\.new\.(?:([0-9]+)\.)?[A-Za-z0-9]{6,}")  # the patrol's stage: owner pid, mktemp
+STAGE_OLD_SECONDS = 3600  # a stage without a pid in its name is dead-owned only when older than this
 ARCHIVE_TRIES = 5  # the archive name, then .1 .. .4
 DEFAULT_KEEP = 20
 KEEP_ENV = "SENTINEL_UNDELIVERED_KEEP"
@@ -107,7 +109,12 @@ def archive_file(base, path, log=None):
         for i in range(ARCHIVE_TRIES):
             cand = os.path.join(base, "%s%s%s" % (ARCHIVE_PREFIX, tag, ".%d" % i if i else ""))
             try:
-                os.link(priv, cand, follow_symlinks=False)
+                try:
+                    os.link(priv, cand, follow_symlinks=False)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    copy_archive(priv, cand)  # R3-F7: no hard links here; O_EXCL keeps it no-clobber
             except FileExistsError:
                 if same_bytes(cand, raw):
                     return cand  # the same report is already kept under this name
@@ -147,13 +154,17 @@ def list_archives(base):
 
 
 def prune(base, log, protect=()):
-    """D-AM-48: keep the newest `keep_limit()` archives; each one removed is named in drift.log (its name carries
-    the sha256) before the unlink, and one that cannot be removed is named too. An archive named in `protect` (the
-    one this call just made: a hard link keeps the old mtime of its content) is never removed here."""
+    """D-AM-48: keep at most `keep_limit()` archives, always. Removed first: unprotected archives, oldest first;
+    then, if the count is still above the limit, the archives named in `protect` (made by this call), earliest made
+    first, except the last one named (the archive of the report this very publish replaced). Each removal is named
+    in drift.log before the unlink, and one that cannot be removed is named too."""
     limit = keep_limit()
     found = list_archives(base)
-    surplus = max(0, len(found) - limit)
-    for _, name in [f for f in found if f[1] not in protect][:surplus]:
+    present = {name for _, name in found}
+    kept_last = list(protect)[-1:]  # the newest protected archive is never removed in this call
+    prot = [n for n in dict.fromkeys(protect) if n in present and n not in kept_last]
+    order = [name for _, name in found if name not in protect] + prot
+    for name in order[: max(0, len(found) - limit)]:
         log("undelivered report archive pruned (limit %d): %s" % (limit, name))
         try:
             os.unlink(os.path.join(base, name))
@@ -208,20 +219,42 @@ def recover_asides(base, log):
     return made
 
 
+def _stage_is_dead(path, pid):
+    """R3-F4: a stage whose owner pid is dead; one without a pid in its name only when it is over an hour old."""
+    if pid is not None:
+        return pid_is_dead(int(pid))
+    try:
+        return time.time() - os.lstat(path).st_mtime > STAGE_OLD_SECONDS
+    except OSError:
+        return False
+
+
 def recover_stages(base, log, skip=""):
-    """C-F1: a staging file `.REPORT-TO-SEND.new.<rand>` of an earlier run (never `skip`, the one being published).
-    The same inode as REPORT-TO-SEND is only unlinked; any other is archived, then unlinked. Returns archive names."""
+    """C-F1: a staging file `.REPORT-TO-SEND.new.<pid>.<rand>` of a dead run (never `skip`, the one being published,
+    and never a live run's: R3-F4). The same inode as REPORT-TO-SEND, or an empty file, is only unlinked (an empty
+    one is named in `log`); any other is archived, then unlinked. Returns archive names."""
     try:
         names = sorted(os.listdir(base))
     except OSError:
         return []
     made = []
     for name in names:
-        if name == skip or not STAGE_RE.fullmatch(name):
+        m = STAGE_RE.fullmatch(name)
+        if name == skip or not m:
             continue
         path = os.path.join(base, name)
+        if not _stage_is_dead(path, m.group(1)):
+            continue
         if _same_inode(path, os.path.join(base, REPORT)):
             _quiet_unlink(path)
+            continue
+        try:
+            empty = os.lstat(path).st_size == 0 and stat.S_ISREG(os.lstat(path).st_mode)
+        except OSError:
+            empty = False
+        if empty:  # R4-F2: nothing to keep
+            _quiet_unlink(path)
+            log("empty report stage removed without an archive: %s" % name)
             continue
         kept = _recover_one(base, name, log)
         if kept:

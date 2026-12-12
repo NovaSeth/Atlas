@@ -68,11 +68,11 @@ if [ -n "$REPORTS" ]; then
     # staging file, then reports.py publish: the session sensor polls REPORT-TO-SEND and must never see it half written,
     # and a report nobody delivered yet is never replaced unseen (D-AM-47): it is first kept as
     # REPORT-TO-SEND.undelivered.<sha256> (at most SENTINEL_UNDELIVERED_KEEP of them, D-AM-48). The staging file is
-    # a fresh, exclusively created .REPORT-TO-SEND.new.XXXXXX per run (never a fixed name that could share an inode
+    # a fresh, exclusively created .REPORT-TO-SEND.new.<pid>.XXXXXX per run (the pid of this run: reports.py recovers a stage only when that pid is dead) (never a fixed name that could share an inode
     # with the waiting report); mktemp makes it 0600, the report is 0640 as before (the resident reads it by group).
     # When the helper cannot publish, the old report stays and the new text stays in the staging file (it is archived
     # by the next run) and in drift.log above.
-    if STAGE=$(mktemp .REPORT-TO-SEND.new.XXXXXX 2>/dev/null) && chmod 0640 "$STAGE" &&
+    if STAGE=$(mktemp .REPORT-TO-SEND.new.$$.XXXXXX 2>/dev/null) && chmod 0640 "$STAGE" &&
         { echo "$STAMP"; echo "$REPORTS"; } > "$STAGE"; then
         python3 "$CODE/reports.py" publish "$STATE" "$STAGE" \
             || echo "$STAMP report not published, the new text is in $STAGE (see the NEW REPORT blocks above)" >> drift.log
