@@ -955,7 +955,7 @@ def test_s4_f3_shift_is_not_a_here_document(hook_mod, cmd):
         ("cat <<'EOF'\n`a`\nEOF\ncat <<'X'\n`b`", ["b"]),
         ("cat <<'EOF'\n`pwd`\nEOF", []),
         ("cat <<EOF\n`pwd`\nEOF", ["pwd"]),
-        ("cat <<\"2\"; echo $((1<<2)) `pwd`\n`b`\n2", ["pwd"]),
+        ('cat <<"2"; echo $((1<<2)) `pwd`\n`b`\n2', ["pwd"]),
     ],
 )
 def test_s4_f3_missing_delimiter_scans_the_rest(cmd, bodies):
@@ -1093,3 +1093,8 @@ def test_c3_f9_here_document_for_a_shell_is_judged_fully(hook_mod, cmd, expected
 )
 def test_c3_f9_here_document_for_a_shell_with_an_expansion_is_unresolved(hook_mod, cmd):
     unresolved_(hook_mod, cmd)
+
+
+def test_c3_f9_substitution_in_a_here_document_body_is_judged_fully(hook_mod):
+    recorded(hook_mod, "cat <<EOF\n$(tar -cf out /var/log/syslog)\nEOF", PROJECT + "/out")
+    unresolved_(hook_mod, "cat <<EOF\n`tar -cf $archive input`\nEOF")

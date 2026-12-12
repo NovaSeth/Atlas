@@ -1,5 +1,6 @@
 """Untrusted-source classification, write destinations and the tainted read-only policy."""
 
+import contextlib
 import os
 import re
 import shlex
@@ -1410,8 +1411,26 @@ def _expands(path):
     return bool(CD_UNRESOLVED.search(path))
 
 
+# D-AM-47 (fix r2): a here-document that only a printer or reader consumes is data. While its body is judged, the
+# recognizers of this task (tar, ln, zip, find, an expanding program or destination, shell keywords) are off: the
+# body gets the result it got before them. A body that reaches a shell or an interpreter is judged fully.
+_DATA_BODY = [False]
+
+
+@contextlib.contextmanager
+def _data_body(active):
+    saved = _DATA_BODY[0]
+    _DATA_BODY[0] = saved or active
+    try:
+        yield
+    finally:
+        _DATA_BODY[0] = saved
+
+
 def _dest_abs(path, cwd):
     """D-AM-47: the absolute path of a write destination, or UNKNOWN_CWD when the word expands (`_expands`)."""
+    if _DATA_BODY[0]:
+        return _abs(path, cwd)
     if _expands(path):
         return UNKNOWN_CWD
     if isinstance(path, tg_lexer.Text) and path.lit_tilde:
@@ -1503,6 +1522,9 @@ def _keyword_prefix(words):
     n = 0
     while n < len(words) and words[n] in SHELL_KEYWORDS:
         n += 1
+        if words[n - 1] == "time":
+            while n < len(words) and words[n] in ("-p", "--"):
+                n += 1  # `time -p cp a b`, `time -- cp a b`
     return n
 
 
@@ -1538,7 +1560,7 @@ def _segment_targets(seg, sep, cwds, cmd_flat, depth=0):
     be in; the arguments of the program are resolved in the directories of its wrapper chain (D-AM-42)."""
     out = []
     words, bodies, _ = _write_segment(seg, cwds[0])
-    lead = _keyword_prefix(words)  # D-AM-47: `if x; then cp a b; fi` runs cp
+    lead = 0 if _DATA_BODY[0] else _keyword_prefix(words)  # D-AM-47: `if x; then cp a b; fi` runs cp
     words = words[lead:]
     steps = []
     pi, prog = effective_program(words, steps)
@@ -1559,7 +1581,8 @@ def _segment_targets(seg, sep, cwds, cmd_flat, depth=0):
         and not _is_data_segment(seg, sep, prog, cmd_flat, bool(_seg_write_dests(seg, prog, words, pi, cwds[0])))
     ):
         for body in bodies:  # executed or interpreted text: its redirections write too
-            found, unresolved = _targets_ex(body, pcwds, depth + 1)
+            with _data_body(prog in _non_exec_programs() and sep not in PIPES and not _code_runs_in(body)):
+                found, unresolved = _targets_ex(body, pcwds, depth + 1)
             written = found + ([UNKNOWN_CWD] if unresolved else [])
             out += [UNKNOWN_CWD] if ns and written else written
     return out, words, pi, prog
@@ -1582,7 +1605,7 @@ def _expanded_program_may_write(words, wobjs, pi, cwd):
     """D-AM-47: the program word is an expansion (`$X`, `${X}`, backticks): it may be any program. When a later word
     of the segment is a copy or another writer the classifier knows, or two or more operands follow (a copy has a
     source and a destination), the destination cannot be stated."""
-    if len(wobjs) != len(words) or not wobjs[pi].expands:
+    if _DATA_BODY[0] or len(wobjs) != len(words) or not wobjs[pi].expands:
         return False
     if words[pi].startswith("`") and words[-1].endswith("`"):
         return False  # the whole command is one substitution (a here-document line): its body is judged on its own
@@ -1593,6 +1616,38 @@ def _expanded_program_may_write(words, wobjs, pi, cwd):
         _copy_like(later, i) or _program_targets(os.path.basename(later[i]), later[i + 1 :], cwd)
         for i in range(pi + 1, len(later))
     )
+
+
+def _collapse_substitutions(seg):
+    """D-AM-47 (fix r2): the segment with every `$( ... )` (a word that ends in `$`, then a parenthesis, up to the
+    matching one) as one expanding word, or None when it holds none: the paren cut would hand the operands of a
+    program word like `$(echo cp)` to a program of their own."""
+    out, i, hit = [], 0, False
+    while i < len(seg):
+        kind, v = seg[i]
+        if kind == "w" and v.expands and v.text().endswith("$") and seg[i + 1 : i + 2] == [("op", "(")]:
+            depth, j = 0, i + 1
+            while j < len(seg) and (depth := depth + (seg[j] == ("op", "(")) - (seg[j] == ("op", ")"))) > 0:
+                j += 1
+            word = tg_lexer.Word()
+            word.add("$(..)", False)
+            out.append(("w", word))
+            i, hit = j + 1, True
+        else:
+            out.append(seg[i])
+            i += 1
+    return out if hit else None
+
+
+def _substituted_program_may_write(seg, cwd):
+    """D-AM-47 (fix r2): case f for a program word that holds `$(`: judged on the whole segment, before the cut."""
+    flat = _collapse_substitutions(seg)
+    if flat is None:
+        return False
+    words, _, _ = _write_segment(flat, cwd)
+    lead = _keyword_prefix(words)
+    pi, _ = effective_program(words[lead:])
+    return pi is not None and _expanded_program_may_write(words[lead:], _segment_word_objects(flat)[lead:], pi, cwd)
 
 
 def _paren_pieces(seg, sep):
@@ -1650,6 +1705,7 @@ def _targets_ex(cmd, cwd, depth):
         or _dests_blocked(toks, cwds[0])
     )
     for seg, sep in tg_lexer.segments_with_sep(toks):
+        out += [UNKNOWN_CWD] if _substituted_program_may_write(seg, cwds[0]) else []
         for part, psep in _paren_pieces(seg, sep):
             found, words, pi, prog = _segment_targets(part, psep, cwds, cmd_flat, depth)
             out += found
@@ -1689,6 +1745,8 @@ def _write_segment(seg, cwd):
 
 def _program_targets(prog, args, cwd):
     out = []
+    if _DATA_BODY[0] and prog in NEW_WRITER_PROGRAMS:
+        return out
     pos = positionals(args)
     if prog == "tee":
         out += [_dest_abs(a, cwd) for a in pos if a != "-"]
@@ -1717,16 +1775,30 @@ def _program_targets(prog, args, cwd):
     return out
 
 
+def _attached_target(a):
+    """D-AM-47 (fix r2): the value of `-tDIR`, or of `-vtDIR` (a short cluster: `t` takes the rest of the word), or None.
+    `S` takes a value too, so a `t` after it is part of the suffix."""
+    if not a.startswith("-") or a.startswith("--"):
+        return None
+    for k, ch in enumerate(a[1:], 1):
+        if ch in "tS":
+            return a[k + 1 :] if ch == "t" and a[k + 1 :] else None
+    return None
+
+
 def _copy_targets(args, pos, cwd):
     out = []
     tdir = None
+    attached = None
     for j, a in enumerate(args):
         if a in ("-t", "--target-directory") and j + 1 < len(args):
             tdir = args[j + 1]
         elif a.startswith("--target-directory="):
             tdir = a.split("=", 1)[1]
+        elif _attached_target(a) is not None:
+            tdir = attached = _attached_target(a)
     if tdir is not None:
-        srcs = [a for a in pos if a != tdir]
+        srcs = pos if attached is not None else [a for a in pos if a != tdir]
     elif len(pos) >= 2:
         tdir, srcs = pos[-1], pos[:-1]
     else:
@@ -1739,6 +1811,7 @@ def _copy_targets(args, pos, cwd):
         or os.path.isdir(dest)
         or len(srcs) > 1
         or "-t" in args
+        or attached is not None
         or any(a.startswith("--target-directory") for a in args)
     ):
         out += [os.path.join(dest, os.path.basename(x.rstrip("/"))) for x in srcs]
@@ -1797,6 +1870,9 @@ TAR_VALUE_LETTERS = frozenset("fbCLTXIKNVgFH")
 
 
 TAR_PROGRAMS = frozenset({"tar", "gtar", "bsdtar"})
+
+
+NEW_WRITER_PROGRAMS = TAR_PROGRAMS | {"ln", "link", "zip", "find"}
 
 
 TAR_LONG_MODES = {
