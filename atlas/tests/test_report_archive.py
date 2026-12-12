@@ -416,5 +416,186 @@ class TestTrails(td.Case):
         self.assertIn("was left in place", err)
 
 
+class TestFixRound1Publish(PatrolCase):
+    """T-AM-18 fix r1: C-F1 staging, C-F2 aside recovery, S-F1 link fallback, S-F2 prune protection."""
+
+    def stages(self):
+        return sorted(p.name for p in self.state.glob(".REPORT-TO-SEND.new.*"))
+
+    def test_a_stage_sharing_the_waiting_report_inode_is_never_truncated(self):  # C-F1
+        self.report.write_text(OLD)
+        os.link(self.report, self.state / "REPORT-TO-SEND.tmp")  # the old fixed stage name
+        os.link(self.report, self.state / ".REPORT-TO-SEND.new.stale0")
+        self.bridge("fresh body\n")
+        self.patrol()
+        self.assertEqual((self.state / "REPORT-TO-SEND.tmp").read_text(), OLD)
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+        self.assertEqual((self.state / (ARCH + sha(OLD))).read_text(), OLD)
+        self.assertIn("fresh body", self.report.read_text())
+        self.assertEqual(self.stages(), [])
+
+    def test_the_published_report_is_mode_0640_and_leaves_no_stage(self):  # C-F1
+        self.bridge("fresh body\n")
+        self.patrol()
+        self.assertEqual(os.stat(self.report).st_mode & 0o777, 0o640)
+        self.assertEqual(self.stages(), [])
+
+    def test_another_stale_stage_is_archived_then_removed(self):  # C-F1
+        rep = load_reports()
+        (self.state / ".REPORT-TO-SEND.new.stale1").write_text(OLD)
+        (self.state / "cur").write_text(NEW)
+        logs = []
+        self.assertEqual(rep.publish(str(self.state), "cur", logs.append), 0)
+        self.assertEqual(self.stages(), [])
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+        self.assertEqual(self.report.read_text(), NEW)
+
+    def test_a_stale_stage_that_cannot_be_archived_stays_and_is_named(self):  # C-F1
+        rep = load_reports()
+        (self.state / ".REPORT-TO-SEND.new.stale1").write_text(OLD)
+        (self.state / "cur").write_text(NEW)
+        logs = []
+        with mock.patch.object(rep, "archive_file", side_effect=OSError(28, "full")):
+            rep.publish(str(self.state), "cur", logs.append)
+        self.assertEqual(self.stages(), [".REPORT-TO-SEND.new.stale1"])
+        self.assertTrue(any(".REPORT-TO-SEND.new.stale1" in line for line in logs))
+
+    def test_an_aside_of_a_dead_run_is_archived_at_publish(self):  # C-F2
+        rep = load_reports()
+        (self.state / ".REPORT-TO-SEND.aside.99999999.abc123").write_text(OLD)
+        (self.state / "cur").write_text(NEW)
+        self.assertEqual(rep.publish(str(self.state), "cur", lambda s: None), 0)
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+        self.assertFalse((self.state / ".REPORT-TO-SEND.aside.99999999.abc123").exists())
+
+    def test_an_aside_of_a_live_run_is_left_alone(self):  # C-F2
+        rep = load_reports()
+        mine = self.state / (".REPORT-TO-SEND.aside.%d.abc123" % os.getpid())
+        mine.write_text(OLD)
+        (self.state / "cur").write_text(NEW)
+        rep.publish(str(self.state), "cur", lambda s: None)
+        self.assertTrue(mine.exists())
+        self.assertEqual(self.archives(), [])
+
+    def test_an_aside_that_cannot_be_archived_stays_and_is_named(self):  # C-F2
+        rep = load_reports()
+        aside = self.state / ".REPORT-TO-SEND.aside.99999999.abc123"
+        aside.write_text(OLD)
+        (self.state / "cur").write_text(NEW)
+        logs = []
+        real = rep.archive_file
+
+        def fail_aside(base, path, log=None):
+            if ".aside." in str(path):
+                raise OSError(28, "full")
+            return real(base, path, log)
+
+        with mock.patch.object(rep, "archive_file", fail_aside):
+            rep.publish(str(self.state), "cur", logs.append)
+        self.assertTrue(aside.exists())
+        self.assertTrue(any(".REPORT-TO-SEND.aside.99999999.abc123" in line for line in logs))
+
+    def test_publish_without_hard_links_copies_into_the_empty_slot(self):  # S-F1
+        rep = load_reports()
+        tmp = self.state / "cur"
+        tmp.write_text(NEW)
+        os.chmod(tmp, 0o640)
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "no links")):
+            rc = rep.publish(str(self.state), "cur", lambda s: None)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.report.read_text(), NEW)
+        self.assertEqual(os.stat(self.report).st_mode & 0o777, 0o640)
+        self.assertFalse(tmp.exists())
+
+    def test_the_archive_made_by_this_publish_is_never_pruned_by_it(self):  # S-F2
+        rep = load_reports()
+        for i in range(3):
+            text = "newer %d\n" % i
+            (self.state / (ARCH + sha(text))).write_text(text)
+        self.report.write_text(OLD)
+        os.utime(self.report, (1000, 1000))  # a hard link keeps this old mtime
+        (self.state / "cur").write_text(NEW)
+        with mock.patch.dict(os.environ, {"SENTINEL_UNDELIVERED_KEEP": "2"}):
+            rep.publish(str(self.state), "cur", lambda s: None)
+        self.assertIn(ARCH + sha(OLD), self.archives())
+
+
+class TestFixRound1Delivered(td.Case):
+    def test_an_aside_of_a_dead_publish_is_archived_by_delivered(self):  # C-F2
+        aside = self.tmp / ".REPORT-TO-SEND.aside.99999999.abc123"
+        aside.write_text(OLD)
+        self.run_verb(sha(NEW))
+        self.assertFalse(aside.exists())
+        self.assertEqual([p.name for p in self.tmp.glob(ARCH + "*")], [ARCH + sha(OLD)])
+
+    def test_a_report_taken_by_the_patrol_before_the_rename_is_delivered_from_its_archive(self):  # C-F3
+        self.report.write_text(OLD)
+
+        def hook(m):
+            real = os.rename
+
+            def rename(src, dst, *a, **k):
+                if str(src).endswith("REPORT-TO-SEND") and ".delivered." in str(dst):
+                    os.link(src, self.tmp / (ARCH + sha(OLD)))  # the patrol archives, then takes the slot
+                    os.unlink(src)
+                return real(src, dst, *a, **k)
+
+            p = mock.patch.object(os, "rename", rename)
+            p.start()
+            self.addCleanup(p.stop)
+
+        rc, out, _ = self.run_verb(sha(OLD), hook=hook)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "report delivered")
+        self.assertEqual(list(self.tmp.glob(ARCH + "*")), [])
+
+    def test_a_failed_unlink_of_a_cleared_archive_leaves_a_done_file_never_an_archive(self):  # C-F4
+        (self.tmp / (ARCH + sha(OLD))).write_text(OLD)
+
+        def hook(m):
+            real = os.unlink
+
+            def unlink(path, *a, **k):
+                if ".REPORT-TO-SEND." in str(path):
+                    raise PermissionError(13, "no")
+                return real(path, *a, **k)
+
+            p = mock.patch.object(os, "unlink", unlink)
+            p.start()
+            self.addCleanup(p.stop)
+
+        rc, _, _ = self.run_verb(sha(OLD), hook=hook)
+        self.assertEqual(rc, 0)
+        self.assertEqual(list(self.tmp.glob(".REPORT-TO-SEND.clear.*")), [])
+        self.assertEqual(len(list(self.tmp.glob(".REPORT-TO-SEND.done.*"))), 1)
+        self.assertEqual(list(self.tmp.glob(ARCH + "*")), [])
+
+    def test_an_archive_that_can_be_neither_marked_nor_removed_is_not_cleared(self):  # C-F4
+        arch = self.tmp / (ARCH + sha(OLD))
+        arch.write_text(OLD)
+
+        def hook(m):
+            real_unlink, real_rename = os.unlink, os.rename
+
+            def unlink(path, *a, **k):
+                if ".REPORT-TO-SEND.clear." in str(path):
+                    raise PermissionError(13, "no")
+                return real_unlink(path, *a, **k)
+
+            def rename(src, dst, *a, **k):
+                if ".REPORT-TO-SEND.clear." in str(src):
+                    raise PermissionError(13, "no")
+                return real_rename(src, dst, *a, **k)
+
+            for name, fn in (("unlink", unlink), ("rename", rename)):
+                p = mock.patch.object(os, name, fn)
+                p.start()
+                self.addCleanup(p.stop)
+
+        rc, _, _ = self.run_verb(sha(OLD), hook=hook)
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(arch.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
