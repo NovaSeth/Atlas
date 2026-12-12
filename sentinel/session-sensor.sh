@@ -210,6 +210,23 @@ while true; do
         cur="${cur:+$cur | }REPORT waiting to be sent (REPORT-TO-SEND)"
         key="${key:+$key | }report"
     fi
+    # B-AM-17 (D-AM-48): a report the patrol replaced is kept as REPORT-TO-SEND.undelivered.<sha256>. Only exact
+    # names of regular files are used (never a symlink); the line names the newest in full, which is safe to print
+    # because the name is 64 hex digits. The key holds the sorted names, so a new archive prints once, a re-arm
+    # repeats nothing, and --reset repeats a standing one like a standing ALERT.
+    arch_names=(); newest=""; newest_t=-1
+    for f in "$ATLAS"/REPORT-TO-SEND.undelivered.*; do
+        n=${f##*/}
+        [[ $n =~ ^REPORT-TO-SEND\.undelivered\.[0-9a-f]{64}(\.[1-4])?$ ]] || continue
+        if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+        arch_names+=("$n")
+        mt=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+        if [ "$mt" -ge "$newest_t" ]; then newest=$n; newest_t=$mt; fi
+    done
+    if [ "${#arch_names[@]}" -gt 0 ]; then
+        cur="${cur:+$cur | }UNDELIVERED REPORT archive: $newest (${#arch_names[@]} waiting)"
+        key="${key:+$key | }archives:$(printf '%s\n' "${arch_names[@]}" | sha256sum | cut -d' ' -f1)"
+    fi
     last=$(tail -1 "$ESCALATION_LOG" 2>/dev/null || true)
     if [ -n "$last" ] && ! printf '%s' "$last" | grep -q ' ok ('; then
         # the log line is host text too: same filter as the ALERT excerpt (ANSI, control and format characters)
