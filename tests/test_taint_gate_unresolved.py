@@ -874,3 +874,222 @@ def test_s_f6_shell_keywords_before_the_program_are_skipped(hook_mod, cmd):
 )
 def test_s_f6_keywords_around_a_reader_stay_clean(hook_mod, cmd):
     assert targets(hook_mod, cmd) == ([], False)
+
+
+# fix round 2 (S4-F1): `time` options
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("time -p cp /var/log/syslog out", PROJECT + "/out"),
+        ("time -p tee out", PROJECT + "/out"),
+        ("time -p sudo cp a out", PROJECT + "/out"),
+        ("time -p dd if=a of=out", PROJECT + "/out"),
+        ("time -- cp a out", PROJECT + "/out"),
+        ("time -p cp -t out a", PROJECT + "/out/a"),
+        ("time -p -- cp a out", PROJECT + "/out"),
+    ],
+)
+def test_s4_f1_time_options_are_skipped(hook_mod, cmd, expected):
+    recorded(hook_mod, cmd, expected)
+
+
+# S4-F2: a `#` is a comment only where the shell reads a new word of a command; when unsure it is not
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "echo ${x:-(#)} `cp /var/log/syslog out`",
+        '[[ "#" =~ (#) ]] && echo `cp /var/log/syslog out`',
+        "echo ${x:-#} `cp /var/log/syslog out`",
+        "echo $(( 1 # 2 )) `cp /var/log/syslog out`",
+        "(( x = 1 )) # c\necho `cp /var/log/syslog out`",
+        "[[ a == # ]] && echo `cp /var/log/syslog out`",
+        "echo $(echo (#) `cp /var/log/syslog out`",
+    ],
+)
+def test_s4_f2_hash_in_a_bracket_context_is_not_a_comment(hook_mod, cmd):
+    recorded(hook_mod, cmd, PROJECT + "/out")
+
+
+@pytest.mark.parametrize(
+    "cmd,bodies",
+    [
+        ("printf ok # `pwd`", []),
+        ("echo ${x:-(#)} `pwd`", ["pwd"]),
+        ("echo ${x} # `pwd`", []),
+        ("echo $((1+2)) # `pwd`", []),
+        ("echo a; # `pwd`", []),
+        ("echo a | # `pwd`", []),
+        ("case x in a) # `pwd`\n;; esac", []),
+    ],
+)
+def test_s4_f2_comment_context_bodies(cmd, bodies):
+    assert lexer().backtick_bodies(cmd) == bodies
+
+
+# S4-F3: `<<` in arithmetic is a shift; a delimiter that is never found hides nothing
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'echo $((1<<"2"))\necho `cp /var/log/syslog out`',
+        'echo $(( (1)<<"2" ))\necho `cp /var/log/syslog out`',
+        '(( x = 1<<"2" ))\necho `cp /var/log/syslog out`',
+        "echo $((1<<2))\necho `cp /var/log/syslog out`",
+        "echo $((1<<'2'))\necho `cp /var/log/syslog out`",
+    ],
+)
+def test_s4_f3_shift_is_not_a_here_document(hook_mod, cmd):
+    recorded(hook_mod, cmd, PROJECT + "/out")
+
+
+@pytest.mark.parametrize(
+    "cmd,bodies",
+    [
+        ("cat <<'EOF'\n`pwd`", ["pwd"]),
+        ("cat <<EOF\nx\n`pwd`", ["pwd"]),
+        ("cat <<'EOF'\n`a`\nEOF\ncat <<'X'\n`b`", ["b"]),
+        ("cat <<'EOF'\n`pwd`\nEOF", []),
+        ("cat <<EOF\n`pwd`\nEOF", ["pwd"]),
+        ("cat <<\"2\"; echo $((1<<2)) `pwd`\n`b`\n2", ["pwd"]),
+    ],
+)
+def test_s4_f3_missing_delimiter_scans_the_rest(cmd, bodies):
+    assert lexer().backtick_bodies(cmd) == bodies
+
+
+# S4-F4: a program word with `$(` is an expansion
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "$(echo cp) /var/log/syslog out",
+        "sudo $(echo cp) a b",
+        "x$(echo c)p a b",
+        "env $(echo cp) a b",
+    ],
+)
+def test_s4_f4_command_substitution_program_word_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+@pytest.mark.parametrize("cmd", ["echo $(date) a b", "cat $(echo a) b c", "$(echo x)", "$(echo x) a"])
+def test_s4_f4_substitution_in_an_argument_or_with_one_operand_stays_clean(hook_mod, cmd):
+    found, unresolved = targets(hook_mod, cmd)
+    assert found == [] and unresolved is False
+
+
+# S4-F5: attached -tVALUE
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("cp -tout /var/log/syslog", PROJECT + "/out/syslog"),
+        ("mv -tout a", PROJECT + "/out/a"),
+        ("install -tout a", PROJECT + "/out/a"),
+        ("ln -s -tout /var/log/syslog", PROJECT + "/out/syslog"),
+        ("cp -vtout a", PROJECT + "/out/a"),
+    ],
+)
+def test_s4_f5_attached_target_directory_is_recorded(hook_mod, cmd, expected):
+    recorded(hook_mod, cmd, expected)
+
+
+@pytest.mark.parametrize("cmd", ["cp -t$D a", 'cp -t"$D" a', "mv -t$D a", "install -t$D a"])
+def test_s4_f5_attached_expanding_target_directory_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+# C3-F8: a character that bash leaves literal is literal
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("printf x > report[final", PROJECT + "/report[final"),
+        ("printf x > price$", PROJECT + "/price$"),
+        ("printf x > a$", PROJECT + "/a$"),
+        ("printf x > 'x'$", PROJECT + "/x$"),
+        ('printf x > "a$"', PROJECT + "/a$"),
+        ("printf x > a$/b", PROJECT + "/a$/b"),
+        ("printf x > a[", PROJECT + "/a["),
+    ],
+)
+def test_c3_f8_literal_characters_are_recorded(hook_mod, cmd, expected):
+    recorded(hook_mod, cmd, expected)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "printf x > out[12]",
+        "printf x > out[a-z]",
+        "printf x > $name",
+        "printf x > ${name}",
+        "printf x > $(echo a)",
+        "printf x > $1",
+        "printf x > $?",
+        "printf x > a$b",
+        "printf x > $'a'",
+        "printf x > out[!a]",
+    ],
+)
+def test_c3_f8_real_expansions_stay_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+# C3-F9: a here-document that only a printer or reader consumes is data; the base results stay
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat <<'EOF'\ntar -cf $archive input\nEOF",
+        "cat <<EOF\ntar -cf out input\nEOF",
+        "cat <<'EOF'\nln -s a out\nEOF",
+        "cat <<'EOF'\nzip out.zip a\nEOF",
+        "cat <<'EOF'\nfind . -fprint out\nEOF",
+        "cat <<'EOF'\n$X a b\nEOF",
+        "sudo cat <<'EOF'\ntar -cf $archive input\nEOF",
+        "if true; then cat <<'EOF'\ntar -cf $archive input\nEOF\nfi",
+        "cat <<'EOF'\nif true; then cp a out; fi\nEOF",
+    ],
+)
+def test_c3_f9_here_document_data_of_a_reader_is_not_judged_by_new_rules(hook_mod, cmd):
+    assert targets(hook_mod, cmd) == ([], False)
+
+
+def test_c3_f9_base_results_for_data_bodies_stay(hook_mod):
+    assert targets(hook_mod, "cat <<'EOF'\ncp a out\nEOF") == ([PROJECT + "/out"], False)
+    assert targets(hook_mod, "cat <<'EOF'\ncp a $D\nEOF") == ([PROJECT + "/$D"], False)
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("bash <<EOF\ntar -cf out input\nEOF", PROJECT + "/out"),
+        ("cat <<EOF | sh\ntar -cf out input\nEOF", PROJECT + "/out"),
+        ("sudo sh <<EOF\ntar -cf out input\nEOF", PROJECT + "/out"),
+        ("cat <<EOF |& bash\nln -s a out\nEOF", PROJECT + "/out"),
+    ],
+)
+def test_c3_f9_here_document_for_a_shell_is_judged_fully(hook_mod, cmd, expected):
+    recorded(hook_mod, cmd, expected)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "bash <<EOF\ntar -cf $archive input\nEOF",
+        "cat <<EOF | sh\ntar -cf $archive input\nEOF",
+        "sudo sh <<EOF\ncp a $D\nEOF",
+    ],
+)
+def test_c3_f9_here_document_for_a_shell_with_an_expansion_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
