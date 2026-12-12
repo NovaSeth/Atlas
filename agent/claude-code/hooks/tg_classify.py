@@ -802,6 +802,10 @@ def wrapper_cwds(words, pi, cwds):
             cwds = nxt
     if pi is not None and _program_changes_directory(os.path.basename(words[pi]), words[pi + 1 :]):
         cwds = _merge_cwds(cwds, (UNKNOWN_CWD,))
+    chdir = any(w == "sudo" and o in ("-D", "--chdir") for w, o, _, _ in steps)  # an explicit directory wins
+    for i in range(0 if chdir else (pi or 0)):
+        if os.path.basename(words[i]) == "sudo" and _sudo_shell_mode(words, i)[2]:
+            cwds = _merge_cwds(cwds, (UNKNOWN_CWD,))  # D-AM-47: a login shell starts in the target user's home
     return cwds
 
 
@@ -1165,8 +1169,67 @@ def _container_cp_targets(args, cwd):
 # D-AM-12: programs that run a command given as ONE word (`script -c 'curl x'`, `su -c`, `ssh host 'cmd'`):
 # every later word with a blank in it is classified as a command line of its own.
 RUN_STRING_PROGRAMS = frozenset(
-    {"man", "script", "su", "runuser", "sg", "watch", "ssh", "eval", "at", "screen", "tmux"}
+    {"man", "script", "su", "runuser", "sg", "watch", "ssh", "eval", "at", "screen", "tmux", "parallel"}
 )
+
+
+def _sudo_shell_mode(words, i):
+    """D-AM-47: (index of the first word after the options, shell, login) for the `sudo`/`doas` word at words[i].
+    `-s`/`--shell` and `-i`/`--login` (also in a cluster, `-is`, `-iu root`) run the command through the shell of the
+    target user: the words after the options are one command line, and a login shell starts in the user's home."""
+    wrapper = os.path.basename(words[i])
+    value_opts = WRAPPER_VALUE_OPTS.get(wrapper, frozenset())
+    shell = login = False
+    j = i + 1
+    while j < len(words) and words[j].startswith("-"):
+        a = words[j]
+        j += 1
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name = a.split("=", 1)[0]
+            if name == "--shell" or (len(name) >= 4 and "--shell".startswith(name)):
+                shell = True
+            elif name == "--login" or (len(name) >= 4 and "--login".startswith(name)):
+                shell = login = True
+        else:
+            for ch in a[1:]:
+                if "-" + ch in value_opts:
+                    break
+                if ch == "s" or (ch == "i" and wrapper == "sudo"):
+                    shell = True
+                    login = login or ch == "i"
+        opt, val, _ = wrapper_option(wrapper, a)
+        if opt is not None and val is None:
+            j += 1  # the value is the next word
+    return j, shell, login
+
+
+def _flock_string(args):
+    """The command line `flock ... -c STRING` / `--command STRING` runs through the shell, or None."""
+    for k, a in enumerate(args):
+        if a.startswith("--command="):
+            return a.split("=", 1)[1]
+        if a == "--command" or (a.startswith("-") and not a.startswith("--") and a.endswith("c")):
+            return args[k + 1] if k + 1 < len(args) else None
+    return None
+
+
+def _run_string_lines(words):
+    """D-AM-47: command lines that a wrapper takes as one string and hands to a shell: `sudo -s`/`-i` (the words after
+    the options) and `flock -c`. `bash -c`, `su -c`, `ssh host '...'` are read by SHELLS and RUN_STRING_PROGRAMS."""
+    lines = []
+    for i, w in enumerate(words):
+        b = os.path.basename(w)
+        if b in ("sudo", "doas"):
+            j, shell, _ = _sudo_shell_mode(words, i)
+            if shell and j < len(words):
+                lines.append(" ".join(words[j:]))
+        elif b == "flock":
+            line = _flock_string(words[i + 1 :])
+            if line:
+                lines.append(line)
+    return lines
 
 
 def _shell_command_string(rest):
@@ -1248,8 +1311,8 @@ def _segment_source(words, wobjs, pi, prog, text_only, cwd, depth, latent, exemp
     src = _program_source(words, text_only, cwds, depth, latent, exempt_ok, pi, prog, simple)
     if src:
         return src
-    if depth < 3:  # D-AM-42: `env -S STRING` runs STRING as a command line
-        for line in env_split_lines(words):
+    if depth < 3:  # D-AM-42: `env -S STRING` runs STRING as a command line; D-AM-47: so do `sudo -s`, `flock -c`
+        for line in env_split_lines(words) + _run_string_lines(words):
             src = _classify(line, cwds, depth + 1, latent, exempt_ok)
             if src:
                 return src
@@ -1375,10 +1438,10 @@ def _copy_like(words, idx):
     return b in COPY_LIKE_PROGRAMS or (b in CONTAINER_CP_PROGRAMS and _copies_out_of_container(words[idx + 1 :]))
 
 
-def _nested_targets(words, pcwds):
+def _nested_targets(words, pcwds, depth=0):
     """D-AM-42: command lines that run from one word write like the line would: `bash -c '...'`, `su -c`,
-    `ssh host '...'`, `env -S '...'`."""
-    lines = [(line, pcwds) for line in env_split_lines(words)]
+    `ssh host '...'`, `env -S '...'`; D-AM-47: `sudo -s '...'`, `flock -c '...'`."""
+    lines = [(line, pcwds) for line in env_split_lines(words) + _run_string_lines(words)]
     out = [UNKNOWN_CWD] if env_split_unmodelled(words) else []  # D-AM-42 (fix r2)
     for idx, w in enumerate(words):
         b = os.path.basename(w)
@@ -1388,7 +1451,7 @@ def _nested_targets(words, pcwds):
             cmd = _shell_command_string(words[idx + 1 :])
             lines += [(cmd, pcwds)] if cmd is not None else []
     for line, dirs in lines:
-        found, unresolved = write_targets_ex(line, dirs)
+        found, unresolved = _targets_ex(line, dirs, depth + 1)
         out += found + ([UNKNOWN_CWD] if unresolved else [])
     return out
 
@@ -1407,7 +1470,7 @@ def _stdout_to_file(seg):
     return False
 
 
-def _segment_targets(seg, sep, cwds, cmd_flat):
+def _segment_targets(seg, sep, cwds, cmd_flat, depth=0):
     """Destinations of one simple command. Redirections are opened by the shell, in every directory the shell may
     be in; the arguments of the program are resolved in the directories of its wrapper chain (D-AM-42)."""
     out = []
@@ -1415,6 +1478,7 @@ def _segment_targets(seg, sep, cwds, cmd_flat):
     steps = []
     pi, prog = effective_program(words, steps)
     pcwds = wrapper_cwds(words, pi, cwds)
+    root = chain_changes_root(steps, prog)
     for c in cwds:
         out += _write_segment(seg, c)[2]
     if pi is not None:
@@ -1425,7 +1489,7 @@ def _segment_targets(seg, sep, cwds, cmd_flat):
             # a tar stream on stdout is recorded only through a plain redirect of this segment, with no pipe after it
             redirected = _stdout_to_file(seg)
             found = [x for x in found if x != STREAM_DEST] + ([] if redirected and sep not in PIPES else [UNKNOWN_CWD])
-        inexact, root = chain_is_inexact(steps, prog), chain_changes_root(steps, prog)
+        inexact = chain_is_inexact(steps, prog)
         if root:
             # D-AM-42 (fix r2): every destination of the wrapped program belongs to the changed root (`tee`, `dd of=`,
             # `sort -o`, copies); a runner stops the chain, so each later word is tried as the program.
@@ -1440,16 +1504,46 @@ def _segment_targets(seg, sep, cwds, cmd_flat):
             # a copy-like word the effective program may run: inexact chain, or (container copy) not a printer
             if inexact or (os.path.basename(words[idx]) in CONTAINER_CP_PROGRAMS and prog not in _non_exec_programs()):
                 out.append(UNKNOWN_CWD)
-    out += _nested_targets(words, pcwds)
+        if _expanded_program_may_write(words, _segment_word_objects(seg), pi, pcwds[0]):
+            out.append(UNKNOWN_CWD)
+    nested = _nested_targets(words, pcwds, depth)
+    # D-AM-47: a nested command line under a root or namespace change names paths inside it: unresolved if it writes
+    out += [UNKNOWN_CWD] if root and nested else nested
     if (
         pi is not None
         and bodies
         and not _is_data_segment(seg, sep, prog, cmd_flat, bool(_seg_write_dests(seg, prog, words, pi, cwds[0])))
     ):
         for body in bodies:  # executed or interpreted text: its redirections write too
-            found, unresolved = write_targets_ex(body, pcwds)
-            out += found + ([UNKNOWN_CWD] if unresolved else [])
+            found, unresolved = _targets_ex(body, pcwds, depth + 1)
+            written = found + ([UNKNOWN_CWD] if unresolved else [])
+            out += [UNKNOWN_CWD] if root and written else written
     return out, words, pi, prog
+
+
+def _segment_word_objects(seg):
+    """The Word objects of a segment that `_write_segment` returns as `words` (a redirect target is not one)."""
+    out, i = [], 0
+    while i < len(seg):
+        kind, v = seg[i]
+        if kind == "op":
+            i += 2 if i + 1 < len(seg) and seg[i + 1][0] == "w" else 1
+        else:
+            out.append(v)
+            i += 1
+    return out
+
+
+def _expanded_program_may_write(words, wobjs, pi, cwd):
+    """D-AM-47: the program word is an expansion (`$X`, `${X}`, backticks): it may be any program. When a later word
+    of the segment is a copy or another writer the classifier knows, the destination cannot be stated."""
+    if len(wobjs) != len(words) or not wobjs[pi].expands:
+        return False
+    later = [w.strip("`()") for w in words]
+    return any(
+        _copy_like(later, i) or _program_targets(os.path.basename(later[i]), later[i + 1 :], cwd)
+        for i in range(pi + 1, len(later))
+    )
 
 
 def _paren_pieces(seg, sep):
@@ -1481,9 +1575,19 @@ def _substitution_lines(cmd, toks):
     return lines
 
 
+TARGETS_DEPTH_MAX = 6
+
+
 def write_targets_ex(cmd, cwd):
-    """(destinations, unresolved): `unresolved` is True when a relative destination followed a `cd` that cannot
-    be resolved, so the copy cannot be recorded (D-AM-22, AG-10b). `cwd` may be a tuple of directories."""
+    """(destinations, unresolved): `unresolved` is True when a destination cannot be stated with certainty (a
+    relative one after a `cd` that cannot be resolved, D-AM-22, AG-10b; an expansion, a glob, a login shell's home,
+    a changed root, D-AM-47), so the copy cannot be recorded. `cwd` may be a tuple of directories."""
+    return _targets_ex(cmd, cwd, 0)
+
+
+def _targets_ex(cmd, cwd, depth):
+    if depth > TARGETS_DEPTH_MAX:
+        return [], True  # D-AM-47: nested command lines are read to a fixed depth, deeper ones fail closed
     cwds = cwd if isinstance(cwd, tuple) else (cwd,)
     try:
         toks = tg_lexer.tokenize(cmd)
@@ -1498,12 +1602,12 @@ def write_targets_ex(cmd, cwd):
     )
     for seg, sep in tg_lexer.segments_with_sep(toks):
         for part, psep in _paren_pieces(seg, sep):
-            found, words, pi, prog = _segment_targets(part, psep, cwds, cmd_flat)
+            found, words, pi, prog = _segment_targets(part, psep, cwds, cmd_flat, depth)
             out += found
             if pi is not None and prog in CD_PROGRAMS:
                 cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
     for line in _substitution_lines(cmd, toks):
-        found, unresolved = write_targets_ex(line, cwds)  # the final set holds every directory the shell was in
+        found, unresolved = _targets_ex(line, cwds, depth + 1)  # the final set holds every directory the shell was in
         out += found + ([UNKNOWN_CWD] if unresolved else [])
     unresolved = any(x == UNKNOWN_CWD or x.startswith(UNKNOWN_CWD + "/") for x in out)
     kept = [x for x in dict.fromkeys(out) if x != "/dev/null" and not x.startswith(UNKNOWN_CWD)]
