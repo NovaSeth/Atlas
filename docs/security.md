@@ -126,7 +126,7 @@ The Docker socket is never used directly: membership in the `docker` group would
 
 ## Why regular expressions in the sudoers file
 
-The resident's own rule (`examples/sudoers.d/atlas-resident`) accepts only the full `/usr/bin/python3` for `atlas.py show|check|bless|ack|delivered` (D-AM-13; `delivered` is D-AM-23: it deletes `REPORT-TO-SEND` only, after renaming it aside and re-checking its sha256 (a report written meanwhile is never deleted), logs who did it and never mails; the alternation takes no argument): with a bare `python3`, `env` would search `PATH`, which a sudo without `secure_path` lets the agent account plant.
+The resident's own rule (`examples/sudoers.d/atlas-resident`) accepts only the full `/usr/bin/python3` for `atlas.py show|check|bless|ack|delivered` (D-AM-13; `delivered` is D-AM-23: it deletes `REPORT-TO-SEND` and the archives `REPORT-TO-SEND.undelivered.<sha256>` only, each after renaming it aside and re-checking its sha256 (a report written meanwhile is never deleted), logs who did it and never mails; the alternation takes no argument): with a bare `python3`, `env` would search `PATH`, which a sudo without `secure_path` lets the agent account plant.
 
 A `*` in a sudoers argument also matches spaces and `../`, so `cat /etc/apache2/sites-enabled/*` would let the
 account read `/etc/apache2/sites-enabled/../../shadow`. The shipped rules therefore use sudo's `^...$` regular

@@ -20,6 +20,8 @@ reach the human. Never try to "help" by silencing that path.
 - `<state>/events.jsonl` - the event bus: real-time events from `stream.py` (SSH logins from unknown addresses,
   sudo by untrusted users, failed units, OOM kills, sensitive web paths) and from the patrol.
 - `<state>/REPORT-TO-SEND` - a report a bridge prepared for the human.
+- `<state>/REPORT-TO-SEND.undelivered.<sha256>` - an older report that was never delivered and was kept when a newer one
+  replaced it (or was restored next to it); deliver it and clear it with `atlas.py delivered <sha256>`.
 - The escalation log - what the LLM-free path told the human.
 
 The state directory belongs to the `atlas` user. If your account does not own it, run state changes as that user,
@@ -105,6 +107,10 @@ Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib
    (`sha256sum <state>/REPORT-TO-SEND`, taken before you deliver it; the file is readable by the atlas group):
    `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered <sha256>`
    (it deletes the file only while it still has that sha256, and leaves a trail; never delete it by hand).
+   A report that waited while a newer one was published is kept next to it as
+   `<state>/REPORT-TO-SEND.undelivered.<sha256>` (the 64 hex digits are the sha256 of its content); the session
+   sensor and the patrol ALERT name it. Read it, deliver it to the human, then run the same `delivered` command with
+   that sha256: it re-checks the content and removes the archive, so it can never remove one you did not name.
 
 An alert-level bus event that you neither re-arm the sensor after nor acknowledge within
 `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45 minutes) is mailed to the human by the escalation; a dead or
@@ -137,7 +143,8 @@ NOT DONE: <what you left for the human, and what you could not verify>
 
 Deliver `<state>/REPORT-TO-SEND` to the human through the channel the operator gave you, then run
 `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered <sha256>`
-with the `sha256sum <state>/REPORT-TO-SEND` taken before delivering it.
+with the `sha256sum <state>/REPORT-TO-SEND` taken before delivering it. The same command clears an archive
+`<state>/REPORT-TO-SEND.undelivered.<sha256>` once you have delivered it: give it the 64 hex digits from the file name.
 
 ## Switches the human controls
 

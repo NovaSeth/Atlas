@@ -57,6 +57,10 @@ Paths below use the installer defaults: code in `/opt/atlas`, state in `/var/lib
    (`sha256sum <state>/REPORT-TO-SEND`, taken before you deliver it; the file is readable by the atlas group):
    `sudo -u atlas env SENTINEL_ATLAS=/var/lib/atlas /usr/bin/python3 /opt/atlas/atlas/atlas.py delivered <sha256>`
    (it deletes the file only while it still has that sha256, and leaves a trail; never delete it by hand).
+   A report that waited while a newer one was published is kept next to it as
+   `<state>/REPORT-TO-SEND.undelivered.<sha256>` (the 64 hex digits are the sha256 of its content); the session
+   sensor and the patrol ALERT name it. Read it, deliver it to the human, then run the same `delivered` command with
+   that sha256: it re-checks the content and removes the archive, so it can never remove one you did not name.
 
 An alert-level bus event that you neither re-arm the sensor after nor acknowledge within
 `SENTINEL_BUS_ALERT_MAX_AGE` minutes (default 45 minutes) is mailed to the human by the escalation; a dead or
