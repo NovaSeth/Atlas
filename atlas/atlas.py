@@ -1463,6 +1463,35 @@ def pid_is_dead(pid):
     return False
 
 
+def remove_done_leftover(tmp, name):
+    """D-AM-47 (B-AM-18): a run that died between the rename to .done. and its trail leaves no other record, so
+    the removal of its leftover is named in drift.log (with the sha256 of the content when it can be read)."""
+    try:
+        seen = hashlib.sha256(read_regular(tmp)).hexdigest()[:12]
+    except OSError:
+        seen = None
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        return
+    except OSError:
+        note_retained(tmp, "atlas.delivered_retained")
+        return
+    detail = " (sha256 %s)" % seen if seen else " (content not readable)"
+    drift_line("delivered: leftover of a verified delivery removed: %s%s" % (name, detail))
+
+
+def restore_aside(tmp, name):
+    """An archive that an earlier run set aside to clear it and died: put it back under its archive name."""
+    if not pid_is_dead(int(name.split(".")[3])):
+        return
+    try:
+        reports.archive_file(BASE, tmp)
+        os.unlink(tmp)
+    except OSError:
+        note_retained(tmp, "atlas.delivered_unreadable")
+
+
 def recover_leftovers(report, given):
     """A crash between the rename and the unlink/restore of an earlier run leaves its temp file (D-AM-40, B-AM-12).
     A `.done.` file was verified as delivered: it is removed. A `.delivered.` file of a dead run with the delivered
@@ -1477,31 +1506,10 @@ def recover_leftovers(report, given):
     for name in names:
         tmp = os.path.join(d, name)
         if DONE_RE.fullmatch(name):
-            # D-AM-47 (B-AM-18): a run that died between the rename to .done. and its trail leaves no other record
-            try:
-                seen = hashlib.sha256(read_regular(tmp)).hexdigest()[:12]
-            except OSError:
-                seen = None
-            try:
-                os.unlink(tmp)
-            except FileNotFoundError:
-                continue
-            except OSError:
-                note_retained(tmp, "atlas.delivered_retained")
-                continue
-            drift_line(
-                "delivered: leftover of a verified delivery removed: %s%s"
-                % (name, " (sha256 %s)" % seen if seen else " (content not readable)")
-            )
+            remove_done_leftover(tmp, name)
             continue
         if ASIDE_RE.fullmatch(name):
-            # an archive that an earlier run set aside to clear it and died: put it back under its archive name
-            if pid_is_dead(int(name.split(".")[3])):
-                try:
-                    reports.archive_file(BASE, tmp)
-                    os.unlink(tmp)
-                except OSError:
-                    note_retained(tmp, "atlas.delivered_unreadable")
+            restore_aside(tmp, name)
             continue
         m = LEFTOVER_RE.fullmatch(name)
         if not m or not pid_is_dead(int(m.group(1))):
@@ -1598,6 +1606,19 @@ def clear_archive(name, given):
     return True
 
 
+def deliver_archives_only(raw, given):
+    """No REPORT-TO-SEND with the given sha256 (`raw` is None when there is none): an archive of the delivered
+    report may still wait. Cleared = delivered (exit 0); otherwise exit 1 (no report) or 3 (another report)."""
+    cleared = [raw_a for name, raw_a in matching_archives(given) if clear_archive(name, given)]
+    if cleared:
+        return record_delivered(cleared[-1])
+    if raw is None:
+        print(t("atlas.delivered_nothing"), file=sys.stderr)
+        return 1
+    print(t("atlas.delivered_mismatch"), file=sys.stderr)
+    return 3
+
+
 def cmd_delivered():
     # D-AM-23: the resident cannot delete in the atlas-owned state dir; this verb runs as the atlas user (same sudoers
     # pattern as ack), deletes only REPORT-TO-SEND, and leaves a trail.
@@ -1620,15 +1641,7 @@ def cmd_delivered():
     except OSError:
         raw = None
     if raw is None or not hashlib.sha256(raw).hexdigest().startswith(given):
-        # no report here, or another one: an archive of the delivered report may still wait
-        cleared = [raw_a for name, raw_a in matching_archives(given) if clear_archive(name, given)]
-        if cleared:
-            return record_delivered(cleared[-1])
-        if raw is None:
-            print(t("atlas.delivered_nothing"), file=sys.stderr)
-            return 1
-        print(t("atlas.delivered_mismatch"), file=sys.stderr)
-        return 3
+        return deliver_archives_only(raw, given)
     tmp = os.path.join(BASE, ".REPORT-TO-SEND.delivered.%d.%s" % (os.getpid(), os.urandom(6).hex()))
     try:
         os.rename(report, tmp)
