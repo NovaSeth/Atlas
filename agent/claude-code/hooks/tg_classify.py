@@ -1401,11 +1401,21 @@ def _abs(path, cwd):
     return os.path.normpath(os.path.join(base, p))
 
 
+def _expands(path):
+    """D-AM-47: bash expands the word (a bare `$`, glob, brace or `~user`): it names files the classifier cannot state.
+    The lexer knows the quote context of a word (`tg_lexer.Text`); a quoted or escaped metacharacter is literal text.
+    A plain string has no such context: any metacharacter in it counts."""
+    if isinstance(path, tg_lexer.Text):
+        return path.unres
+    return bool(CD_UNRESOLVED.search(path))
+
+
 def _dest_abs(path, cwd):
-    """D-AM-47: the absolute path of a write destination, or UNKNOWN_CWD when the word is not a plain name: an
-    expansion, a glob, a brace or a quote left in it names files the classifier cannot state with certainty."""
-    if CD_UNRESOLVED.search(path):
+    """D-AM-47: the absolute path of a write destination, or UNKNOWN_CWD when the word expands (`_expands`)."""
+    if _expands(path):
         return UNKNOWN_CWD
+    if isinstance(path, tg_lexer.Text) and path.lit_tilde:
+        path = "./" + path  # a quoted `~` is a file name, not the home directory
     return _abs(path, cwd)
 
 
@@ -1474,45 +1484,75 @@ def _stdout_to_file(seg):
     return False
 
 
+ROOT_CHANGERS = frozenset(
+    {"chroot", "nsenter", "unshare", "systemd-run", "run0", "bwrap", "firejail", "proot", "capsh"}
+)
+
+
+def _changes_namespace(words, steps):
+    """D-AM-47: a wrapper of the line changes the root or the mount namespace (`chroot`, `nsenter`, `unshare`,
+    `sudo -R`): a path of a command line it runs does not name the host's file. Other runners (`su`, `setsid`,
+    `flock`, `xargs`) keep the root."""
+    return any(os.path.basename(w) in ROOT_CHANGERS for w in words) or any(
+        w == "sudo" and o in ("-R", "--chroot") for w, o, _, _ in steps
+    )
+
+
+def _keyword_prefix(words):
+    """D-AM-47: the number of leading shell keywords (`if`, `then`, `do`, `!`, `{`): the program comes after them."""
+    n = 0
+    while n < len(words) and words[n] in SHELL_KEYWORDS:
+        n += 1
+    return n
+
+
+def _program_part(words, wobjs, steps, pi, prog, pcwds, seg, sep):
+    """Destinations the program of a segment writes (not its redirections): D-AM-42, D-AM-47."""
+    found = []
+    for c in pcwds:
+        found += _program_targets(prog, words[pi + 1 :], c)
+    if STREAM_DEST in found:
+        # a tar stream on stdout is recorded only through a plain redirect of this segment, with no pipe after it
+        redirected = _stdout_to_file(seg)
+        found = [x for x in found if x != STREAM_DEST] + ([] if redirected and sep not in PIPES else [UNKNOWN_CWD])
+    root = chain_changes_root(steps, prog)
+    if root:
+        # D-AM-42 (fix r2): every destination of the wrapped program belongs to the changed root (`tee`, `dd of=`,
+        # `sort -o`, copies); a runner stops the chain, so each later word is tried as the program.
+        hit = any(_program_targets(os.path.basename(words[i]), words[i + 1 :], pcwds[0]) for i in range(pi, len(words)))
+        found = [UNKNOWN_CWD] if hit else []
+    inexact = chain_is_inexact(steps, prog)
+    for idx in range(len(words)):
+        if not _copy_like(words, idx) or (idx == pi and not root):
+            continue
+        # a copy-like word the effective program may run: inexact chain, or (container copy) not a printer
+        if inexact or (os.path.basename(words[idx]) in CONTAINER_CP_PROGRAMS and prog not in _non_exec_programs()):
+            found.append(UNKNOWN_CWD)
+    if _expanded_program_may_write(words, wobjs, pi, pcwds[0]):
+        found.append(UNKNOWN_CWD)
+    return found
+
+
 def _segment_targets(seg, sep, cwds, cmd_flat, depth=0):
     """Destinations of one simple command. Redirections are opened by the shell, in every directory the shell may
     be in; the arguments of the program are resolved in the directories of its wrapper chain (D-AM-42)."""
     out = []
     words, bodies, _ = _write_segment(seg, cwds[0])
+    lead = _keyword_prefix(words)  # D-AM-47: `if x; then cp a b; fi` runs cp
+    words = words[lead:]
     steps = []
     pi, prog = effective_program(words, steps)
     pcwds = wrapper_cwds(words, pi, cwds)
-    root = chain_changes_root(steps, prog)
+    ns = _changes_namespace(words, steps)
     for c in cwds:
         out += _write_segment(seg, c)[2]
     if pi is not None:
-        found = []
-        for c in pcwds:
-            found += _program_targets(prog, words[pi + 1 :], c)
-        if STREAM_DEST in found:
-            # a tar stream on stdout is recorded only through a plain redirect of this segment, with no pipe after it
-            redirected = _stdout_to_file(seg)
-            found = [x for x in found if x != STREAM_DEST] + ([] if redirected and sep not in PIPES else [UNKNOWN_CWD])
-        inexact = chain_is_inexact(steps, prog)
-        if root:
-            # D-AM-42 (fix r2): every destination of the wrapped program belongs to the changed root (`tee`, `dd of=`,
-            # `sort -o`, copies); a runner stops the chain, so each later word is tried as the program.
-            hit = any(
-                _program_targets(os.path.basename(words[i]), words[i + 1 :], pcwds[0]) for i in range(pi, len(words))
-            )
-            found = [UNKNOWN_CWD] if hit else []
-        out += found
-        for idx in range(len(words)):
-            if not _copy_like(words, idx) or (idx == pi and not root):
-                continue
-            # a copy-like word the effective program may run: inexact chain, or (container copy) not a printer
-            if inexact or (os.path.basename(words[idx]) in CONTAINER_CP_PROGRAMS and prog not in _non_exec_programs()):
-                out.append(UNKNOWN_CWD)
-        if _expanded_program_may_write(words, _segment_word_objects(seg), pi, pcwds[0]):
-            out.append(UNKNOWN_CWD)
+        out += _program_part(words, _segment_word_objects(seg)[lead:], steps, pi, prog, pcwds, seg, sep)
+        if lead and prog in CONTAINER_CP_PROGRAMS and _copy_like(words, pi):
+            out.append(UNKNOWN_CWD)  # D-AM-42: a container copy behind a keyword stays unresolved, as before
     nested = _nested_targets(words, pcwds, depth)
     # D-AM-47: a nested command line under a root or namespace change names paths inside it: unresolved if it writes
-    out += [UNKNOWN_CWD] if root and nested else nested
+    out += [UNKNOWN_CWD] if ns and nested else nested
     if (
         pi is not None
         and bodies
@@ -1521,7 +1561,7 @@ def _segment_targets(seg, sep, cwds, cmd_flat, depth=0):
         for body in bodies:  # executed or interpreted text: its redirections write too
             found, unresolved = _targets_ex(body, pcwds, depth + 1)
             written = found + ([UNKNOWN_CWD] if unresolved else [])
-            out += [UNKNOWN_CWD] if root and written else written
+            out += [UNKNOWN_CWD] if ns and written else written
     return out, words, pi, prog
 
 
@@ -1540,9 +1580,14 @@ def _segment_word_objects(seg):
 
 def _expanded_program_may_write(words, wobjs, pi, cwd):
     """D-AM-47: the program word is an expansion (`$X`, `${X}`, backticks): it may be any program. When a later word
-    of the segment is a copy or another writer the classifier knows, the destination cannot be stated."""
+    of the segment is a copy or another writer the classifier knows, or two or more operands follow (a copy has a
+    source and a destination), the destination cannot be stated."""
     if len(wobjs) != len(words) or not wobjs[pi].expands:
         return False
+    if words[pi].startswith("`") and words[-1].endswith("`"):
+        return False  # the whole command is one substitution (a here-document line): its body is judged on its own
+    if len([w for w in words[pi + 1 :] if not w.startswith("-")]) >= 2:
+        return True
     later = [w.strip("`()") for w in words]
     return any(
         _copy_like(later, i) or _program_targets(os.path.basename(later[i]), later[i + 1 :], cwd)
@@ -1655,7 +1700,7 @@ def _program_targets(prog, args, cwd):
         out += [_dest_abs(a[3:], cwd) for a in args if a.startswith("of=")]
     elif prog in ("ln", "link"):
         out += _ln_targets(args, cwd)
-    elif prog == "tar":
+    elif prog in TAR_PROGRAMS:
         out += _tar_targets(args, cwd)
     elif prog == "zip":
         out += _zip_targets(args, cwd)
@@ -1738,10 +1783,10 @@ def _ln_targets(args, cwd):
                     if ch == "t":
                         tdir = val
                     break
-    if any(CD_UNRESOLVED.search(x) for x in pos + ([tdir] if tdir is not None else [])):
+    if any(_expands(x) for x in pos + ([tdir] if tdir is not None else [])):
         return [UNKNOWN_CWD]
     if tdir is not None:
-        base = _abs(tdir, cwd)
+        base = _dest_abs(tdir, cwd)
         return [os.path.join(base, os.path.basename(x.rstrip("/"))) for x in pos]
     if len(pos) == 1:
         return [_abs(os.path.basename(pos[0].rstrip("/")), cwd)]
@@ -1751,34 +1796,77 @@ def _ln_targets(args, cwd):
 TAR_VALUE_LETTERS = frozenset("fbCLTXIKNVgFH")
 
 
-TAR_LONG = ("file", "directory", "create", "append", "update", "concatenate", "catenate", "delete", "extract", "get")
+TAR_PROGRAMS = frozenset({"tar", "gtar", "bsdtar"})
+
+
+TAR_LONG_MODES = {
+    "create": "c",
+    "append": "r",
+    "update": "u",
+    "delete": "delete",
+    "concatenate": "A",
+    "catenate": "A",
+    "extract": "x",
+    "get": "x",
+}
+
+
+# D-AM-47: GNU tar accepts any unique prefix of a long option (`--cr` is `--create`), so the gate trusts only a long
+# option it knows by its full name. One that is not in these tables makes the tar segment unresolved. Left out on
+# purpose: options that write another file (`--index-file`, `--listed-incremental`, `--volno-file`) or run a program
+# (`--use-compress-program`, `--to-command`, `--checkpoint-action`, `--rsh-command`, `--info-script`).
+TAR_LONG_FLAGS = frozenset(
+    """anchored atime-preserve auto-compress backup bzip2 check-device clamp-mtime compare compress
+    delay-directory-restore dereference diff exclude-backups exclude-caches exclude-caches-all exclude-caches-under
+    exclude-vcs exclude-vcs-ignores force-local full-time gnu gunzip gzip hard-dereference help ignore-case
+    ignore-command-error ignore-failed-read ignore-zeros incremental keep-directory-symlink keep-newer-files
+    keep-old-files list lzip lzma lzop multi-volume no-anchored no-auto-compress no-check-device
+    no-delay-directory-restore no-ignore-case no-ignore-command-error no-null no-overwrite-dir no-recursion
+    no-same-owner no-same-permissions no-seek no-selinux no-unquote no-verbatim-files-from no-wildcards
+    no-wildcards-match-slash no-xattrs no-acls null numeric-owner occurrence old-archive one-file-system
+    one-top-level overwrite overwrite-dir portability posix preserve preserve-order preserve-permissions
+    read-full-records recursion remove-files restrict same-order same-owner same-permissions seek selinux
+    show-defaults show-omitted-dirs show-snapshot-field-ranges show-stored-names show-transformed-names
+    skip-old-files sparse test-label totals uncompress unlink-first unquote usage ustar utc verbatim-files-from
+    verbose verify version warning wildcards wildcards-match-slash xattrs xz zstd acls
+    absolute-names to-stdout""".split()
+)
+
+
+# Long options that take a value (`--name=value` or `--name value`).
+TAR_LONG_VALUES = frozenset(
+    """add-file after-date blocking-factor exclude exclude-from exclude-ignore exclude-ignore-recursive exclude-tag
+    exclude-tag-all exclude-tag-under files-from format group group-map hole-detection label level mode mtime newer
+    newer-mtime owner owner-map pax-option quote-chars quoting-style record-size sort sparse-version starting-file
+    strip-components suffix tape-length transform xattrs-exclude xattrs-include xform""".split()
+)
 
 
 TAR_WRITE_MODES = frozenset("cruA") | {"delete"}
 
 
 def _tar_long(a, args, i, st):
-    """Apply the long option `a` (a word of `args`, the next index is `i`) to the state `st`; returns the next index."""
+    """Apply the long option `a` (a word of `args`, the next index is `i`) to the state `st`; returns the next index.
+    Only a full name is known (D-AM-47); anything else sets `st["unknown"]`."""
     name, eq, val = a[2:].partition("=")
-    full = next((f for f in TAR_LONG if f == name or (len(name) >= 3 and f.startswith(name))), None)
-    if full in ("file", "directory"):
+    if name in ("file", "directory"):
         if not eq and i < len(args):
             val = args[i]
             i += 1
-        if full == "file":
+        if name == "file":
             st["archive"] = val
         else:
             st["dirs"].append(val)
-    elif full in ("create", "append", "update", "delete"):
-        st["modes"].add({"create": "c", "append": "r", "update": "u", "delete": "delete"}[full])
-    elif full in ("concatenate", "catenate"):
-        st["modes"].add("A")
-    elif full in ("extract", "get"):
-        st["modes"].add("x")
-    elif len(name) >= 3 and "absolute-names".startswith(name):
+    elif name in TAR_LONG_MODES:
+        st["modes"].add(TAR_LONG_MODES[name])
+    elif name == "absolute-names":
         st["absolute"] = True
-    elif len(name) >= 3 and "to-stdout".startswith(name):
+    elif name == "to-stdout":
         st["stdout"] = True
+    elif name in TAR_LONG_VALUES:
+        i += 1 if not eq and i < len(args) else 0  # the value is the next word
+    elif name not in TAR_LONG_FLAGS:
+        st["unknown"] = True
     return i
 
 
@@ -1792,6 +1880,8 @@ def _tar_short(bundle, old_style, args, i, st):
                 i += 1
             if ch == "f":
                 st["archive"] = val
+            elif ch == "g":
+                st["unknown"] = True  # D-AM-47: the snapshot file of an incremental backup is written
             elif ch == "C" and val is not None:
                 st["dirs"].append(val)
             if not old_style:
@@ -1806,10 +1896,11 @@ def _tar_short(bundle, old_style, args, i, st):
 
 
 def _tar_options(args):
-    """(modes, archive, directories, absolute, to_stdout) of a tar command line (D-AM-47). The first word may be an
-    old-style bundle without a dash (`tar cf out x`); a value letter takes the next word (or the rest of its
-    bundle). A long option may be abbreviated. Anything else is a flag or a member name."""
-    st = {"modes": set(), "archive": None, "dirs": [], "absolute": False, "stdout": False}
+    """(modes, archive, directories, absolute, to_stdout, unknown) of a tar command line (D-AM-47). The first word may
+    be an old-style bundle without a dash (`tar cf out x`); a value letter takes the next word (or the rest of its
+    bundle). A long option the tables do not know is `unknown` (it may be a prefix of another). Anything else is a
+    flag or a member name."""
+    st = {"modes": set(), "archive": None, "dirs": [], "absolute": False, "stdout": False, "unknown": False}
     i = 0
     while i < len(args):
         a = args[i]
@@ -1822,11 +1913,13 @@ def _tar_options(args):
             i = _tar_short(a[1:], False, args, i, st)
         elif i == 1 and a.isalnum():
             i = _tar_short(a, True, args, i, st)
-    return st["modes"], st["archive"], st["dirs"], st["absolute"], st["stdout"]
+    return st["modes"], st["archive"], st["dirs"], st["absolute"], st["stdout"], st["unknown"]
 
 
 def _tar_targets(args, cwd):
-    modes, archive, dirs, absolute, to_stdout = _tar_options(args)
+    modes, archive, dirs, absolute, to_stdout, unknown = _tar_options(args)
+    if unknown:
+        return [UNKNOWN_CWD]  # an option we cannot read may name the archive or the mode
     if modes & TAR_WRITE_MODES:
         if archive is None or archive == "-":
             return [STREAM_DEST]  # the archive goes to stdout: a plain redirect of this command records it
@@ -1894,6 +1987,16 @@ def _find_targets(args, cwd):
     return out
 
 
+def _attached_placeholder_target(a):
+    """`-t{}`, `-vt{}` and `--target-directory={}`: the directory is the file found (one word, so a copy of one
+    source names no destination)."""
+    if "{}" not in a:
+        return False
+    if a.startswith("--"):
+        return a.startswith("--target-directory=")
+    return a.startswith("-") and "t" in a[1 : a.index("{}")]
+
+
 def _find_exec_targets(cmd, cwd, in_found_dir):
     """The destinations of the command of a `find -exec`. `{}` names a file found, so a destination that is `{}` or
     holds it is unresolved; a copy whose SOURCE is `{}` records its destination. `-execdir` runs in the directory of
@@ -1904,7 +2007,7 @@ def _find_exec_targets(cmd, cwd, in_found_dir):
     seg = []
     for w in words:
         word = tg_lexer.Word()
-        word.add(w, True)
+        word.add(w, not getattr(w, "unres", False))  # a word that expanded in the command still does
         seg.append(("w", word))
     found, _, pi, prog = _segment_targets(seg, ";", (UNKNOWN_CWD,) if in_found_dir else (cwd,), True)
     copies = pi is not None and (prog in COPY_PROGRAMS or prog in ("ln", "link"))
@@ -1915,7 +2018,7 @@ def _find_exec_targets(cmd, cwd, in_found_dir):
         a in ("-t", "--target-directory") and k + 1 < len(args) and args[k + 1] == FIND_PLACEHOLDER
         for k, a in enumerate(args)
     )
-    out = []
+    out = [UNKNOWN_CWD] if copies and any(_attached_placeholder_target(a) for a in args) else []
     for r in found:
         if r.startswith(UNKNOWN_CWD):
             out.append(r)

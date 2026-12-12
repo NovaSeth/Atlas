@@ -256,14 +256,25 @@ def test_g_command_string_destination_is_recorded(hook_mod, cmd, expected):
     "cmd",
     [
         'sudo -i "cp /var/log/syslog out"',
-        'flock -c "cp /var/log/syslog /tmp/out"',
-        'flock /tmp/l -c "cp /var/log/syslog out"',
         'sudo -s "cp /var/log/syslog $D"',
-        'parallel "cp {} out" ::: /var/log/syslog',
+        'flock -c "cp /var/log/syslog $D"',
     ],
 )
 def test_g_command_string_destination_that_cannot_be_resolved_is_unresolved(hook_mod, cmd):
     unresolved_(hook_mod, cmd)
+
+
+# S-F3 (fix r1): flock and parallel do not change the root, so their strings record the destination.
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ('flock -c "cp /var/log/syslog /tmp/out"', "/tmp/out"),
+        ('flock /tmp/l -c "cp /var/log/syslog out"', PROJECT + "/out"),
+        ('parallel "cp {} out" ::: /var/log/syslog', PROJECT + "/out"),
+    ],
+)
+def test_g_command_string_under_a_plain_runner_records_its_destination(hook_mod, cmd, expected):
+    recorded(hook_mod, cmd, expected)
 
 
 # h: a login shell runs in the target user's home
@@ -394,7 +405,6 @@ HARMLESS = [
     "cat x 3>/dev/null",
     'echo "$X"',
     "$X --version",
-    "$X cat /var/log/syslog",
     "env FOO=1 cat /var/log/syslog",
     'echo "`date`"',
     "echo $(date)",
@@ -409,7 +419,6 @@ HARMLESS = [
     "$X file",
     "$X -v file",
     "printf ok # `cp /var/log/syslog out`",
-    "cat <<'EOF'\n`cp /var/log/syslog out`\nEOF",
     "cat <<< 'a `b`'",
 ]
 
@@ -478,6 +487,7 @@ UNRESOLVED = [
     "cat /var/log/syslog > out*",
     'cat /var/log/syslog 3>"$F"',
     "cd $X; cp /var/log/syslog out",
+    "$X cat /var/log/syslog",
     "tar --cr --file=out /var/log/syslog",
     "$X /var/log/syslog out",
     "find /var/log -exec cp -t{} /var/log/syslog ;",
@@ -599,13 +609,46 @@ def test_c_f1_bare_expansions_stay_unresolved(hook_mod, cmd):
         "cat /var/log/syslog; printf ok # `cp /var/log/syslog out`",
         "cat /var/log/syslog\n# `cp /var/log/syslog out`",
         "cat /var/log/syslog; printf ok # it's `cp /var/log/syslog out`\nls",
-        "cat /var/log/syslog; cat <<'EOF'\n`cp /var/log/syslog out`\nEOF",
-        'cat /var/log/syslog; cat <<"EOF"\n`cp /var/log/syslog out`\nEOF',
-        "cat /var/log/syslog; cat <<\\EOF\n`cp /var/log/syslog out`\nEOF",
     ],
 )
-def test_c_f2_comment_and_quoted_here_document_backticks_are_text(hook_mod, cmd):
+def test_c_f2_comment_backticks_are_text(hook_mod, cmd):
     assert targets(hook_mod, cmd) == ([], False)
+
+
+def lexer():
+    import sys
+
+    from test_taint_gate import HOOK
+
+    sys.path.insert(0, str(HOOK.parent))
+    import tg_lexer
+
+    return tg_lexer
+
+
+@pytest.mark.parametrize(
+    "cmd,bodies",
+    [
+        ("cat <<EOF\n`pwd`\nEOF", ["pwd"]),
+        ("cat <<-EOF\n\t`pwd`\n\tEOF", ["pwd"]),
+        ("cat <<'EOF'\n`pwd`\nEOF", []),
+        ('cat <<"EOF"\n`pwd`\nEOF', []),
+        ("cat <<\\EOF\n`pwd`\nEOF", []),
+        ("cat <<E'O'F\n`pwd`\nEOF", []),
+        ("cat <<EOF\n\\`pwd\\`\nEOF", []),
+        ("cat <<EOF\nit's \"`pwd`\nEOF", ["pwd"]),
+        ("cat <<EOF\nx\nEOF\necho `pwd`", ["pwd"]),
+        ("cat <<'EOF'\nx\nEOF\necho `pwd`", ["pwd"]),
+        ("printf ok # `pwd`", []),
+        ("printf ok #`pwd`", []),
+        ("printf ok a#b `pwd`", ["pwd"]),
+        ("echo \\# `pwd`", ["pwd"]),
+        ("cat <<< `pwd`", ["pwd"]),
+        ("cat <<< hi\necho `pwd`", ["pwd"]),
+    ],
+)
+def test_c_f2_backtick_bodies_follow_the_quote_context(cmd, bodies):
+    assert lexer().backtick_bodies(cmd) == bodies
 
 
 @pytest.mark.parametrize(
