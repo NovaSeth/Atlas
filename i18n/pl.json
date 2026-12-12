@@ -20,6 +20,9 @@
   "atlas.passwd_unreadable": "nie mozna odczytac {path}: {error}",
   "patrol.report_header": "NEW REPORT ({bridge}) - to be sent to the human:",
   "patrol.section_message": "Patrol: nowa lub zmieniona sekcja alarmu: {section}",
+  "patrol.undelivered_count": "{count} niedostarczonych raportów zachowano obok REPORT-TO-SEND, każdy to starszy raport, który zastąpił nowszy:",
+  "patrol.undelivered_more": "... i {count} więcej",
+  "patrol.undelivered_clear": "Dostarcz każdy człowiekowi, potem usuń go poleceniem atlas.py delivered <64 znaki hex z nazwy pliku>; polecenie sprawdza zawartość ponownie.",
 
   "atlas.packages_more": "(… i {count} więcej zmian w pakietach)",
   "atlas.certs_measure_failed": "certy: pomiar nie powiodl sie ({error})",
@@ -121,7 +124,7 @@
   "atlas.delivered_raced": "REPORT-TO-SEND zmienił się w trakcie oznaczania jako dostarczony; plik zostawiono, najpierw dostarcz nową treść",
   "atlas.delivered_usage": "użycie: atlas.py delivered <sha256 dostarczonego raportu, co najmniej 12 cyfr hex> (sha256sum REPORT-TO-SEND)",
   "atlas.delivered_mismatch": "REPORT-TO-SEND zmienił się od dostarczenia; plik zostawiono, przeczytaj i dostarcz aktualny",
-  "atlas.delivered_kept": "niedostarczony raport zachowano jako {name}: dostarcz go, potem usuń ręcznie",
+  "atlas.delivered_kept": "niedostarczony raport zachowano jako {name}: dostarcz go, potem uruchom atlas.py delivered <jego sha256, 64 znaki hex z nazwy pliku>",
   "atlas.delivered_retained": "nie udało się usunąć pliku tymczasowego dostarczonego raportu {name}; usunie go następne uruchomienie delivered",
   "atlas.delivered_unreadable": "{name} zostawiono na miejscu: nie dało się go odczytać jako zwykły plik ani odłożyć; sprawdź ręcznie"
 }

@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""The report archive: a report waiting for the human is never silently replaced or discarded (D-AM-47, D-AM-48).
+
+REPORT-TO-SEND is the one report waiting in the state directory. Before it is replaced (the patrol publishes a
+new one) or restored next to a newer one (`atlas.py delivered`), its bytes are kept as
+REPORT-TO-SEND.undelivered.<sha256 of those bytes> (a taken name holding other bytes gets .1 .. .4). At most
+SENTINEL_UNDELIVERED_KEEP archives are kept (default 20, the newest by mtime); every pruned archive is named in
+drift.log. Nothing here follows a symlink, and nothing writes outside the state directory.
+
+    reports.py publish <state dir> <temp name>   archive what REPORT-TO-SEND holds, then put the temp file in its place
+                                                 (the patrol calls this; stdlib only, no catalog, no bus)
+"""
+
+import errno
+import hashlib
+import os
+import re
+import stat
+import sys
+from datetime import UTC, datetime
+
+REPORT = "REPORT-TO-SEND"
+ARCHIVE_PREFIX = REPORT + ".undelivered."
+ARCHIVE_RE = re.compile(r"REPORT-TO-SEND\.undelivered\.([0-9a-f]{64})(?:\.[1-4])?")  # the archive names, exactly
+ARCHIVE_TRIES = 5  # the archive name, then .1 .. .4
+DEFAULT_KEEP = 20
+KEEP_ENV = "SENTINEL_UNDELIVERED_KEEP"
+
+
+def read_regular(path):
+    """Bytes of a regular file, never through a symlink and never blocking on a fifo (D-AM-40); OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        return f.read()
+
+
+def same_bytes(path, raw):
+    """True when `path` is a regular file (never through a symlink) holding exactly `raw`."""
+    try:
+        return raw is not None and read_regular(path) == raw
+    except OSError:
+        return False
+
+
+def copy_archive(path, dest):
+    """A private copy of a regular file with its mode and mtime, for a file system that cannot link (never a symlink)."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path)
+        data = src.read()
+    out = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(out, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+        os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        _quiet_unlink(dest)
+        raise
+
+
+def _quiet_unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _private(base, kind):
+    return os.path.join(base, ".%s.%s.%d.%s" % (REPORT, kind, os.getpid(), os.urandom(6).hex()))
+
+
+def archive_file(base, path, log=None):
+    """Keep the bytes of the regular file `path` as REPORT-TO-SEND.undelivered.<sha256>; return the archive's path.
+    The archive is made from the bytes it is named after: `path` is hard-linked (copied when it cannot be linked) to
+    a private name in `base`, THAT is read and hashed, and only then it gets the final name, never over another file
+    (a taken name is reused only when it holds the same bytes, else .1 .. .4). The mode of `path` is kept. OSError
+    when it cannot be done; `path` itself is never changed."""
+    priv = _private(base, "arch")
+    try:
+        try:
+            os.link(path, priv, follow_symlinks=False)
+        except OSError:
+            copy_archive(path, priv)
+        raw = read_regular(priv)  # a symlink that was linked above fails here: never followed
+        tag = hashlib.sha256(raw).hexdigest()
+        for i in range(ARCHIVE_TRIES):
+            cand = os.path.join(base, "%s%s%s" % (ARCHIVE_PREFIX, tag, ".%d" % i if i else ""))
+            try:
+                os.link(priv, cand, follow_symlinks=False)
+            except FileExistsError:
+                if same_bytes(cand, raw):
+                    return cand  # the same report is already kept under this name
+                continue  # another report holds this name
+            return cand
+        raise OSError(errno.EEXIST, "no free archive name", path)
+    finally:
+        _quiet_unlink(priv)
+
+
+def keep_limit():
+    """D-AM-48: how many archives are kept; an integer >= 1 in SENTINEL_UNDELIVERED_KEEP, else 20."""
+    try:
+        n = int(os.environ.get(KEEP_ENV, ""))
+    except ValueError:
+        return DEFAULT_KEEP
+    return n if n >= 1 else DEFAULT_KEEP
+
+
+def list_archives(base):
+    """[(mtime_ns, name)] of the archives in `base`, oldest first: exact names, regular files, never a symlink."""
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        if not ARCHIVE_RE.fullmatch(name):
+            continue
+        try:
+            st = os.lstat(os.path.join(base, name))
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            found.append((st.st_mtime_ns, name))
+    return sorted(found)
+
+
+def prune(base, log):
+    """D-AM-48: keep the newest `keep_limit()` archives; each one removed is named in drift.log (its name carries
+    the sha256) before the unlink, and one that cannot be removed is named too."""
+    limit = keep_limit()
+    found = list_archives(base)
+    for _, name in found[: max(0, len(found) - limit)]:
+        log("undelivered report archive pruned (limit %d): %s" % (limit, name))
+        try:
+            os.unlink(os.path.join(base, name))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            log("undelivered report archive not removed (limit %d): %s: %s" % (limit, name, e.strerror or e))
+
+
+def publish(base, tmpname, log):
+    """Put the finished temp file `tmpname` in place of REPORT-TO-SEND without losing the report that waits there.
+    Exit code 0 = published; otherwise the old report was NOT replaced and the new text is kept in the temp file or
+    as an archive (named in drift.log). Order (D-AM-47): the old report is first kept as an archive (a hard link of
+    the very inode); then it is renamed aside (atomic: from then on whatever sits in the slot is ours), the aside file
+    is archived too when it is not the inode just kept, and the new report is linked into the now empty slot without
+    clobbering. A file that appears in the slot in between (a restore of `delivered`) makes the loop archive it too.
+    So the inode that leaves the slot is always archived first, by the process that removes it."""
+    report = os.path.join(base, REPORT)
+    tmp = os.path.join(base, tmpname)
+    try:
+        new = read_regular(tmp)
+    except OSError as e:
+        log("report not published: %s is not readable: %s" % (tmpname, e.strerror or e))
+        return 1
+    made = False
+    rc = 1
+    try:
+        for _ in range(ARCHIVE_TRIES):
+            try:
+                os.link(tmp, report, follow_symlinks=False)  # an empty slot: no clobbering rename
+            except FileExistsError:
+                pass
+            except OSError as e:
+                log("report not published: %s: %s" % (REPORT, e.strerror or e))
+                return 1
+            else:
+                _quiet_unlink(tmp)
+                rc = 0
+                break
+            try:
+                old = read_regular(report)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # a symlink, fifo or unreadable file in the slot: it is not replaced; the new text is kept as an archive
+                try:
+                    kept = archive_file(base, tmp)
+                except OSError as e:
+                    log(
+                        "report not published: %s cannot be read or replaced and %s could not be kept: %s"
+                        % (REPORT, tmpname, e.strerror or e)
+                    )
+                    return 1
+                made = True
+                _quiet_unlink(tmp)
+                log(
+                    "report not published, %s is not a regular file; the new report was kept as %s"
+                    % (REPORT, os.path.basename(kept))
+                )
+                return 1
+            if old != new:
+                try:
+                    kept = archive_file(base, report)
+                except OSError as e:
+                    log(
+                        "report not published: the waiting report could not be kept (%s); the new text stays in %s"
+                        % (e.strerror or e, tmpname)
+                    )
+                    return 1
+                made = True
+                log("undelivered report kept before a new one replaces it: %s" % os.path.basename(kept))
+            aside = _private(base, "aside")
+            try:
+                os.rename(report, aside)
+            except FileNotFoundError:
+                continue
+            try:
+                taken = read_regular(aside)
+                if taken != new and not same_bytes(
+                    os.path.join(base, ARCHIVE_PREFIX + hashlib.sha256(taken).hexdigest()),
+                    taken,
+                ):
+                    kept = archive_file(base, aside)  # not the inode kept above: a report that arrived in between
+                    made = True
+                    log("undelivered report kept before a new one replaces it: %s" % os.path.basename(kept))
+            except OSError as e:
+                # cannot keep what was taken: put it back (never over a newer file) and leave the new text in the temp file
+                try:
+                    os.link(aside, report, follow_symlinks=False)
+                    _quiet_unlink(aside)
+                except OSError:
+                    log(
+                        "report not published: %s was set aside as %s and could not be put back"
+                        % (REPORT, os.path.basename(aside))
+                    )
+                log(
+                    "report not published: the waiting report could not be kept (%s); the new text stays in %s"
+                    % (e.strerror or e, tmpname)
+                )
+                return 1
+            _quiet_unlink(aside)
+        else:
+            log("report not published: %s kept changing; the new text stays in %s" % (REPORT, tmpname))
+            return 1
+        return rc
+    finally:
+        if made:
+            prune(base, log)
+
+
+def _drift_logger(base):
+    def log(text):
+        try:
+            with open(os.path.join(base, "drift.log"), "a", encoding="utf-8") as f:
+                f.write("%s %s\n" % (datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), text))
+        except OSError as e:
+            print("atlas: drift.log line not written: %s" % e, file=sys.stderr)
+
+    return log
+
+
+def main(argv):
+    os.umask(0o027)
+    if len(argv) != 4 or argv[1] != "publish" or "/" in argv[3]:
+        print(
+            "usage: reports.py publish <state dir> <temp name in that directory>",
+            file=sys.stderr,
+        )
+        return 2
+    base = os.path.abspath(argv[2])
+    return publish(base, argv[3], _drift_logger(base))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
