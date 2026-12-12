@@ -388,6 +388,64 @@ class Once(unittest.TestCase):
         self.assertEqual(len(out2), 1, out2)
         self.assertIn("second thing", out2[0])
 
+    # B-AM-17 (D-AM-48): an archive of an undelivered report is announced with the same change detection
+
+    ARCH = "REPORT-TO-SEND.undelivered."
+
+    def archive(self, name):
+        p = self.atlas / name
+        p.write_text("old report\n")
+        return p
+
+    def test_15_a_new_archive_prints_one_line_naming_it(self):
+        self.archive(self.ARCH + "a" * 64)
+        p = self.run_to_exit("--once")
+        lines = self.out(p)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("UNDELIVERED REPORT archive: " + self.ARCH + "a" * 64, lines[0])
+        self.assertIn("(1 waiting)", lines[0])
+
+    def test_16_rearm_with_the_same_archive_is_silent_and_a_second_archive_prints(self):
+        self.archive(self.ARCH + "a" * 64)
+        self.run_to_exit("--once")
+        p2 = self.start("--once")
+        time.sleep(4)
+        self.assertIsNone(p2.poll(), "the same archive must not end the run")
+        self.assertEqual(self.out(p2), [])
+        p2.kill()
+        p2.wait()
+        self.archive(self.ARCH + "b" * 64)
+        p3 = self.run_to_exit("--once")
+        lines = self.out(p3)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(self.ARCH + "b" * 64, lines[0])
+        self.assertIn("(2 waiting)", lines[0])
+
+    def test_17_reset_repeats_a_standing_archive(self):
+        self.archive(self.ARCH + "a" * 64)
+        self.run_to_exit("--once")
+        p = self.run_to_exit("--once", "--reset")
+        self.assertEqual(len(self.out(p)), 1)
+
+    def test_18_hostile_and_foreign_names_are_ignored_and_never_printed(self):
+        for name in (
+            self.ARCH + "$(touch pwned)",
+            self.ARCH + "\x1b[31mred",
+            self.ARCH + "a" * 63,
+            self.ARCH + "a" * 64 + ".9",
+            self.ARCH + "A" * 64,
+        ):
+            self.archive(name)
+        (self.atlas / (self.ARCH + "c" * 64)).symlink_to(self.d / "esc.log")
+        self.set_alert("only the alert")
+        p = self.run_to_exit("--once")
+        lines = self.out(p)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertNotIn("UNDELIVERED", lines[0])
+        self.assertNotIn("pwned", lines[0])
+        self.assertNotIn("\x1b", lines[0])
+        self.assertFalse((self.d / "pwned").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

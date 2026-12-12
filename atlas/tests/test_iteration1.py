@@ -55,7 +55,7 @@ def write_atomic(path, text):
 def link_libs(d):
     """The shared helpers next to a copied script: symlinks, so i18n.py still finds the real catalogs
     (it resolves its own path) and the copy never carries a stale helper."""
-    for n in ("lib.sh", "i18n.py", "envfile.py"):
+    for n in ("lib.sh", "i18n.py", "envfile.py", "reports.py"):
         os.symlink(ATLAS / n, Path(d) / n)
 
 
