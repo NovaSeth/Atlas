@@ -40,7 +40,12 @@ def test_a_link_name_is_recorded(hook_mod, cmd, expected):
 
 
 @pytest.mark.parametrize(
-    "cmd", ['ln -s /var/log/syslog "$D"', "ln -s /var/log/syslog out*", "ln -s /var/log/syslog -t $D"]
+    "cmd",
+    [
+        'ln -s /var/log/syslog "$D"',
+        "ln -s /var/log/syslog out*",
+        "ln -s /var/log/syslog -t $D",
+    ],
 )
 def test_a_link_name_that_cannot_be_resolved_is_unresolved(hook_mod, cmd):
     unresolved_(hook_mod, cmd)
@@ -140,7 +145,6 @@ def test_c_find_writes_that_cannot_be_resolved_are_unresolved(hook_mod, cmd):
         "cat %s <>out",
         "cat %s 3>>out",
         "cat %s 3<>out",
-        "cat %s {fd}>out",
         "cat %s 3>|out",
         "cat %s &>>out",
         "cat %s 2>>out",
@@ -148,6 +152,12 @@ def test_c_find_writes_that_cannot_be_resolved_are_unresolved(hook_mod, cmd):
     ],
 )
 def test_d_every_redirect_that_opens_a_file_for_writing_is_recorded(hook_mod, cmd):
+    recorded(hook_mod, cmd % LOG, PROJECT + "/out")
+
+
+# Control rows: these passed on the base too (the base already recorded `{fd}>out`); they pin the behaviour, not a RED.
+@pytest.mark.parametrize("cmd", ["cat %s {fd}>out"])
+def test_d_control_named_descriptor_redirect_was_already_recorded(hook_mod, cmd):
     recorded(hook_mod, cmd % LOG, PROJECT + "/out")
 
 
@@ -165,8 +175,14 @@ def test_d_redirect_to_a_word_that_expands_is_unresolved(hook_mod, cmd):
         ("echo `cat /var/log/syslog`", "echo $(cat /var/log/syslog)"),
         ('echo "`cat /var/log/syslog`"', 'echo "$(cat /var/log/syslog)"'),
         ("x=`cat /var/log/syslog`", "x=$(cat /var/log/syslog)"),
-        ("echo `echo \\`cat /var/log/syslog\\``", "echo $(echo $(cat /var/log/syslog))"),
-        ("ls; echo `grep x /var/log/syslog | head -1`", "ls; echo $(grep x /var/log/syslog | head -1)"),
+        (
+            "echo `echo \\`cat /var/log/syslog\\``",
+            "echo $(echo $(cat /var/log/syslog))",
+        ),
+        (
+            "ls; echo `grep x /var/log/syslog | head -1`",
+            "ls; echo $(grep x /var/log/syslog | head -1)",
+        ),
     ],
 )
 def test_e_backticks_are_a_source_like_dollar_parentheses(hook_mod, tick, dollar):
@@ -387,6 +403,14 @@ HARMLESS = [
     "ln --help",
     "head -n 5 /var/log/syslog",
     "echo '`cat /var/log/syslog`'",
+    "tar --list --verbose --file=x.tar",
+    "tar tf x.tar | head",
+    "if true; then cat /var/log/syslog; fi",
+    "$X file",
+    "$X -v file",
+    "printf ok # `cp /var/log/syslog out`",
+    "cat <<'EOF'\n`cp /var/log/syslog out`\nEOF",
+    "cat <<< 'a `b`'",
 ]
 
 
@@ -425,6 +449,16 @@ WRITING = [
     ('cat /var/log/syslog; echo "`cp /var/log/syslog out`"', PROJECT + "/out"),
     ("bash -c 'cp /var/log/syslog out'", PROJECT + "/out"),
     ("find /var/log -type f | tar -cf out -T -", PROJECT + "/out"),
+    ('printf hello > "notes[1].txt"', PROJECT + "/notes[1].txt"),
+    ("printf hello > 'a b$c.txt'", PROJECT + "/a b$c.txt"),
+    ("printf hello > a\\*b", PROJECT + "/a*b"),
+    ('cp x "odd{1}.txt"', PROJECT + "/odd{1}.txt"),
+    ("if true; then cp /var/log/syslog out; fi", PROJECT + "/out"),
+    ("{ cp /var/log/syslog out; }", PROJECT + "/out"),
+    ('su - root -c "cp /var/log/syslog /tmp/out"', "/tmp/out"),
+    ('setsid sh -c "cp /var/log/syslog /tmp/out"', "/tmp/out"),
+    ("cat /var/log/syslog; cat <<< `cp /var/log/syslog out`", PROJECT + "/out"),
+    ("gtar cf out /var/log/syslog", PROJECT + "/out"),
 ]
 UNRESOLVED = [
     "$X cp /var/log/syslog out",
@@ -444,6 +478,12 @@ UNRESOLVED = [
     "cat /var/log/syslog > out*",
     'cat /var/log/syslog 3>"$F"',
     "cd $X; cp /var/log/syslog out",
+    "tar --cr --file=out /var/log/syslog",
+    "$X /var/log/syslog out",
+    "find /var/log -exec cp -t{} /var/log/syslog ;",
+    'printf hello > "$D"',
+    "printf hello > {a,b}",
+    "cp x ~user/o",
 ]
 
 
@@ -503,3 +543,291 @@ def test_hook_b_tar_archive_is_recorded_and_stays_tainted(gate):
 def test_hook_j_literal_backticks_are_not_denied(gate):
     assert gate.bash(FINDING) == "allow"
     assert gate.tainted()
+
+
+# Fix round 1 (T-AM-19 fix r1)
+
+# C-F1: a quoted or escaped metacharacter in a destination is a literal name; a bare one expands
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ('printf hello > "notes[1].txt"', PROJECT + "/notes[1].txt"),
+        ("printf hello > 'a b$c.txt'", PROJECT + "/a b$c.txt"),
+        ("printf hello > a\\*b", PROJECT + "/a*b"),
+        ('cp x "odd{1}.txt"', PROJECT + "/odd{1}.txt"),
+        ('cat x | tee "t[1]"', PROJECT + "/t[1]"),
+        ('ln -s /var/log/syslog "l[1]"', PROJECT + "/l[1]"),
+        ('dd if=x of="o[1]"', PROJECT + "/o[1]"),
+        ('sort -o "s?" x', PROJECT + "/s?"),
+        ('cat x > "~/q"', PROJECT + "/~/q"),
+        ("cat x > ~/q", None),
+    ],
+)
+def test_c_f1_quoted_or_escaped_metacharacters_are_a_literal_name(hook_mod, cmd, expected):
+    found, unresolved = targets(hook_mod, cmd)
+    assert unresolved is False, (cmd, found)
+    assert len(found) == 1 and (expected is None or found == [expected]), (cmd, found)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'printf hello > "$D"',
+        "printf hello > $D",
+        "printf hello > out*",
+        'printf hello > "$(pwd)/o"',
+        "cp x ~user/o",
+        "printf hello > {a,b}",
+        "printf hello > a?b",
+        "printf hello > a[12]b",
+        'printf hello > "a"$D',
+        'cp x "$D"',
+    ],
+)
+def test_c_f1_bare_expansions_stay_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+# C-F2 / S-F1: backticks after a comment, in a here-document, after a here-string
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat /var/log/syslog; printf ok # `cp /var/log/syslog out`",
+        "cat /var/log/syslog\n# `cp /var/log/syslog out`",
+        "cat /var/log/syslog; printf ok # it's `cp /var/log/syslog out`\nls",
+        "cat /var/log/syslog; cat <<'EOF'\n`cp /var/log/syslog out`\nEOF",
+        'cat /var/log/syslog; cat <<"EOF"\n`cp /var/log/syslog out`\nEOF',
+        "cat /var/log/syslog; cat <<\\EOF\n`cp /var/log/syslog out`\nEOF",
+    ],
+)
+def test_c_f2_comment_and_quoted_here_document_backticks_are_text(hook_mod, cmd):
+    assert targets(hook_mod, cmd) == ([], False)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "cat /var/log/syslog; printf ok a#b `cp /var/log/syslog out`",
+        "cat /var/log/syslog; printf ok \\ # `cp /var/log/syslog out`",
+        'cat /var/log/syslog; printf ok "x"# `cp /var/log/syslog out`',
+        "cat /var/log/syslog; echo $# `cp /var/log/syslog out`",
+        "cat /var/log/syslog; # c\necho `cp /var/log/syslog out`",
+        "cat /var/log/syslog; cat <<EOF\n`cp /var/log/syslog out`\nEOF",
+        "cat /var/log/syslog; cat <<-EOF\n\t`cp /var/log/syslog out`\n\tEOF",
+        "cat /var/log/syslog; cat <<EOF\nit's `cp /var/log/syslog out`\nEOF",
+        "cat /var/log/syslog; cat <<EOF\nx\nEOF\necho `cp /var/log/syslog out`",
+        "cat /var/log/syslog; cat <<< `cp /var/log/syslog out`",
+        "cat /var/log/syslog\ncat <<< hi\necho `cp /var/log/syslog out`",
+        'cat /var/log/syslog; cat <<< "`cp /var/log/syslog out`"',
+    ],
+)
+def test_c_f2_executable_backticks_are_found(hook_mod, cmd):
+    recorded(hook_mod, cmd, PROJECT + "/out")
+
+
+def test_s_f1_here_string_is_not_a_here_document(hook_mod):
+    assert targets(hook_mod, "cat /var/log/syslog; cat <<< `cp /var/log/syslog out`") == ([PROJECT + "/out"], False)
+
+
+# S-F2: GNU tar accepts any unique prefix of a long option
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "tar --cr --file=out %s" % LOG,
+        "tar --ap --file=out %s" % LOG,
+        "tar --fi=out -c %s" % LOG,
+        "tar --crea --fil out %s" % LOG,
+        "tar --totally-unknown -cf out %s" % LOG,
+        "tar -cf out --index-file=idx %s" % LOG,
+        "tar -cf out --listed-incremental=snap %s" % LOG,
+        "tar -cf out -g snap %s" % LOG,
+    ],
+)
+def test_s_f2_an_unknown_or_abbreviated_tar_option_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("tar --verbose --gzip --create --file=out %s" % LOG, PROJECT + "/out"),
+        ("tar --create --exclude=*.o --file out %s" % LOG, PROJECT + "/out"),
+        ("bsdtar -cf out %s" % LOG, PROJECT + "/out"),
+        ("gtar cf out %s" % LOG, PROJECT + "/out"),
+        ("gtar --create --file=out %s" % LOG, PROJECT + "/out"),
+    ],
+)
+def test_s_f2_known_tar_options_and_tar_names_are_recorded(hook_mod, cmd, expected):
+    recorded(hook_mod, cmd, expected)
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "tar tf x.tar",
+        "tar --list -f x",
+        "tar -tvf x",
+        "tar --list --verbose --file=x.tar",
+        "bsdtar tf x.tar",
+    ],
+)
+def test_s_f2_tar_listing_stays_clean(hook_mod, cmd):
+    assert targets(hook_mod, cmd) == ([], False)
+
+
+# S-F3: only a wrapper that changes the root or the mount namespace makes a nested destination unresolved
+
+PLAIN_WRAPPERS = [
+    "busybox",
+    "chpst",
+    "chrt",
+    "eatmydata",
+    "fakeroot",
+    "flock",
+    "ltrace",
+    "numactl",
+    "parallel",
+    "pkexec",
+    "runcon",
+    "runuser",
+    "setarch",
+    "setpriv",
+    "setsid",
+    "sg",
+    "strace",
+    "su",
+    "taskset",
+    "unbuffer",
+    "watch",
+    "xargs",
+]
+
+
+@pytest.mark.parametrize("wrapper", PLAIN_WRAPPERS)
+def test_s_f3_absolute_nested_destination_under_a_plain_wrapper_is_recorded(hook_mod, wrapper):
+    recorded(hook_mod, '%s sh -c "cp /var/log/syslog /tmp/out"' % wrapper, "/tmp/out")
+    recorded(hook_mod, "%s sh <<EOF\ncp /var/log/syslog /tmp/out\nEOF" % wrapper, "/tmp/out")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'su - root -c "cp /var/log/syslog /tmp/out"',
+        'setsid sh -c "cp /var/log/syslog /tmp/out"',
+        'sudo -i sh -c "cp /var/log/syslog /tmp/out"',
+    ],
+)
+def test_s_f3_the_reported_commands_record_the_absolute_destination(hook_mod, cmd):
+    recorded(hook_mod, cmd, "/tmp/out")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        'su - root -c "cp /var/log/syslog out"',
+        'su -l root -c "cp /var/log/syslog out"',
+        "sudo -i sh -c 'cp /var/log/syslog out'",
+    ],
+)
+def test_s_f3_relative_destination_under_a_login_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "chroot",
+        "nsenter",
+        "unshare",
+        "systemd-run",
+        "run0",
+        "bwrap",
+        "firejail",
+        "proot",
+        "capsh",
+    ],
+)
+def test_s_f3_root_and_namespace_changers_stay_unresolved(hook_mod, wrapper):
+    found, unresolved = targets(hook_mod, '%s sh -c "cp /var/log/syslog /tmp/out"' % wrapper)
+    assert unresolved is True and "/tmp/out" not in found
+
+
+# S-F4: find -exec cp -t{}
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "find /var/log -type d -exec cp -t{} /var/log/syslog ;",
+        "find /var/log -type d -exec cp -t {} /var/log/syslog ;",
+        "find /var/log -type d -exec cp --target-directory={} /var/log/syslog ;",
+        "find /var/log -type d -exec cp -vt{} /var/log/syslog \\;",
+        "find /var/log -type d -exec cp --target-directory {} /var/log/syslog \\;",
+    ],
+)
+def test_s_f4_find_exec_target_directory_placeholder_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+# S-F5: a program word that is an expansion, with two or more operands
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "$X /var/log/syslog out",
+        "${X:-cp} /var/log/syslog out",
+        "env $X a b",
+        "$X a b c",
+        '"$X" /var/log/syslog out',
+        "sudo $X /var/log/syslog out",
+    ],
+)
+def test_s_f5_variable_program_with_two_operands_is_unresolved(hook_mod, cmd):
+    unresolved_(hook_mod, cmd)
+
+
+@pytest.mark.parametrize("cmd", ["$X --version", "$X", "$X file", "$X -v file", "env $X", "$X --opt=a"])
+def test_s_f5_variable_program_with_fewer_operands_stays_clean(hook_mod, cmd):
+    assert targets(hook_mod, cmd) == ([], False)
+
+
+# S-F6: a shell keyword before the program does not hide the writer
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "if true; then cp /var/log/syslog out; fi",
+        "! cp /var/log/syslog out",
+        "{ cp /var/log/syslog out; }",
+        "while true; do ln -s /var/log/syslog out; done",
+        "until false; do tar -cf out /var/log/syslog; done",
+        "for x in a b; do cp /var/log/syslog out; done",
+        "if false; then true; else cp /var/log/syslog out; fi",
+        "if true; then find /var/log -fprint out; fi",
+        "if true; then cat /var/log/syslog 3>out; fi",
+        "time cp /var/log/syslog out",
+        "if true; then sudo cp /var/log/syslog out; fi",
+    ],
+)
+def test_s_f6_shell_keywords_before_the_program_are_skipped(hook_mod, cmd):
+    recorded(hook_mod, cmd, PROJECT + "/out")
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "if true; then cat /var/log/syslog; fi",
+        "for x in a b; do echo $x; done",
+        "while read l; do echo $l; done",
+    ],
+)
+def test_s_f6_keywords_around_a_reader_stay_clean(hook_mod, cmd):
+    assert targets(hook_mod, cmd) == ([], False)
