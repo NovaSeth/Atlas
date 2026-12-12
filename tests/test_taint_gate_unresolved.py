@@ -994,7 +994,6 @@ def test_s4_f4_substitution_in_an_argument_or_with_one_operand_stays_clean(hook_
         ("mv -tout a", PROJECT + "/out/a"),
         ("install -tout a", PROJECT + "/out/a"),
         ("ln -s -tout /var/log/syslog", PROJECT + "/out/syslog"),
-        ("cp -vtout a", PROJECT + "/out/a"),
     ],
 )
 def test_s4_f5_attached_target_directory_is_recorded(hook_mod, cmd, expected):
@@ -1098,3 +1097,42 @@ def test_c3_f9_here_document_for_a_shell_with_an_expansion_is_unresolved(hook_mo
 def test_c3_f9_substitution_in_a_here_document_body_is_judged_fully(hook_mod):
     recorded(hook_mod, "cat <<EOF\n$(tar -cf out /var/log/syslog)\nEOF", PROJECT + "/out")
     unresolved_(hook_mod, "cat <<EOF\n`tar -cf $archive input`\nEOF")
+
+
+# R6-F1: `-tVALUE` is read only for cp, mv and install, and only when the option word starts with `-t`. Every other
+# form (a `t` later in a cluster, rsync, scp) keeps the base result.
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        "rsync -rtv /var/log/syslog out",
+        "rsync -tz /var/log/syslog out",
+        "rsync -avtz /var/log/syslog out",
+        "scp -tp /var/log/syslog out",
+        "install -owww-data /var/log/syslog out",
+    ],
+)
+def test_r6_f1_t_in_another_option_keeps_the_base_destination(hook_mod, cmd):
+    assert targets(hook_mod, cmd) == ([PROJECT + "/out"], False)
+
+
+def test_r6_f1_t_later_in_a_cluster_keeps_the_base_result(hook_mod):
+    assert targets(hook_mod, "cp -vtout a") == ([], False)
+
+
+@pytest.mark.parametrize(
+    "cmd,expected",
+    [
+        ("cp -tout /var/log/syslog", [PROJECT + "/out/syslog"]),
+        ("mv -tout a", [PROJECT + "/out/a"]),
+        ("install -tout a", [PROJECT + "/out/a"]),
+        ("cp -t out a", [PROJECT + "/out/a"]),
+    ],
+)
+def test_r6_f1_attached_target_of_cp_mv_install_is_still_read(hook_mod, cmd, expected):
+    assert targets(hook_mod, cmd) == (expected, False)
+
+
+def test_r6_f1_attached_expanding_target_stays_unresolved(hook_mod):
+    unresolved_(hook_mod, "cp -t$D a")
