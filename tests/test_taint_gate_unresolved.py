@@ -39,7 +39,9 @@ def test_a_link_name_is_recorded(hook_mod, cmd, expected):
     recorded(hook_mod, cmd, expected)
 
 
-@pytest.mark.parametrize("cmd", ['ln -s /var/log/syslog "$D"', "ln -s /var/log/syslog out*", "ln -s /var/log/syslog -t $D"])
+@pytest.mark.parametrize(
+    "cmd", ['ln -s /var/log/syslog "$D"', "ln -s /var/log/syslog out*", "ln -s /var/log/syslog -t $D"]
+)
 def test_a_link_name_that_cannot_be_resolved_is_unresolved(hook_mod, cmd):
     unresolved_(hook_mod, cmd)
 
@@ -320,7 +322,7 @@ def test_j_single_quoted_backticks_are_literal_text(hook_mod):
     "cmd",
     [
         "cat /var/log/syslog; echo \\`docker cp c:/tmp/input -\\`",
-        "cat /var/log/syslog; echo \"\\`docker cp c:/tmp/input -\\`\"",
+        'cat /var/log/syslog; echo "\\`docker cp c:/tmp/input -\\`"',
         "cat /var/log/syslog; echo 'a' '`docker cp c:/tmp/input -`' 'b'",
         "cat /var/log/syslog; echo it\\'s '`docker cp c:/tmp/input -`'",
         "cat /var/log/syslog; cat <<'EOF'\nit's `docker cp c:/tmp/input -`\nEOF",
@@ -336,7 +338,7 @@ def test_j_escaped_and_quoted_backticks_stay_clean(hook_mod, cmd):
         "cat /var/log/syslog; echo `docker cp c:/tmp/input -`",
         'cat /var/log/syslog; echo "`docker cp c:/tmp/input -`"',
         "cat /var/log/syslog; echo 'it' `docker cp c:/tmp/input -`",
-        "cat /var/log/syslog; echo \"it's\" `docker cp c:/tmp/input -`",
+        'cat /var/log/syslog; echo "it\'s" `docker cp c:/tmp/input -`',
         "cat /var/log/syslog; echo `echo \\`docker cp c:/tmp/input -\\``",
     ],
 )
@@ -374,7 +376,7 @@ HARMLESS = [
     "cat x >/dev/null 2>&1",
     "cat x 3>&-",
     "cat x 3>/dev/null",
-    "echo \"$X\"",
+    'echo "$X"',
     "$X --version",
     "$X cat /var/log/syslog",
     "env FOO=1 cat /var/log/syslog",
@@ -420,7 +422,7 @@ WRITING = [
     ("sudo -i cp /var/log/syslog /tmp/out", "/tmp/out"),
     ("docker cp c:/var/log/x /tmp/y", "/tmp/y"),
     ("cat /var/log/syslog; echo `cp /var/log/syslog out`", PROJECT + "/out"),
-    ("cat /var/log/syslog; echo \"`cp /var/log/syslog out`\"", PROJECT + "/out"),
+    ('cat /var/log/syslog; echo "`cp /var/log/syslog out`"', PROJECT + "/out"),
     ("bash -c 'cp /var/log/syslog out'", PROJECT + "/out"),
     ("find /var/log -type f | tar -cf out -T -", PROJECT + "/out"),
 ]
