@@ -424,6 +424,7 @@ class TestFixRound1Publish(PatrolCase):
 
     def test_a_stage_sharing_the_waiting_report_inode_is_never_truncated(self):  # C-F1
         self.report.write_text(OLD)
+        os.utime(self.report, (1000, 1000))  # a stage without a pid counts as dead only when older than 1 hour
         os.link(self.report, self.state / "REPORT-TO-SEND.tmp")  # the old fixed stage name
         os.link(self.report, self.state / ".REPORT-TO-SEND.new.stale0")
         self.bridge("fresh body\n")
@@ -443,6 +444,7 @@ class TestFixRound1Publish(PatrolCase):
     def test_another_stale_stage_is_archived_then_removed(self):  # C-F1
         rep = load_reports()
         (self.state / ".REPORT-TO-SEND.new.stale1").write_text(OLD)
+        os.utime(self.state / ".REPORT-TO-SEND.new.stale1", (1000, 1000))  # older than 1 hour, no pid in the name
         (self.state / "cur").write_text(NEW)
         logs = []
         self.assertEqual(rep.publish(str(self.state), "cur", logs.append), 0)
@@ -453,6 +455,7 @@ class TestFixRound1Publish(PatrolCase):
     def test_a_stale_stage_that_cannot_be_archived_stays_and_is_named(self):  # C-F1
         rep = load_reports()
         (self.state / ".REPORT-TO-SEND.new.stale1").write_text(OLD)
+        os.utime(self.state / ".REPORT-TO-SEND.new.stale1", (1000, 1000))  # older than 1 hour, no pid in the name
         (self.state / "cur").write_text(NEW)
         logs = []
         with mock.patch.object(rep, "archive_file", side_effect=OSError(28, "full")):
@@ -595,6 +598,130 @@ class TestFixRound1Delivered(td.Case):
         rc, _, _ = self.run_verb(sha(OLD), hook=hook)
         self.assertNotEqual(rc, 0)
         self.assertTrue(arch.exists())
+
+
+class TestFixRound2(PatrolCase):
+    """T-AM-18 fix r2: R3-F4 live stages, R4-F2 empty stage, R3-F5 cap, R3-F6 delivered, R3-F7 no-link archive."""
+
+    def stages(self):
+        return sorted(p.name for p in self.state.glob(".REPORT-TO-SEND.new.*"))
+
+    def publish(self, logs=None):
+        rep = load_reports()
+        (self.state / "cur").write_text(NEW)
+        return rep.publish(str(self.state), "cur", (logs if logs is not None else []).append)
+
+    def test_a_stage_of_a_live_run_is_never_recovered(self):  # R3-F4
+        live = self.state / (".REPORT-TO-SEND.new.%d.abc123" % os.getpid())
+        live.write_text(OLD)
+        os.utime(live, (1000, 1000))
+        self.assertEqual(self.publish(), 0)
+        self.assertEqual(live.read_text(), OLD)
+        self.assertEqual(self.archives(), [])
+
+    def test_a_stage_of_a_dead_run_is_archived_then_removed(self):  # R3-F4
+        dead = self.state / ".REPORT-TO-SEND.new.99999999.abc123"
+        dead.write_text(OLD)
+        self.assertEqual(self.publish(), 0)
+        self.assertFalse(dead.exists())
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+
+    def test_a_stage_without_a_pid_is_left_alone_until_it_is_one_hour_old(self):  # R3-F4
+        fresh = self.state / ".REPORT-TO-SEND.new.stale9"
+        fresh.write_text(OLD)
+        self.assertEqual(self.publish(), 0)
+        self.assertTrue(fresh.exists())
+        self.assertEqual(self.archives(), [])
+        os.utime(fresh, (time.time() - 7200, time.time() - 7200))
+        self.report.unlink()
+        self.assertEqual(self.publish(), 0)
+        self.assertFalse(fresh.exists())
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+
+    def test_the_patrol_names_its_stage_with_its_pid(self):  # R3-F4
+        (self.code / "reports.py").unlink()  # a symlink to the real helper: never write through it
+        (self.code / "reports.py").write_text("import sys\nsys.exit(1)\n")  # publishing fails: the stage stays
+        self.bridge("fresh body\n")
+        self.patrol()
+        names = self.stages()
+        self.assertEqual(len(names), 1, names)
+        self.assertRegex(names[0], r"\.REPORT-TO-SEND\.new\.[0-9]+\.[A-Za-z0-9]{6,}")
+
+    def test_an_empty_dead_stage_is_removed_without_an_archive(self):  # R4-F2
+        empty = self.state / ".REPORT-TO-SEND.new.99999999.abc123"
+        empty.write_text("")
+        logs = []
+        self.assertEqual(self.publish(logs), 0)
+        self.assertFalse(empty.exists())
+        self.assertEqual(self.archives(), [])
+        self.assertEqual(len([ln for ln in logs if ".REPORT-TO-SEND.new.99999999.abc123" in ln]), 1, logs)
+
+    def test_the_cap_holds_when_every_archive_of_one_call_is_protected(self):  # R3-F5
+        rep = load_reports()
+        names = []
+        for i in range(2):
+            text = "made %d\n" % i
+            (self.state / (ARCH + sha(text))).write_text(text)
+            names.append(ARCH + sha(text))
+        with mock.patch.dict(os.environ, {"SENTINEL_UNDELIVERED_KEEP": "1"}):
+            rep.prune(str(self.state), lambda s: None, protect=tuple(names))
+        self.assertEqual(self.archives(), [names[1]])
+
+    def test_a_publish_that_makes_two_archives_keeps_exactly_one_at_keep_1(self):  # R3-F5
+        (self.state / ".REPORT-TO-SEND.new.99999999.abc123").write_text("older\n")
+        self.report.write_text(OLD)
+        with mock.patch.dict(os.environ, {"SENTINEL_UNDELIVERED_KEEP": "1"}):
+            self.assertEqual(self.publish(), 0)
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+        self.assertEqual(self.report.read_text(), NEW)
+
+    def test_without_hard_links_the_final_archive_name_is_not_clobbered(self):  # R3-F7
+        rep = load_reports()
+        (self.state / "cur").write_text(OLD)
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "no links")):
+            self.assertEqual(rep.publish(str(self.state), "cur", lambda s: None), 0)
+            (self.state / "cur").write_text(NEW)
+            self.assertEqual(rep.publish(str(self.state), "cur", lambda s: None), 0)
+        self.assertEqual(self.archives(), [ARCH + sha(OLD)])
+        self.assertEqual((self.state / (ARCH + sha(OLD))).read_text(), OLD)
+        self.assertEqual(self.report.read_text(), NEW)
+
+    def test_without_hard_links_a_taken_archive_name_with_other_bytes_gets_a_suffix(self):  # R3-F7
+        rep = load_reports()
+        (self.state / (ARCH + sha(OLD))).write_text("other bytes\n")
+        self.report.write_text(OLD)
+        (self.state / "cur").write_text(NEW)
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "no links")):
+            self.assertEqual(rep.publish(str(self.state), "cur", lambda s: None), 0)
+        self.assertEqual((self.state / (ARCH + sha(OLD))).read_text(), "other bytes\n")
+        self.assertEqual((self.state / (ARCH + sha(OLD) + ".1")).read_text(), OLD)
+
+
+class TestFixRound2Delivered(td.Case):
+    def test_a_recovered_aside_with_the_delivered_sha_is_cleared_not_pruned_first(self):  # R3-F6
+        aside = self.tmp / ".REPORT-TO-SEND.aside.99999999.abc123"
+        aside.write_text(OLD)
+        os.utime(aside, (1000, 1000))
+        other = self.tmp / (ARCH + sha(NEW))
+        other.write_text(NEW)
+        self.env["SENTINEL_UNDELIVERED_KEEP"] = "1"
+        rc, out, _ = self.run_verb(sha(OLD))
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "report delivered")
+        self.assertFalse(aside.exists())
+        self.assertEqual(sorted(p.name for p in self.tmp.glob(ARCH + "*")), [ARCH + sha(NEW)])
+
+    def test_delivered_prunes_once_at_the_end(self):  # R3-F6
+        for i in range(3):
+            text = "old %d\n" % i
+            p = self.tmp / (ARCH + sha(text))
+            p.write_text(text)
+            os.utime(p, (1000 + i, 1000 + i))
+        aside = self.tmp / ".REPORT-TO-SEND.aside.99999999.abc123"
+        aside.write_text(OLD)
+        self.env["SENTINEL_UNDELIVERED_KEEP"] = "2"
+        self.run_verb(sha(NEW))
+        self.assertEqual(len(list(self.tmp.glob(ARCH + "*"))), 2)
 
 
 if __name__ == "__main__":
