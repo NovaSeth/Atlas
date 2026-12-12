@@ -134,6 +134,7 @@ filtered_copy() {   # $1 destination; a checkout without git: the product minus 
            -o -path 'atlas/http-expected.json' -o -path 'atlas/ALERT*' -o -path 'atlas/.ALERT.*' \
            -o -path 'atlas/*.marker' -o -path 'atlas/*.tmp' -o -path 'atlas/events.jsonl*' \
            -o -path atlas/events.lock -o -path atlas/RESIDENT-OFF -o -path atlas/REPORT-TO-SEND \
+           -o -path 'atlas/REPORT-TO-SEND.undelivered.*' -o -path 'atlas/.REPORT-TO-SEND.*' \
            -o -path atlas/bus-sections.state -o -path atlas/drift.log -o -path atlas/heartbeat.log \
            -o \( -path 'atlas/pauses/*' ! -name README.md \) \) -print0 |
         tar -c --no-recursion --null -T - -f -) | tar -x --no-same-owner -C "$1"
