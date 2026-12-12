@@ -191,7 +191,7 @@ def test_e_literal_or_harmless_backticks_are_not_a_source(hook_mod, cmd):
         "env $X cp /var/log/syslog out",
         'env -S "$X cp /var/log/syslog out"',
         "sudo $X cp /var/log/syslog out",
-        "$X tee out",
+        "$X tee out /var/log/syslog",
         "$X mv /var/log/syslog out",
         "`echo cp` /var/log/syslog out",
     ],
