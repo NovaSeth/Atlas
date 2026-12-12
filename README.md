@@ -82,12 +82,12 @@ New to Claude Code, or starting from a blank server? Use the step-by-step [docs/
 The short version for someone who already runs an agent follows.
 
 Install from a signed release tag, not from a branch tip. The repository carries the allowed signers in
-`.github/allowed_signers`; check the tag against them before you run anything as root (`git tag --list` shows the releases; v0.5.1 is the example here):
+`.github/allowed_signers`; check the tag against them before you run anything as root (`git tag --list` shows the releases; v0.5.2 is the example here):
 
 ```bash
 git clone <this repository> atlas && cd atlas
-git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.5.1   # must say: Good "git" signature
-git checkout v0.5.1
+git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag v0.5.2   # must say: Good "git" signature
+git checkout v0.5.2
 sudo ./install.sh --dry-run            # see every action first
 sudo ./install.sh --with-apache --install-cron
 sudoedit /var/lib/atlas/sentinel.env    # set SENTINEL_EMAIL (and whatever else you need)
