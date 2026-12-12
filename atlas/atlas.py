@@ -1409,7 +1409,7 @@ def keep_archive(path):
     name = os.path.basename(kept)
     drift_line("report not delivered, kept next to a newer one: %s" % name)
     print(t("atlas.delivered_kept", name=name), file=sys.stderr)
-    reports.prune(BASE, drift_line)
+    reports.prune(BASE, drift_line, protect=(name,))  # the archive just made is never pruned by this call
     return kept
 
 
@@ -1450,17 +1450,7 @@ def restore_undelivered(tmp, report, raw):
     return True
 
 
-def pid_is_dead(pid):
-    """True when no process has this pid; pids 0 and 1 never are a delivered run, and a pid we may not signal is alive."""
-    if pid <= 1:
-        return True
-    try:
-        os.kill(pid, 0)
-    except (ProcessLookupError, OverflowError, ValueError):
-        return True
-    except OSError:
-        return False
-    return False
+pid_is_dead = reports.pid_is_dead  # one pid rule for the patrol's and this verb's leftovers
 
 
 def remove_done_leftover(tmp, name):
@@ -1503,6 +1493,8 @@ def recover_leftovers(report, given):
         names = sorted(os.listdir(d))
     except OSError:
         return
+    if os.path.abspath(d) == os.path.abspath(BASE) and reports.recover_asides(BASE, drift_line):  # C-F2
+        reports.prune(BASE, drift_line)
     for name in names:
         tmp = os.path.join(d, name)
         if DONE_RE.fullmatch(name):
@@ -1581,7 +1573,8 @@ def matching_archives(given):
 def clear_archive(name, given):
     """Remove one archive whose content was delivered (D-AM-48). Same order as the report (D-AM-40): rename it to a
     private name, re-read and re-verify the sha256 of what was renamed, then unlink it, or put it back without
-    clobbering. True when it is gone."""
+    clobbering. True when it is gone or durably marked `.done.` (D-AM-48: the form `recover_leftovers` removes and
+    never restores), so a failed unlink cannot bring a cleared archive back."""
     path = os.path.join(BASE, name)
     aside = os.path.join(BASE, ".REPORT-TO-SEND.clear.%d.%s" % (os.getpid(), os.urandom(6).hex()))
     try:
@@ -1599,10 +1592,22 @@ def clear_archive(name, given):
         except OSError:
             note_retained(aside, "atlas.delivered_unreadable")
         return False
+    done = os.path.join(BASE, ".REPORT-TO-SEND.done.%d.%s" % (os.getpid(), os.urandom(6).hex()))
     try:
-        os.unlink(aside)
+        os.rename(aside, done)
     except OSError:
-        note_retained(aside, "atlas.delivered_retained")
+        done = aside
+    try:
+        os.unlink(done)
+    except OSError:
+        if done == aside:  # neither marked nor removed: put it back, it is not cleared, and it is named
+            try:
+                os.link(aside, path, follow_symlinks=False)
+            except OSError:
+                pass
+            note_retained(aside, "atlas.delivered_retained")
+            return False
+        note_retained(done, "atlas.delivered_retained")  # marked: the next run removes it, never restores it
     return True
 
 
@@ -1645,6 +1650,8 @@ def cmd_delivered():
     tmp = os.path.join(BASE, ".REPORT-TO-SEND.delivered.%d.%s" % (os.getpid(), os.urandom(6).hex()))
     try:
         os.rename(report, tmp)
+    except FileNotFoundError:  # C-F3: the patrol took the report (and archived it) after the first read
+        return deliver_archives_only(None, given)
     except OSError:
         print(t("atlas.delivered_nothing"), file=sys.stderr)
         return 1
