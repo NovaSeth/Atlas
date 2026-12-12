@@ -1482,7 +1482,7 @@ def restore_aside(tmp, name):
         note_retained(tmp, "atlas.delivered_unreadable")
 
 
-def recover_leftovers(report, given):
+def recover_leftovers(report, given, made=None):
     """A crash between the rename and the unlink/restore of an earlier run leaves its temp file (D-AM-40, B-AM-12).
     A `.done.` file was verified as delivered: it is removed. A `.delivered.` file of a dead run with the delivered
     sha is removed, any other is restored like a raced one; one of a run that is still alive is left alone. A file
@@ -1493,8 +1493,8 @@ def recover_leftovers(report, given):
         names = sorted(os.listdir(d))
     except OSError:
         return
-    if os.path.abspath(d) == os.path.abspath(BASE) and reports.recover_asides(BASE, drift_line):  # C-F2
-        reports.prune(BASE, drift_line)
+    if os.path.abspath(d) == os.path.abspath(BASE) and reports.recover_asides(BASE, drift_line) and made is not None:
+        made.append(True)  # C-F2: the caller prunes once at the end, after it matched the given sha (R3-F6)
     for name in names:
         tmp = os.path.join(d, name)
         if DONE_RE.fullmatch(name):
@@ -1625,6 +1625,15 @@ def deliver_archives_only(raw, given):
 
 
 def cmd_delivered():
+    made = []
+    try:
+        return deliver_verb(made)
+    finally:
+        if made:
+            reports.prune(BASE, drift_line)  # R3-F6: once, after the matching and clearing
+
+
+def deliver_verb(made):
     # D-AM-23: the resident cannot delete in the atlas-owned state dir; this verb runs as the atlas user (same sudoers
     # pattern as ack), deletes only REPORT-TO-SEND, and leaves a trail.
     # T-AM-12 fix r1: the deletion is bound to the sha of the report the resident delivered, so a report the patrol
@@ -1639,7 +1648,7 @@ def cmd_delivered():
         print(t("atlas.delivered_usage"), file=sys.stderr)
         return 2
     report = os.path.join(BASE, "REPORT-TO-SEND")
-    recover_leftovers(report, given)
+    recover_leftovers(report, given, made)
     try:
         raw = read_regular(report)
         os.stat(report, follow_symlinks=False)
