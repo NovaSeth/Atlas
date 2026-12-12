@@ -158,7 +158,7 @@ class TestRetention(PatrolCase):
         logs = self.prune()
         self.assertEqual(self.archives(), sorted(names[3:]))
         self.assertEqual(len(logs), 3)
-        for old, line in zip(names[:3], logs):
+        for old, line in zip(names[:3], logs, strict=True):
             self.assertIn(old, line)
             self.assertIn("pruned (limit 20)", line)
 
@@ -326,7 +326,9 @@ class TestDeliveredClearsArchives(td.Case):
         self.assertEqual(rc, 0)
         self.assertEqual(out.strip(), "report delivered")
         self.assertFalse(a.exists())
-        self.assertIn("report delivered by ops: alpha (sha256 %s)" % sha(OLD)[:12], (self.tmp / "drift.log").read_text())
+        self.assertIn(
+            "report delivered by ops: alpha (sha256 %s)" % sha(OLD)[:12], (self.tmp / "drift.log").read_text()
+        )
         evs = [e for e in self.bus() if e["sensor"] == "atlas.report-delivered"]
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["evidence"]["sha256"], sha(OLD))
