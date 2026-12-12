@@ -132,7 +132,7 @@ python3 /opt/atlas/atlas/atlas.py --version                # the installed relea
 python3 /opt/atlas/atlas/atlas.py show                     # what Atlas sees now (the live values; an ALERT body carries only the stable facts)
 /usr/bin/python3 /opt/atlas/atlas/atlas.py bless           # accept a reviewed change as the new baseline (tells you who)
 /usr/bin/python3 /opt/atlas/atlas/atlas.py ack             # acknowledge (stops escalation for this content, tells you who)
-/usr/bin/python3 /opt/atlas/atlas/atlas.py delivered       # delete REPORT-TO-SEND after you delivered it (logs who, never mails)
+/usr/bin/python3 /opt/atlas/atlas/atlas.py delivered       # delete REPORT-TO-SEND, or an undelivered archive, after you delivered it (logs who, never mails)
 touch /var/lib/atlas/RESIDENT-OFF                          # the resident is off on purpose
 ```
 
@@ -532,6 +532,7 @@ flowchart TB
 | Module | Runs as | What it does |
 |---|---|---|
 | `atlas/atlas.py` | CLI, called by the patrol | Takes a JSON snapshot of the machine's identity (`snap`), diffs it against `baseline.json` (`check`), promotes a reviewed snapshot to the baseline (`bless`), records an acknowledgement of the current ALERT content with the user's name (`ack`), deletes a delivered `REPORT-TO-SEND` and logs who did it (`delivered`), prints what it sees (`show`). Also judges thresholds and "silent failures" (timer services that end in error). Volatile numbers live under `vitals` and are never diffed. A failed measurement is UNKNOWN, never an empty inventory; a tool that is not installed is simply absent. |
+| `atlas/reports.py` | Called by the patrol (`publish`) and imported by `atlas.py` | Publishes the report without losing one that waits: the old report is first kept as `REPORT-TO-SEND.undelivered.<sha256>` (newest 20 kept), the new one is linked into the empty slot, leftovers of crashed runs are recovered. Stdlib only. |
 | `atlas/patrol.sh` | cron, minutes 7 and 37 | Runs every periodic sensor under a time limit, runs the report bridges, writes `drift.log` and `heartbeat.log`, raises or clears `ALERT`, emits one bus event per new or changed ALERT section. Never touches the baseline. |
 | `atlas/jobs.sh` | sensor | Generic runner: provides `check`, `check_last_line`, `check_last_match`, `paused`, `problem`, `unknown` and sources every `jobs.d/*.sh`. |
 | `atlas/sensors/ssh_logins.py` | sensor | SSH logins in the last 24 h (journal units `ssh` and `sshd`) from IPs outside `known-ips.txt`. |

@@ -13,6 +13,8 @@ atlas/ALERT.log
 atlas/ALERT.acked
 atlas/ALERT.since
 atlas/REPORT-TO-SEND
+atlas/REPORT-TO-SEND.undelivered.*
+atlas/.REPORT-TO-SEND.*
 atlas/RESIDENT-OFF
 atlas/bus-sections.state
 atlas/drift.log
