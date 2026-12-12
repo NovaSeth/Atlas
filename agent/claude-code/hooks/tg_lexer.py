@@ -31,6 +31,31 @@ OPERATORS = (
 )
 
 
+class Text(str):
+    """The text of a word after quote removal, with what the lexer knew about its quoting (D-AM-47): `unres` is
+    True when bash would expand the word (a bare `$` or backtick, glob, brace or `~user`), `lit_tilde` when its
+    leading `~` was quoted (a literal name, not the home directory). A slice or a split keeps both flags."""
+
+    unres = False
+    lit_tilde = False
+
+    def _like(self, value):
+        t = Text(value)
+        t.unres, t.lit_tilde = self.unres, self.lit_tilde
+        return t
+
+    def __getitem__(self, key):
+        r = str.__getitem__(self, key)
+        return self._like(r) if isinstance(key, slice) else r
+
+    def partition(self, sep):
+        a, b, c = str.partition(self, sep)
+        return self._like(a), b, self._like(c)
+
+    def split(self, *args):
+        return [self._like(x) for x in str.split(self, *args)]
+
+
 class Word:
     __slots__ = ("value", "unquoted", "first_unquoted", "expands", "heredoc")
 
@@ -53,7 +78,17 @@ class Word:
         self.value.append(text)
 
     def text(self):
-        return "".join(self.value)
+        t = Text("".join(self.value))
+        t.unres = self.bare_expansion(t)
+        t.lit_tilde = t.startswith("~") and self.first_unquoted != "~"
+        return t
+
+    def bare_expansion(self, text):
+        """D-AM-47: bash expands this word: a bare or double-quoted `$` or backtick, a bare glob or brace character,
+        a bare `~` that is not the home directory. Quoted or escaped metacharacters are literal text."""
+        if self.expands or any(c in self.raw_unquoted() for c in "*?[{}"):
+            return True
+        return self.first_unquoted == "~" and text != "~" and not text.startswith("~/")
 
     def raw_unquoted(self):
         return "".join(self.unquoted)
@@ -216,48 +251,97 @@ def _read_backtick(s, i):
 
 
 def _heredoc_delimiter(s, i):
-    """(delimiter, index after the word) of the here-document word at s[i:] (blanks skipped, quotes removed)."""
+    """(delimiter, index after the word, quoted) of the here-document word at s[i:] (blanks skipped, quotes removed).
+    `quoted` is True when any part of the word is quoted or escaped: the body is then literal text."""
     n = len(s)
     while i < n and s[i] in " \t":
         i += 1
-    out = []
+    out, quoted = [], False
     while i < n and s[i] not in " \t\n|&;<>()":
         c = s[i]
         if c in "'\"":
             j = s.find(c, i + 1)
             if j < 0:
-                return "".join(out), n
+                return "".join(out), n, True
             out.append(s[i + 1 : j])
-            i = j + 1
+            i, quoted = j + 1, True
         elif c == "\\" and i + 1 < n:
             out.append(s[i + 1])
-            i += 2
+            i, quoted = i + 2, True
         else:
             out.append(c)
             i += 1
-    return "".join(out), i
+    return "".join(out), i, quoted
+
+
+def _text_backticks(text):
+    """The backtick bodies of a here-document body with an unquoted delimiter: quotes are plain characters there, a
+    backslash escapes only `$`, a backtick and a backslash."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == "`":
+            body, i = _read_backtick(text, i + 1)
+            out.append(body)
+        else:
+            i += 1
+    return out
+
+
+def _read_heredoc_bodies(s, i, pending, bodies):
+    """s[i:] starts after a newline: skip the bodies of the here-documents opened on the line before it; the backticks
+    of a body with an unquoted delimiter run (D-AM-47), so they join `bodies`. Returns the index after the bodies."""
+    n = len(s)
+    for delim, strip, quoted in pending:
+        lines = []
+        while i < n:
+            e = s.find("\n", i)
+            line = s[i:] if e < 0 else s[i:e]
+            i = n if e < 0 else e + 1
+            if (line.lstrip("\t") if strip else line) == delim:
+                break
+            lines.append(line)
+        if not quoted:
+            bodies.extend(_text_backticks("\n".join(lines)))
+    return i
+
+
+def _skip_double_quotes(s, i, bodies):
+    """s[i] follows an opening double quote: collect the backticks that run inside and return the index after the
+    closing quote."""
+    n = len(s)
+    while i < n and s[i] != '"':
+        if s[i] == "\\" and i + 1 < n and s[i + 1] in '"\\$`\n':
+            i += 2
+        elif s[i] == "`":
+            body, i = _read_backtick(s, i + 1)
+            bodies.append(body)
+        else:
+            i += 1
+    return i + 1
 
 
 def backtick_bodies(s):
     """D-AM-47: the bodies of the backtick substitutions of the command text `s` that bash executes, found with the
-    quote and escape context of the lexer: a backtick in single quotes, after a backslash or in a here-document
-    body is literal text; one in double quotes or bare runs. A nested pair (`\\``) is left in the body for the
-    caller to read again."""
+    quote and escape context of the lexer: a backtick in single quotes, after a backslash, in a comment or in the
+    body of a here-document with a quoted delimiter is literal text; one in double quotes, bare or in the body of a
+    here-document with an unquoted delimiter runs. A nested pair (`\\``) is left in the body for the caller to read
+    again."""
     bodies = []
     i, n = 0, len(s)
-    pending = []  # (delimiter, strip tabs) of the here-documents opened on this line
+    pending = []  # (delimiter, strip tabs, quoted) of the here-documents opened on this line
+    word_start = True  # a `#` here begins a comment
     while i < n:
-        c = s[i]
+        c, start, word_start = s[i], word_start, False
         if c == "\n":
-            i += 1
-            for delim, strip in pending:
-                while i < n:
-                    e = s.find("\n", i)
-                    line = s[i:] if e < 0 else s[i:e]
-                    i = n if e < 0 else e + 1
-                    if (line.lstrip("\t") if strip else line) == delim:
-                        break
-            pending = []
+            i = _read_heredoc_bodies(s, i + 1, pending, bodies)
+            pending, word_start = [], True
+        elif c in " \t":
+            i, word_start = i + 1, True
+        elif c == "#" and start:
+            i = s.find("\n", i)
+            i = n if i < 0 else i
         elif c == "\\":
             i += 2
         elif c == "'":
@@ -266,24 +350,16 @@ def backtick_bodies(s):
                 break
             i = j + 1
         elif c == '"':
-            i += 1
-            while i < n and s[i] != '"':
-                if s[i] == "\\" and i + 1 < n and s[i + 1] in '"\\$`\n':
-                    i += 2
-                elif s[i] == "`":
-                    body, i = _read_backtick(s, i + 1)
-                    bodies.append(body)
-                else:
-                    i += 1
-            i += 1
+            i = _skip_double_quotes(s, i + 1, bodies)
         elif c == "`":
             body, i = _read_backtick(s, i + 1)
             bodies.append(body)
-        elif s.startswith("<<", i) and not s.startswith("<<<", i):
-            i += 2
-            strip = s.startswith("-", i)
-            delim, i = _heredoc_delimiter(s, i + 1 if strip else i)
-            pending.append((delim, strip))
+        elif s.startswith("<<<", i):
+            i, word_start = i + 3, True
+        elif s.startswith("<<", i):
+            strip = s.startswith("-", i + 2)
+            delim, i, quoted = _heredoc_delimiter(s, i + 3 if strip else i + 2)
+            pending.append((delim, strip, quoted))
         else:
-            i += 1
+            i, word_start = i + 1, c in ";&|()<>"
     return bodies
