@@ -4,6 +4,35 @@ All notable changes to Atlas are listed here, one section per release tag
 ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style). The release number is the `VERSION` file;
 `python3 atlas/atlas.py --version` prints it. The bracketed IDs name the work item behind each line.
 
+## [0.5.2] - 2026-12-12
+
+### Added
+
+- [T-AM-18] The patrol never replaces a report that nobody delivered: before it publishes a new `REPORT-TO-SEND`, the waiting one is kept as `REPORT-TO-SEND.undelivered.<sha256>` (new helper `atlas/reports.py`; the patrol writes each run's text to its own staging file and the helper publishes it). At most `SENTINEL_UNDELIVERED_KEEP` archives are kept (default 20, the newest by mtime); every archive that is pruned is named in `drift.log`. `atlas.py delivered` keeps its own archive of a report before it releases its temporary link (B-AM-14; D-AM-47, D-AM-48).
+- [T-AM-18] The patrol raises the ALERT section `UNDELIVERED REPORTS` while any archive exists, so the LLM-free escalation reaches the human; the session sensor announces a new archive once (`UNDELIVERED REPORT archive: <name> (<n> waiting)`) (B-AM-17; D-AM-47, D-AM-48).
+- [T-AM-18] `atlas.py delivered <sha256>` also clears every archive whose content has that sha256, with the same rename, re-check and trail as for the report itself; it succeeds when it cleared an archive even if no `REPORT-TO-SEND` with that sha256 waits (D-AM-48).
+- [T-AM-19] Taint gate: after an untrusted read, a write destination the gate cannot resolve is denied with `copy-unresolved`, for more forms than before. Newly covered: every redirect that opens a file, `ln`, `tar`, `zip`, `find` (`-fprint`, `-exec`), and the command strings of `sudo -s`, `sudo -i` and `flock -c`; the shell keywords before a command (`if`, `then`, `do`, `!`, `{`) are skipped. Unresolved: a destination that expands (`$X`, a glob, a brace, `~user`), a program word that expands before two or more operands, a `tar` long option the gate does not know by its full name, a relative destination under a login shell, and a nested command line under `chroot`, `nsenter`, `unshare` or `sudo -R`. A destination the gate can state is recorded as before. Limits: the gate does not track `cpio`, `pax`, `7z`, `split`, `sed w`, `unzip` and `gzip FILE` as writers, and a variable program word with fewer than two operands is not judged (B-AM-15, B-AM-16, B-AM-22; D-AM-47).
+
+### Changed
+
+- [T-AM-18] A leftover `.REPORT-TO-SEND.done.*` file that `atlas.py delivered` removes is named in `drift.log`, and a restore of an undelivered report that fails leaves the file in place and names it on stderr and in `drift.log` (B-AM-18, B-AM-19; D-AM-47).
+- [T-AM-19] The gate finds a command in backticks as a source of untrusted data, like `$( )`: a read of a log inside backticks taints the session as the `$( )` form does (B-AM-20; D-AM-47).
+
+### Fixed
+
+- [T-AM-19] Backticks inside single quotes, behind a backslash, in a comment and in a here-document with a quoted delimiter are literal text, not a command, and a quoted or escaped name such as `> "notes[1].txt"` is a literal file name (B-AM-20; D-AM-47).
+
+Known limit (D-AM-49): on a file system without hard links, overlapping patrol runs are not safe, and a reader may see a report that is still being written.
+
+### Upgrade notes
+
+- Run from the new checkout of the tag (verify it first, see the README): re-run `sudo ./install.sh` with the same options as the existing installation (`--code`, `--state`, `--user`, and `--with-apache`, `--install-cron` or `--resident-user ...` only if you used them before). The sudoers drop-ins, the unit files, the timers and the crontab entry are unchanged in this release; the only change in `install.sh` is two more names in the list of state files that a copy of a checkout without git leaves out.
+- The first `atlas.py check` after the upgrade shows the changed code tree, including the new file `atlas/reports.py`. Review it with `atlas.py show`, then `bless` once.
+- You will see an `UNDELIVERED REPORTS` ALERT section as soon as one archive `REPORT-TO-SEND.undelivered.<sha256>` exists, also one that 0.5.1 left behind, and the escalation mails it if nobody acknowledges the alert or delivers the file. Deliver the file, then run `atlas.py delivered <sha256>` as the atlas user with the 64 hex digits from its name; the command removes the archive.
+- New setting `SENTINEL_UNDELIVERED_KEEP` (default 20, an integer of at least 1) in `sentinel.env`. New short-lived hidden names in the state directory: `.REPORT-TO-SEND.new.*` (the patrol's staging file), `.REPORT-TO-SEND.aside.*` and `.REPORT-TO-SEND.arch.*` (the publish step), `.REPORT-TO-SEND.clear.*` (an archive being cleared). The next patrol or `atlas.py delivered` handles the ones of a dead run. A `REPORT-TO-SEND.tmp` left by a 0.5.1 patrol that was killed is not recovered: if one exists, read it, then remove it by hand.
+- The Claude Code plugin is 0.5.2: restart the resident session (`sudo systemctl restart atlas-resident.service`) to load the new hooks.
+- With the taint gate enabled, more commands are denied with `copy-unresolved` after an untrusted read: for example `cp data "$DEST"` or `tar -cf out-*.tar dir` (a destination that expands), and a relative destination under `sudo -i`. Run them again with a literal destination path.
+
 ## [0.5.1] - 2026-12-10
 
 ### Added
