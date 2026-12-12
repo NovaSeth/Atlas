@@ -65,8 +65,16 @@ if [ -d "$STATE/bridges.d" ]; then
     done
 fi
 if [ -n "$REPORTS" ]; then
-    # temp file + mv: the session sensor polls this file and must never see it half written
-    { echo "$STAMP"; echo "$REPORTS"; } > REPORT-TO-SEND.tmp && mv -f REPORT-TO-SEND.tmp REPORT-TO-SEND
+    # temp file, then reports.py publish: the session sensor polls REPORT-TO-SEND and must never see it half written,
+    # and a report nobody delivered yet is never replaced unseen (D-AM-47): it is first kept as
+    # REPORT-TO-SEND.undelivered.<sha256> (at most SENTINEL_UNDELIVERED_KEEP of them, D-AM-48). When the helper
+    # cannot publish, the old report stays and the new text stays in REPORT-TO-SEND.tmp (and in drift.log above).
+    if { echo "$STAMP"; echo "$REPORTS"; } > REPORT-TO-SEND.tmp; then
+        python3 "$CODE/reports.py" publish "$STATE" REPORT-TO-SEND.tmp \
+            || echo "$STAMP report not published, the new text is in REPORT-TO-SEND.tmp (see the NEW REPORT blocks above)" >> drift.log
+    else
+        echo "$STAMP report not published: REPORT-TO-SEND.tmp could not be written (see the NEW REPORT blocks above)" >> drift.log
+    fi
 fi
 
 # The heartbeat must be INDEPENDENT of whether things are healthy: every run leaves a trace,
@@ -143,6 +151,29 @@ run_sensor 'http-probes' "$T_HTTP" 'HTTP PROBES' python3 "$CODE/sensors/http_pro
 # without reporting it to anyone is an ornament. Same contract as every sensor: 0 clean,
 # 1 failures (stdout), 2 cannot judge (stderr says why), timeout/other = unknown.
 run_sensor 'silent-failures' "$T_SILENT" 'SILENT FAILURES (timer services ending in error)' python3 "$CODE/atlas.py" silent
+
+# D-AM-47/D-AM-48: archives of undelivered reports (REPORT-TO-SEND.undelivered.<sha256>) wait for a human. The
+# LLM-free escalation acts on ALERT only, so while any archive exists it is an ALERT section. Counted after this
+# run's own archiving and pruning; the body has no timestamps (write_alert compares bodies). Names are matched
+# exactly: a hostile or foreign file name is never counted and never printed.
+undelivered_reports() {
+    local f n names=() total shown=5 i body
+    for f in "$STATE"/REPORT-TO-SEND.undelivered.*; do
+        n=${f##*/}
+        [[ $n =~ ^REPORT-TO-SEND\.undelivered\.[0-9a-f]{64}(\.[1-4])?$ ]] || continue
+        if [ ! -f "$f" ] || [ -L "$f" ]; then continue; fi
+        names+=("$n")
+    done
+    total=${#names[@]}
+    if [ "$total" -eq 0 ]; then return 0; fi
+    body=$(t patrol.undelivered_count count="$total")
+    for ((i = 0; i < total && i < shown; i++)); do body+=$'\n'"  ${names[$i]}"; done
+    if [ "$total" -gt "$shown" ]; then body+=$'\n'"  $(t patrol.undelivered_more count="$((total - shown))")"; fi
+    body+=$'\n'"$(t patrol.undelivered_clear)"
+    ALARMS+="${ALARMS:+, }undelivered-reports"; SECTIONS+="${SECTIONS:+$'\n'}== UNDELIVERED REPORTS =="$'\n'"$body"
+    SEC_NAMES+=("UNDELIVERED REPORTS"); SEC_BODIES+=("$body"); SEC_REASONS+=(""); SEC_FINDINGS+=("")
+}
+undelivered_reports
 
 # We change ALERT ONLY when the CONTENT changed (everything except the first line). The first
 # line = time the content FIRST appeared. Reason: escalation.sh computes the alert age from the
