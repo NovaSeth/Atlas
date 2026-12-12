@@ -912,11 +912,15 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
             return src
         if prog in CD_PROGRAMS:
             cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
-    if "`" in cmd:  # D-AM-47: an executable backtick body is a command like the body of `$( )`
-        for body in tg_lexer.backtick_bodies(cmd):
-            src = _classify(body, cwds, depth, latent, exempt_ok)
-            if src:
-                return src
+    return _backtick_source(cmd, cwds, depth, latent, exempt_ok)
+
+
+def _backtick_source(cmd, cwds, depth, latent, exempt_ok):
+    """D-AM-47: an executable backtick body is a command like the body of `$( )`."""
+    for body in tg_lexer.backtick_bodies(cmd) if "`" in cmd else ():
+        src = _classify(body, cwds, depth, latent, exempt_ok)
+        if src:
+            return src
     return None
 
 
@@ -1753,61 +1757,72 @@ TAR_LONG = ("file", "directory", "create", "append", "update", "concatenate", "c
 TAR_WRITE_MODES = frozenset("cruA") | {"delete"}
 
 
+def _tar_long(a, args, i, st):
+    """Apply the long option `a` (a word of `args`, the next index is `i`) to the state `st`; returns the next index."""
+    name, eq, val = a[2:].partition("=")
+    full = next((f for f in TAR_LONG if f == name or (len(name) >= 3 and f.startswith(name))), None)
+    if full in ("file", "directory"):
+        if not eq and i < len(args):
+            val = args[i]
+            i += 1
+        if full == "file":
+            st["archive"] = val
+        else:
+            st["dirs"].append(val)
+    elif full in ("create", "append", "update", "delete"):
+        st["modes"].add({"create": "c", "append": "r", "update": "u", "delete": "delete"}[full])
+    elif full in ("concatenate", "catenate"):
+        st["modes"].add("A")
+    elif full in ("extract", "get"):
+        st["modes"].add("x")
+    elif len(name) >= 3 and "absolute-names".startswith(name):
+        st["absolute"] = True
+    elif len(name) >= 3 and "to-stdout".startswith(name):
+        st["stdout"] = True
+    return i
+
+
+def _tar_short(bundle, old_style, args, i, st):
+    """Apply a bundle of short options (`czf`, `-xvf`, `-fout`) to `st`; returns the next index."""
+    for k, ch in enumerate(bundle):
+        if ch in TAR_VALUE_LETTERS:
+            val = None if old_style else (bundle[k + 1 :] or None)
+            if val is None and i < len(args):
+                val = args[i]
+                i += 1
+            if ch == "f":
+                st["archive"] = val
+            elif ch == "C" and val is not None:
+                st["dirs"].append(val)
+            if not old_style:
+                break
+        elif ch in "cruAx":
+            st["modes"].add(ch)
+        elif ch == "P":
+            st["absolute"] = True
+        elif ch == "O":
+            st["stdout"] = True
+    return i
+
+
 def _tar_options(args):
     """(modes, archive, directories, absolute, to_stdout) of a tar command line (D-AM-47). The first word may be an
     old-style bundle without a dash (`tar cf out x`); a value letter takes the next word (or the rest of its
     bundle). A long option may be abbreviated. Anything else is a flag or a member name."""
-    modes, archive, dirs = set(), None, []
-    absolute = to_stdout = False
-    i, n = 0, len(args)
-    while i < n:
+    st = {"modes": set(), "archive": None, "dirs": [], "absolute": False, "stdout": False}
+    i = 0
+    while i < len(args):
         a = args[i]
         i += 1
         if a == "--":
             break
         if a.startswith("--"):
-            name, eq, val = a[2:].partition("=")
-            full = next((f for f in TAR_LONG if f == name or (len(name) >= 3 and f.startswith(name))), None)
-            if full in ("file", "directory"):
-                if not eq and i < n:
-                    val = args[i]
-                    i += 1
-                if full == "file":
-                    archive = val
-                else:
-                    dirs.append(val)
-            elif full in ("create", "append", "update", "delete"):
-                modes.add({"create": "c", "append": "r", "update": "u", "delete": "delete"}[full])
-            elif full == "concatenate" or full == "catenate":
-                modes.add("A")
-            elif full in ("extract", "get"):
-                modes.add("x")
-            elif len(name) >= 3 and "absolute-names".startswith(name):
-                absolute = True
-            elif len(name) >= 3 and "to-stdout".startswith(name):
-                to_stdout = True
-            continue
-        bundle = a[1:] if a.startswith("-") and len(a) > 1 else (a if i == 1 and a.isalnum() else "")
-        old_style = not a.startswith("-")
-        for k, ch in enumerate(bundle):
-            if ch in TAR_VALUE_LETTERS:
-                val = None if old_style else (bundle[k + 1 :] or None)
-                if val is None and i < n:
-                    val = args[i]
-                    i += 1
-                if ch == "f":
-                    archive = val
-                elif ch == "C" and val is not None:
-                    dirs.append(val)
-                if not old_style:
-                    break
-            elif ch in "cruAx":
-                modes.add(ch)
-            elif ch == "P":
-                absolute = True
-            elif ch == "O":
-                to_stdout = True
-    return modes, archive, dirs, absolute, to_stdout
+            i = _tar_long(a, args, i, st)
+        elif a.startswith("-") and len(a) > 1:
+            i = _tar_short(a[1:], False, args, i, st)
+        elif i == 1 and a.isalnum():
+            i = _tar_short(a, True, args, i, st)
+    return st["modes"], st["archive"], st["dirs"], st["absolute"], st["stdout"]
 
 
 def _tar_targets(args, cwd):
