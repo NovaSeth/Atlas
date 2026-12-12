@@ -1545,6 +1545,14 @@ def _program_targets(prog, args, cwd):
         out += _container_cp_targets(args, cwd)
     elif prog == "dd":
         out += [_dest_abs(a[3:], cwd) for a in args if a.startswith("of=")]
+    elif prog in ("ln", "link"):
+        out += _ln_targets(args, cwd)
+    elif prog == "tar":
+        out += _tar_targets(args, cwd)
+    elif prog == "zip":
+        out += _zip_targets(args, cwd)
+    elif prog == "find":
+        out += _find_targets(args, cwd)
     elif prog == "sort":
         for j, a in enumerate(args):
             if a == "-o" and j + 1 < len(args):
@@ -1583,6 +1591,222 @@ def _copy_targets(args, pos, cwd):
         out += [os.path.join(dest, os.path.basename(x.rstrip("/"))) for x in srcs]
     else:
         out.append(dest)
+    return out
+
+
+# D-AM-47: writers the classifier did not know. `ln`/`link` (a link to the untrusted file is a copy of it), `tar`
+# (the archive it creates, the directory it extracts into), `zip` (its archive) and `find` (`-fprint FILE`, the
+# command of `-exec`). A destination that cannot be stated with certainty is UNKNOWN_CWD (unresolved).
+def _long_is(name, full, minlen=1):
+    """`name` (`--tar`) is, or abbreviates by at least `minlen` letters, the long option `--full`."""
+    n = name[2:]
+    return len(n) >= minlen and full.startswith(n)
+
+
+def _ln_targets(args, cwd):
+    pos, tdir, rest, i = [], None, False, 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if rest or not a.startswith("-") or a == "-":
+            pos.append(a)
+        elif a == "--":
+            rest = True
+        elif a.startswith("--"):
+            name, eq, val = a.partition("=")
+            if _long_is(name, "target-directory") or _long_is(name, "suffix", 2):
+                if not eq and i < len(args):
+                    val = args[i]
+                    i += 1
+                if _long_is(name, "target-directory"):
+                    tdir = val
+        else:
+            for k, ch in enumerate(a[1:], 1):
+                if ch in "tS":
+                    val = a[k + 1 :]
+                    if not val and i < len(args):
+                        val = args[i]
+                        i += 1
+                    if ch == "t":
+                        tdir = val
+                    break
+    if any(CD_UNRESOLVED.search(x) for x in pos + ([tdir] if tdir is not None else [])):
+        return [UNKNOWN_CWD]
+    if tdir is not None:
+        base = _abs(tdir, cwd)
+        return [os.path.join(base, os.path.basename(x.rstrip("/"))) for x in pos]
+    if len(pos) == 1:
+        return [_abs(os.path.basename(pos[0].rstrip("/")), cwd)]
+    return _copy_targets([], pos, cwd) if pos else []
+
+
+TAR_VALUE_LETTERS = frozenset("fbCLTXIKNVgFH")
+
+
+TAR_LONG = ("file", "directory", "create", "append", "update", "concatenate", "catenate", "delete", "extract", "get")
+
+
+TAR_WRITE_MODES = frozenset("cruA") | {"delete"}
+
+
+def _tar_options(args):
+    """(modes, archive, directories, absolute, to_stdout) of a tar command line (D-AM-47). The first word may be an
+    old-style bundle without a dash (`tar cf out x`); a value letter takes the next word (or the rest of its
+    bundle). A long option may be abbreviated. Anything else is a flag or a member name."""
+    modes, archive, dirs = set(), None, []
+    absolute = to_stdout = False
+    i, n = 0, len(args)
+    while i < n:
+        a = args[i]
+        i += 1
+        if a == "--":
+            break
+        if a.startswith("--"):
+            name, eq, val = a[2:].partition("=")
+            full = next((f for f in TAR_LONG if f == name or (len(name) >= 3 and f.startswith(name))), None)
+            if full in ("file", "directory"):
+                if not eq and i < n:
+                    val = args[i]
+                    i += 1
+                if full == "file":
+                    archive = val
+                else:
+                    dirs.append(val)
+            elif full in ("create", "append", "update", "delete"):
+                modes.add({"create": "c", "append": "r", "update": "u", "delete": "delete"}[full])
+            elif full == "concatenate" or full == "catenate":
+                modes.add("A")
+            elif full in ("extract", "get"):
+                modes.add("x")
+            elif len(name) >= 3 and "absolute-names".startswith(name):
+                absolute = True
+            elif len(name) >= 3 and "to-stdout".startswith(name):
+                to_stdout = True
+            continue
+        bundle = a[1:] if a.startswith("-") and len(a) > 1 else (a if i == 1 and a.isalnum() else "")
+        old_style = not a.startswith("-")
+        for k, ch in enumerate(bundle):
+            if ch in TAR_VALUE_LETTERS:
+                val = None if old_style else (bundle[k + 1 :] or None)
+                if val is None and i < n:
+                    val = args[i]
+                    i += 1
+                if ch == "f":
+                    archive = val
+                elif ch == "C" and val is not None:
+                    dirs.append(val)
+                if not old_style:
+                    break
+            elif ch in "cruAx":
+                modes.add(ch)
+            elif ch == "P":
+                absolute = True
+            elif ch == "O":
+                to_stdout = True
+    return modes, archive, dirs, absolute, to_stdout
+
+
+def _tar_targets(args, cwd):
+    modes, archive, dirs, absolute, to_stdout = _tar_options(args)
+    if modes & TAR_WRITE_MODES:
+        if archive is None or archive == "-":
+            return [STREAM_DEST]  # the archive goes to stdout: a plain redirect of this command records it
+        return [_dest_abs(archive, cwd)]
+    if "x" in modes and not to_stdout:
+        if absolute or len(dirs) != 1:
+            return [UNKNOWN_CWD]  # members may land anywhere, or in a directory not stated once
+        return [_dest_abs(dirs[0], cwd)]  # the directory is the artifact: what is under it is covered
+    return []
+
+
+ZIP_VALUE_OPTS = frozenset(
+    {"-b", "-n", "-t", "-tt", "-x", "-i", "-P", "-Z", "-TT", "-fz", "-df", "--exclude", "--include"}
+)
+
+
+def _zip_targets(args, cwd):
+    """`zip [options] archive files...`: the archive (zip adds `.zip` to a name without a suffix). An option that
+    takes values before the archive makes the position of the archive unknown."""
+    for j, a in enumerate(args):
+        if a in ("-sf", "--show-files"):
+            return []
+        if a in ("-O", "--output-file") and j + 1 < len(args):
+            archive = args[j + 1]
+            break
+        if a in ZIP_VALUE_OPTS:
+            return [UNKNOWN_CWD]
+        if a == "-" or not a.startswith("-"):
+            archive = a
+            break
+    else:
+        return []
+    if archive == "-":
+        return [STREAM_DEST]
+    path = _dest_abs(archive, cwd)
+    if path == UNKNOWN_CWD:
+        return [path]
+    return [path] if "." in os.path.basename(path) else [path, path + ".zip"]
+
+
+FIND_FILE_ACTIONS = frozenset({"-fprint", "-fprint0", "-fprintf", "-fls"})
+
+
+FIND_EXEC_ACTIONS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
+
+
+FIND_PLACEHOLDER = "\0{}"
+
+
+def _find_targets(args, cwd):
+    """`find -fprint FILE` writes FILE; `-exec CMD ;` (also `+`, `-execdir`, `-ok`, `-okdir`) runs CMD."""
+    out, i = [], 0
+    while i < len(args):
+        a = args[i]
+        i += 1
+        if a in FIND_FILE_ACTIONS and i < len(args):
+            out.append(_dest_abs(args[i], cwd))
+            i += 1
+        elif a in FIND_EXEC_ACTIONS:
+            j = i
+            while j < len(args) and args[j] not in (";", "+"):
+                j += 1
+            out += _find_exec_targets(args[i:j], cwd, a.endswith("dir"))
+            i = j + 1
+    return out
+
+
+def _find_exec_targets(cmd, cwd, in_found_dir):
+    """The destinations of the command of a `find -exec`. `{}` names a file found, so a destination that is `{}` or
+    holds it is unresolved; a copy whose SOURCE is `{}` records its destination. `-execdir` runs in the directory of
+    each match: a relative destination is unresolved, an absolute one is recorded."""
+    words = [FIND_PLACEHOLDER if w == "{}" else w for w in cmd[:WORDS_PER_SEGMENT_MAX]]
+    if not words:
+        return []
+    seg = []
+    for w in words:
+        word = tg_lexer.Word()
+        word.add(w, True)
+        seg.append(("w", word))
+    found, _, pi, prog = _segment_targets(seg, ";", (UNKNOWN_CWD,) if in_found_dir else (cwd,), True)
+    copies = pi is not None and (prog in COPY_PROGRAMS or prog in ("ln", "link"))
+    args = words[pi + 1 :] if pi is not None else []
+    operands = positionals(args)
+    dest_is_found = bool(operands) and operands[-1] == FIND_PLACEHOLDER
+    dest_is_found = dest_is_found or any(
+        a in ("-t", "--target-directory") and k + 1 < len(args) and args[k + 1] == FIND_PLACEHOLDER
+        for k, a in enumerate(args)
+    )
+    out = []
+    for r in found:
+        if r.startswith(UNKNOWN_CWD):
+            out.append(r)
+        elif "{}" in r:
+            out.append(UNKNOWN_CWD)
+        elif FIND_PLACEHOLDER in r:
+            ok = copies and not dest_is_found and os.path.basename(r) == FIND_PLACEHOLDER
+            out.append(os.path.dirname(r) if ok else UNKNOWN_CWD)
+        else:
+            out.append(r)
     return out
 
 
