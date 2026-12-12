@@ -908,6 +908,11 @@ def _classify(cmd, cwd, depth, latent, exempt_ok):
             return src
         if prog in CD_PROGRAMS:
             cwds = _merge_cwds(cwds, cd_targets(words, pi, cwds))
+    if "`" in cmd:  # D-AM-47: an executable backtick body is a command like the body of `$( )`
+        for body in tg_lexer.backtick_bodies(cmd):
+            src = _classify(body, cwds, depth, latent, exempt_ok)
+            if src:
+                return src
     return None
 
 
@@ -1447,7 +1452,7 @@ def _substitution_lines(cmd, toks):
     backticks."""
     lines = []
     if "`" in cmd:
-        lines += cmd.split("`")[1::2]
+        lines += tg_lexer.backtick_bodies(cmd)  # D-AM-47: quoted and escaped backticks are literal text
     for kind, v in toks:
         if kind == "w" and v.expands and any(m in v.text() for m in ("$(", "<(", ">(")):
             lines.append(_flatten_substitutions(v.text()))
