@@ -70,6 +70,7 @@
   "esc.sign_unit": "{unit} nieaktywny",
   "esc.sign_and": " i ",
   "esc.revive": " Wskrzeszenie: sudo systemctl start {unit}",
+  "esc.resident_revived": "Atlas zrestartował {unit} po {minutes} min bez czujki sesji: jego sesja nie odpowiadała.",
   "esc.alert_unacked": "ALARM BEZ ODBIORCY od {age} min — nikt go nie potwierdził. Treść:\n{body}\n",
   "esc.stream_missing": "STRUMIEŃ ZDARZEŃ MILCZY: brak pliku {file} — demon sentinel-stream nie wystartował albo go skasowano.\nSprawdź: systemctl status sentinel-stream\n",
   "esc.stream_silent": "STRUMIEŃ ZDARZEŃ MILCZY od {age} min (próg {limit}). Demon sentinel-stream przestał bić serce.\nSprawdź: systemctl status sentinel-stream\n",
