@@ -15,6 +15,10 @@ printed, run it again without `--reset` (one turn per event, zero on a quiet day
 monitor on the same command without `--once` and `--reset` and re-arm it when it expires. Never poll in a loop.
 Re-arm after every handled event, also after long work: Atlas reports a resident whose sensor has been gone longer than
 `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (default 60 minutes) as not responding and routes critical events to the human meanwhile.
+A revive restarts the resident unit when its session sensor has been absent for `SENTINEL_RESIDENT_REVIVE_AFTER` minutes
+(when the human enabled it). A resident doing long work must keep the sensor armed (run it in the background, re-arm it
+after each event) or it may be restarted; a session started by a revive finds that in its `BOOT` file ("Session restarted
+by Atlas revive ... the machine did not reboot") and in its first prompt.
 The taint gate lets a session that read untrusted data run exactly the two `--once` forms (also behind `bash`), so re-arming never waits for a human message.
 The sensor loads only an allowlist of value settings from `sentinel.env`; a `critical` event is never dropped by the wake budget.
 State changes as the atlas user use the full `/usr/bin/python3` (the sudoers rule accepts only that path).
