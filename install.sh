@@ -414,6 +414,23 @@ if [ "$AUSER" != root ]; then
     done
 fi
 
+# D-AM-64 (Codex r3 F5): the revive unit runs as root and executes and imports files of the code dir. An in-place install
+# runs the checkout itself, so those files (and their directories) must be root-owned, not group/other-writable and not
+# symlinks; a copied install makes them so. REVIVE_ACTIVE lists the revive units this run installs.
+REVIVE_ACTIVE=("${REVIVE_UNITS[@]}")
+revive_code_check() {
+    local rel bad
+    for rel in "" sentinel atlas sentinel/revive.py sentinel/resident-sensor.sh atlas/envfile.py; do
+        bad=$(find "$REPO/$rel" -maxdepth 0 \( -type l -o ! -user root -o -perm /022 \) -print 2>/dev/null)
+        if [ -n "$bad" ] || [ ! -e "$REPO/$rel" ]; then
+            REVIVE_ACTIVE=()
+            warn "revive units not installed: the code dir is used in place and ${bad:-$REPO/$rel} is not root-owned, is group/other-writable," \
+                 "a symlink or missing; the root revive unit must not run code that account can rewrite. Install with a separate root-owned --code" \
+                 "(for example ./install.sh --code /opt/atlas) to get the revive."
+            return 0
+        fi
+    done
+}
 warn_loose_code() {   # D-AM-9: an in-place install copies nothing, so it cannot fix ownership; say so loudly
     local loose
     loose=$(cd "$REPO" && find "${PRODUCT[@]}" \( ! -user root -o -perm /022 \) ! -type l -print 2>/dev/null | head -n 3)
@@ -428,6 +445,7 @@ warn_loose_code() {   # D-AM-9: an in-place install copies nothing, so it cannot
 if [ "$(realpath -m "$CODE")" = "$REPO" ]; then
     say "code already in place: $CODE"
     warn_loose_code
+    revive_code_check
 else
     say "copying the code to $CODE"
     step code-dir install -d -m 0755 "$CODE"
@@ -558,15 +576,21 @@ fi
 say "systemd units -> $SYSTEMD_DIR"
 # D-AM-25: all three are rendered and checked before the first is installed, and nothing is enabled before
 # every unit is in place and systemd has reloaded: a broken unit is never enabled
-for u in "${UNITS[@]}" "${REVIVE_UNITS[@]}"; do
+for u in "${UNITS[@]}" "${REVIVE_ACTIVE[@]}"; do
     render "sentinel/units/$u" "$TMP/$u" || fail units-render 1 "cannot render the template $CODE/sentinel/units/$u (missing, empty or a placeholder left)"
 done
 for u in "${UNITS[@]}"; do
     step units install -m 0644 "$TMP/$u" "$SYSTEMD_DIR/$u"
 done
-for u in "${REVIVE_UNITS[@]}"; do
+for u in "${REVIVE_ACTIVE[@]}"; do
     step revive-units install -m 0644 "$TMP/$u" "$SYSTEMD_DIR/$u"
 done
+# D-AM-64 (Codex r3 F5): units the code dir may not run are not installed, and stale ones are taken away in the same run
+if [ "${#REVIVE_ACTIVE[@]}" -eq 0 ] && { [ -e "$SYSTEMD_DIR/${REVIVE_UNITS[0]}" ] || [ -e "$SYSTEMD_DIR/${REVIVE_UNITS[1]}" ]; }; then
+    say "removing the existing revive units: the code dir is not root-owned"
+    step revive-remove systemctl disable --now atlas-resident-revive.timer atlas-resident-revive.service
+    step revive-remove rm -f "$SYSTEMD_DIR/${REVIVE_UNITS[0]}" "$SYSTEMD_DIR/${REVIVE_UNITS[1]}"
+fi
 step daemon-reload systemctl daemon-reload
 # The escalation timer is enabled in step 9, after the first patrol: before it there is no heartbeat yet and
 # escalation would mail "patrol missing" on a perfectly healthy fresh install.
@@ -867,7 +891,9 @@ if [ -f "$STATE/sentinel.env" ] && [ ! -L "$STATE/sentinel.env" ]; then
     revive_key=${revive_key%$'\r'}
     if [[ "$revive_key" =~ ^\"(.*)\"$ ]] || [[ "$revive_key" =~ ^\'(.*)\'$ ]]; then revive_key=${BASH_REMATCH[1]}; fi
 fi
-if [ "$revive_key" = atlas-resident.service ]; then
+if [ "${#REVIVE_ACTIVE[@]}" -eq 0 ]; then
+    :   # not installed (see the warning in step 3)
+elif [ "$revive_key" = atlas-resident.service ]; then
     step revive-timer systemctl enable --now atlas-resident-revive.timer
 else
     say "resident revive timer not enabled: SENTINEL_RESIDENT_UNIT in $STATE/sentinel.env is not atlas-resident.service; after setting it: sudo systemctl enable --now atlas-resident-revive.timer (and SENTINEL_RESIDENT_REVIVE_AFTER, docs/resident.md)"

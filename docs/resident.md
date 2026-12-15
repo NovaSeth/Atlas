@@ -153,6 +153,8 @@ the unit's `StartLimitBurst` is reached. The revive runs only when its code (the
 is `unsafe-code` and nothing is restarted. The restart is `systemctl try-restart`, after a second look at the unit and the
 switches, so a stop in between is never turned into a start.
 
+`install.sh` installs the revive units only when the code it would run is root-owned: an in-place install (`--code` equal to the checkout) of a tree that a non-root account owns or can write gets a warning and no revive units (and removes existing ones in the same run); use a separate root-owned `--code`, for example `./install.sh --code /opt/atlas`. After the restart `systemctl try-restart` must have produced a new invocation of the unit; if it did not, the status is `restart-failed`.
+
 Check once on a new host that the revive can act: `sudo systemctl start atlas-resident-revive.service`, then read
 `/var/lib/atlas-revive/status` (with the feature off it says `off`, with a bad setup `unit-mismatch`, `invalid-setting` or
 `unsafe-code`) and `journalctl -u atlas-resident-revive`. A real restart test only where restarting the session is
