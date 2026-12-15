@@ -32,6 +32,12 @@ Environment=PATH=@RESIDENT_HOME@/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=@ATLAS_CODE@/examples/resident/start-resident.sh
 Restart=on-failure
 RestartSec=60
+# D-AM-60: screen exits 1 on SIGTERM (measured, screen 4.09.01), so a stop or a restart, an Atlas revive included, would
+# otherwise log "Failed with result 'exit-code'", which the stream turns into a systemd.unit-failed alert. Exit 1 is
+# therefore a success; RestartForceExitStatus=1 keeps the launcher's own exit 1 (network down) restarted after 60 s,
+# a manual stop is never restarted automatically, and the StartLimit above still applies.
+SuccessExitStatus=1
+RestartForceExitStatus=1
 
 [Install]
 WantedBy=multi-user.target
