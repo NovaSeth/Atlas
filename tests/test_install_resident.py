@@ -477,6 +477,28 @@ class ReviveInstall(unittest.TestCase):
         self.assertNotRegex(r.stdout, r"rm -[a-zA-Z]*r")
         self.assertTrue((d / "data" / "sentinel.env").exists())
 
+    def test_r3_c_f5_only_exact_temp_names_are_removed(self):
+        """Codex r3 C-F5: the revive's temp names are matched exactly, never by a glob."""
+        d = self.tmp / "revive"
+        d.mkdir()
+        mine = [".status.0123abcd", ".last.deadbeef", ".backoff.00000000", ".absent-since.ffffffff"]
+        keep = [".status.operator.20260101", ".last.previous", ".backoff.zzzzzzzz", ".status.0123ABCD", "notes.txt"]
+        for n in mine + keep + ["status", "lock"]:
+            (d / n).write_text("x")
+        r = subprocess.run(
+            ["bash", str(UNINSTALL), "--state", str(self.state), "--user", "atlas-test-nobody", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "ATLAS_REVIVE_DIR": str(d)},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for n in mine:
+            self.assertIn("%s/%s" % (d, n), r.stdout, n)
+        for n in keep:
+            self.assertNotIn(n, r.stdout, n)
+        self.assertNotRegex(r.stdout, r"rm -[a-zA-Z]*r")
+
     def test_c_f5_install_refuses_state_or_code_overlapping_the_revive_dir(self):
         d = self.tmp / "revive"
         d.mkdir()
