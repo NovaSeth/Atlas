@@ -25,6 +25,9 @@ SYSTEMD_DIR=${ATLAS_SYSTEMD_DIR:-/etc/systemd/system}
 SUDOERS_DIR=${ATLAS_SUDOERS_DIR:-/etc/sudoers.d}
 APACHE_CONF_DIR=${ATLAS_APACHE_CONF_DIR:-/etc/apache2/conf-available}
 UNITS=(sentinel-stream.service sentinel-escalation.service sentinel-escalation.timer)
+# D-AM-64: the root revive (restarts an active resident whose session sensor stays absent): always installed, inert until
+# SENTINEL_RESIDENT_REVIVE_AFTER is set; its timer is enabled in step 9 only when sentinel.env names the fixed resident unit.
+REVIVE_UNITS=(atlas-resident-revive.service atlas-resident-revive.timer)
 # Every top-level entry that belongs to the product (tests/test_install.py checks that nothing tracked is
 # forgotten). A (re)install REPLACES each of them in the code dir, so they must never hold state.
 # D-AM-3: VERSION (what `atlas.py --version` reads) and CHANGELOG.md are product files too
@@ -542,11 +545,14 @@ fi
 say "systemd units -> $SYSTEMD_DIR"
 # D-AM-25: all three are rendered and checked before the first is installed, and nothing is enabled before
 # every unit is in place and systemd has reloaded: a broken unit is never enabled
-for u in "${UNITS[@]}"; do
+for u in "${UNITS[@]}" "${REVIVE_UNITS[@]}"; do
     render "sentinel/units/$u" "$TMP/$u" || fail units-render 1 "cannot render the template $CODE/sentinel/units/$u (missing, empty or a placeholder left)"
 done
 for u in "${UNITS[@]}"; do
     step units install -m 0644 "$TMP/$u" "$SYSTEMD_DIR/$u"
+done
+for u in "${REVIVE_UNITS[@]}"; do
+    step revive-units install -m 0644 "$TMP/$u" "$SYSTEMD_DIR/$u"
 done
 step daemon-reload systemctl daemon-reload
 # The escalation timer is enabled in step 9, after the first patrol: before it there is no heartbeat yet and
@@ -837,6 +843,23 @@ say "first patrol (so the heartbeat exists before the escalation timer starts)"
 act patrol "${USER_PFX[@]}" "$CODE/atlas/patrol.sh" || warn "the first patrol reported a problem; read $STATE/ALERT"
 step escalation-timer systemctl enable --now sentinel-escalation.timer
 
+# D-AM-64: the revive timer is enabled only when sentinel.env already names the unit its unit file fixes. sentinel.env is
+# read as text (a regular file, not a symlink, the last matching line, one pair of quotes stripped), never sourced. A first
+# install never has the key (the human sets it after logging the resident in), so it says how; the installer never
+# disables the timer.
+revive_key=''
+if [ -f "$STATE/sentinel.env" ] && [ ! -L "$STATE/sentinel.env" ]; then
+    revive_key=$(grep -E '^SENTINEL_RESIDENT_UNIT=' "$STATE/sentinel.env" 2>/dev/null | tail -n 1)
+    revive_key=${revive_key#SENTINEL_RESIDENT_UNIT=}
+    revive_key=${revive_key%$'\r'}
+    if [[ "$revive_key" =~ ^\"(.*)\"$ ]] || [[ "$revive_key" =~ ^\'(.*)\'$ ]]; then revive_key=${BASH_REMATCH[1]}; fi
+fi
+if [ "$revive_key" = atlas-resident.service ]; then
+    step revive-timer systemctl enable --now atlas-resident-revive.timer
+else
+    say "resident revive timer not enabled: SENTINEL_RESIDENT_UNIT in $STATE/sentinel.env is not atlas-resident.service; after setting it: sudo systemctl enable --now atlas-resident-revive.timer (and SENTINEL_RESIDENT_REVIVE_AFTER, docs/resident.md)"
+fi
+
 if [ ! -e "$STATE/sentinel.env" ] || ! grep -qE '^SENTINEL_EMAIL=.+' "$STATE/sentinel.env" 2>/dev/null; then
     say "NEXT: set SENTINEL_EMAIL in $STATE/sentinel.env - until then escalation reports UNKNOWN (no recipient)"
 fi
@@ -848,6 +871,8 @@ if [ -n "$RUSER" ]; then
     say "    3. sudo systemctl enable --now atlas-resident"
     say "    4. then tell Atlas the unit exists (otherwise it never reports the resident dead):"
     say "       sudo sed -i 's|^SENTINEL_RESIDENT_UNIT=.*|SENTINEL_RESIDENT_UNIT=atlas-resident.service|' $STATE/sentinel.env"
+    say "    5. optional, revive: to restart the resident when its session sensor stays absent, set SENTINEL_RESIDENT_REVIVE_AFTER=120 in $STATE/sentinel.env"
+    say "       and enable the timer: sudo systemctl enable --now atlas-resident-revive.timer (docs/resident.md)"
     say "    (screen must be installed: sudo apt-get install -y screen; details in docs/quickstart.md step 9)"
 elif [ -r "$ETC_DIR/resident.env" ]; then
     # An upgrade run without --resident-user: report what is configured, never touch the file.

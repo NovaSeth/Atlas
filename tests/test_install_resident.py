@@ -252,7 +252,9 @@ class InstallResident(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("AI resident (optional)", r.stdout)
         self.assertIn("quickstart.md", r.stdout)
-        self.assertNotIn("atlas-resident", r.stdout.replace("AI resident (optional)", ""))
+        # D-AM-64: the revive units are always installed, so their lines (and only theirs) name atlas-resident-revive
+        no_revive = "\n".join(ln for ln in r.stdout.splitlines() if "atlas-resident-revive" not in ln)
+        self.assertNotIn("atlas-resident", no_revive.replace("AI resident (optional)", ""))
         self.assertNotIn("resident.env", r.stdout.split("AI resident (optional)")[0])
 
     def broken_tree(self, template_text):
@@ -398,7 +400,7 @@ class ReviveInstall(unittest.TestCase):
                 (self.state / "sentinel.env").unlink(missing_ok=True)
                 r = self.install(text)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertNotIn("enable --now atlas-resident-revive.timer", r.stdout.replace("sudo systemctl", ""))
+                self.assertNotIn("[dry-run] systemctl enable --now atlas-resident-revive.timer", r.stdout)
                 self.assertIn(
                     "resident revive timer not enabled: SENTINEL_RESIDENT_UNIT in %s/sentinel.env is not "
                     "atlas-resident.service; after setting it: sudo systemctl enable --now "

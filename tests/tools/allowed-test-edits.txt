@@ -24,3 +24,5 @@ atlas/tests/test_iteration1.py::link_libs  # D-AM-47
 atlas/tests/test_report_archive.py::TestFixRound1Publish.test_a_stage_sharing_the_waiting_report_inode_is_never_truncated  # D-AM-47
 atlas/tests/test_report_archive.py::TestFixRound1Publish.test_another_stale_stage_is_archived_then_removed  # D-AM-47
 atlas/tests/test_report_archive.py::TestFixRound1Publish.test_a_stale_stage_that_cannot_be_archived_stays_and_is_named  # D-AM-47
+tests/test_install_resident.py::InstallResident.test_without_resident_user_prints_hint_and_no_files  # D-AM-64
+tests/test_install_failclosed.py::FailClosed.test_resident_upgrade_command_twice  # D-AM-64

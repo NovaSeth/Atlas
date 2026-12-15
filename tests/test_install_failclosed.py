@@ -263,7 +263,14 @@ class FailClosed(Harness):
         self.assertTrue((self.code / "atlas" / "atlas.py").exists())
         self.assertEqual(
             sorted(p.name for p in (self.tmp / "systemd").iterdir()),
-            ["sentinel-escalation.service", "sentinel-escalation.timer", "sentinel-stream.service"],
+            # D-AM-64: the two revive units are installed with the others
+            [
+                "atlas-resident-revive.service",
+                "atlas-resident-revive.timer",
+                "sentinel-escalation.service",
+                "sentinel-escalation.timer",
+                "sentinel-stream.service",
+            ],
         )
         sud = self.tmp / "sudoers"
         self.assertEqual(sorted(p.name for p in sud.iterdir()), ["atlas"])
