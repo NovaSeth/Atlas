@@ -407,8 +407,10 @@ sentinel/
   digest.py                    daily digest of the agent's sudo actions through the notifier outbox
   bus_alerts.py                alert-level bus events nobody handled, mailed by escalation.sh (state runtime/bus-alerts.json)
   escalation.sh                LLM-free path to the human: patrol-silent, patrol-missing, stream-silent, resident-dead, resident-unresponsive, alert-unacked, and the bus-alert notice
+  revive.py                    root, run by atlas-resident-revive.timer: restarts an active resident unit whose session sensor stays absent (floors, backoff, own state dir /var/lib/atlas-revive)
+  resident-sensor.sh           the session-sensor measurement shared by escalation.sh and revive.py
   session-sensor.sh            wakes an AI agent: `--once` prints the first burst and exits (monitor tool: one line per change); no polling inside the agent
-  units/*.service, *.timer     systemd templates (@ATLAS_CODE@, @ATLAS_STATE@, @ATLAS_USER@), rendered by install.sh
+  units/*.service, *.timer     systemd templates (@ATLAS_CODE@, @ATLAS_STATE@, @ATLAS_USER@), rendered by install.sh; atlas-resident-revive.service + .timer are the root revive
   units/crontab.example        the two cron lines (patrol, snapshot retention)
   units/verify-hardening.sh    offline analysis of the unit hardening, opt-in root-only transient probes (--print changes nothing)
   apache/sentinel-sensitive.conf   logs requests for .env, .git, wp-config, dumps ... to a separate log for stream.py

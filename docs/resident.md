@@ -108,6 +108,56 @@ escalation log says `resident sensor: not measurable`).
 **A resident that is woken by something other than `session-sensor.sh` must set `SENTINEL_RESIDENT_SENSOR_MAX_AGE=0`**,
 or it gets a false mail every 6 hours.
 
+### Revive: restart a resident that cannot act
+
+`resident-unresponsive` only tells you. The **revive** acts: when the resident unit is active, `RESIDENT-OFF` is absent
+and its session sensor has been absent for `SENTINEL_RESIDENT_REVIVE_AFTER` minutes, Atlas restarts the unit, at most once
+per `SENTINEL_RESIDENT_REVIVE_INTERVAL` minutes. The fresh session starts with the boot prompt (it reads `ALERT` and arms
+the sensor again). It exists for the case a refused model call (a usage limit, an expired login) leaves the process alive
+but nothing ever wakes the session again.
+
+It is off until you set it. Three steps:
+
+1. `SENTINEL_RESIDENT_UNIT=atlas-resident.service` in `sentinel.env` (the revive restarts only the unit named in its
+   root-owned unit file, `atlas-resident.service`; another value shows `unit-mismatch` and nothing happens).
+2. `SENTINEL_RESIDENT_REVIVE_AFTER=120` (recommended) in `sentinel.env`. Floors that hold whatever the file says: at least 30
+   minutes, and at least `SENTINEL_RESIDENT_SENSOR_MAX_AGE` when that is above 0; restarts are at least 60 minutes apart
+   (`SENTINEL_RESIDENT_REVIVE_INTERVAL`, default 360). A bad value turns the revive off and escalation names the key in its log.
+3. `sudo systemctl enable --now atlas-resident-revive.timer`. `install.sh` installs the unit and the timer on every run and
+   enables the timer itself when `sentinel.env` already names `atlas-resident.service`; it never disables it.
+
+What it does, every 10 minutes at :05 (escalation runs at :00): it measures the sensor itself with the same code as
+escalation (`sentinel/resident-sensor.sh`), keeps its own absence clock per unit invocation, writes its backoff stamp
+**before** it restarts (so a crash never repeats a restart within the interval), and runs `systemctl restart` on the one
+unit. It acts on nothing it cannot measure: a unit that is not active and running, `RESIDENT-OFF`, the pause
+`pauses/resident-revive` (a file with a reason, like the other pauses), an unreadable cgroup, a missing `InvocationID`, an
+invalid or zero setting each mean no restart.
+
+Where to look: `journalctl -u atlas-resident-revive` has one line per run (`resident-revive: <code>`), and
+`/var/lib/atlas-revive/status` the last code with its time. Codes: `off`, `invalid-setting`, `no-unit`, `unit-mismatch`,
+`resident-off`, `paused`, `not-active`, `no-invocation-id`, `unmeasurable`, `present`, `absent <minutes>`,
+`waiting-interval <minutes left>`, `clock-reset`, `revived`, `restart-failed`. After a restart escalation (the next run, up
+to 10 minutes later) emits one `resident.revived` bus event (warning; the daily digest lists it) and writes
+`resident revived: <unit> after <n> min without its session sensor (<result>)` to its log; it also logs
+`resident revive: not acting (<code>)` for 30 minutes after a `unit-mismatch`, `invalid-setting` or `restart-failed`. The
+`resident-unresponsive` mail keeps coming every 6 hours while the resident stays blocked: the revive does not replace it.
+The session that a revive starts finds `Session restarted by Atlas revive at <time> ...; the machine did not reboot` in
+its `BOOT` file and in its first prompt.
+
+**A resident that does long work must keep its sensor armed (run it in the background, re-arm it after each event)**, or
+it may be restarted in the middle of the work.
+
+Upgrading an existing install: run `install.sh` again (the revive unit and timer are installed with the other units).
+The resident unit file is rendered only with `--resident-user`, so run `install.sh --resident-user NAME --permission-mode
+MODE` again, or add the two lines `SuccessExitStatus=1` and `RestartForceExitStatus=1` in `[Service]` with
+`sudo systemctl edit atlas-resident`. They make a stop or restart of the resident unit end clean (`screen` exits 1 on
+SIGTERM, which would otherwise log `Failed with result` and raise a `systemd.unit-failed` alert); a launcher exit 1
+(network down) is still restarted. Without them every revive adds one such alert.
+
+If `systemctl restart` fails inside the hardened revive unit (the status says `restart-failed` and the unit fails), widen
+it with `sudo systemctl edit atlas-resident-revive.service`: raise `CapabilityBoundingSet=` or
+`RestrictAddressFamilies=` as the journal line suggests. The default stays narrow (`CAP_DAC_READ_SEARCH` only).
+
 ### The agent account is not a trusted account
 
 Do not put the agent account in `SENTINEL_TRUSTED_SUDO_USERS`: that list means "this person's sudo is routine and
