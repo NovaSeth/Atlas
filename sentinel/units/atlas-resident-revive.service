@@ -1,0 +1,48 @@
+# Atlas resident revive (D-AM-55): restart the ACTIVE resident unit when its session sensor has been absent for
+# SENTINEL_RESIDENT_REVIVE_AFTER minutes, at most once per SENTINEL_RESIDENT_REVIVE_INTERVAL. See docs/resident.md.
+#
+# Root on purpose, and narrow on purpose: the atlas account stays read-only, so the one privileged act (restarting one
+# unit) lives here, in a root-owned file nobody else can write.
+#  - No User=, no EnvironmentFile=: a value from the atlas-writable sentinel.env must never reach a root process
+#    environment. revive.py reads four allowlisted keys from it as data (D-AM-56).
+#  - The unit to restart is fixed on the ExecStart line below, not taken from the state; sentinel.env must name the same
+#    unit or nothing happens. To revive another resident unit use `systemctl edit atlas-resident-revive` (root).
+#  - CAP_DAC_READ_SEARCH only reads the 0750 atlas state dir (sentinel.env, pauses). If `systemctl restart` fails
+#    with permission errors on a host, widen CapabilityBoundingSet= / RestrictAddressFamilies= with a drop-in.
+#  - It writes only its StateDirectory (/var/lib/atlas-revive): the absence clock, the backoff, the stamp, the status.
+[Unit]
+Description=Atlas resident revive: restart an active resident unit whose session sensor stays absent
+Documentation=file://@ATLAS_CODE@/docs/resident.md
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -I @ATLAS_CODE@/sentinel/revive.py --state @ATLAS_STATE@ --code @ATLAS_CODE@ --unit atlas-resident.service
+SyslogIdentifier=atlas-resident-revive
+# Worst case: 60 s measurement + 30 s show + 240 s restart.
+TimeoutStartSec=300
+MemoryMax=64M
+StateDirectory=atlas-revive
+StateDirectoryMode=0755
+UMask=0022
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

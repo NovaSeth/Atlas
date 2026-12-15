@@ -69,7 +69,11 @@ class Base(unittest.TestCase):
             STUB_CGROUP=CG,
             PATH="%s:%s" % (self.bin, os.environ["PATH"]),
         )
-        for k in ("SENTINEL_RESIDENT_SENSOR_MAX_AGE", "SENTINEL_RESIDENT_REVIVE_AFTER", "SENTINEL_RESIDENT_REVIVE_INTERVAL"):
+        for k in (
+            "SENTINEL_RESIDENT_SENSOR_MAX_AGE",
+            "SENTINEL_RESIDENT_REVIVE_AFTER",
+            "SENTINEL_RESIDENT_REVIVE_INTERVAL",
+        ):
             env.pop(k, None)
         env.update(extra)
         return subprocess.run(["bash", str(ESC)], env=env, capture_output=True, text=True, timeout=90)
@@ -100,7 +104,9 @@ class RevivedEvent(Base):
         r = self.run_esc()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         evs = self.events()
-        self.assertEqual(len(evs), 1, (self.rt / "events.jsonl").read_text() if (self.rt / "events.jsonl").exists() else "")
+        self.assertEqual(
+            len(evs), 1, (self.rt / "events.jsonl").read_text() if (self.rt / "events.jsonl").exists() else ""
+        )
         ev = evs[0]
         self.assertEqual((ev["severity"], ev["confidence"]), ("warning", "measured"))
         self.assertEqual(ev["fingerprint"], "resident.revived:" + UNIT)
@@ -110,7 +116,9 @@ class RevivedEvent(Base):
         )
         self.assertIn(UNIT, ev["what"])
         self.assertIn("130", ev["message"])
-        self.assertEqual(self.log().count("resident revived: %s after 130 min without its session sensor (ok)" % UNIT), 1)
+        self.assertEqual(
+            self.log().count("resident revived: %s after 130 min without its session sensor (ok)" % UNIT), 1
+        )
         self.assertEqual((self.state / "revive-seen").read_text().strip(), ID1)
         self.stamp(rid=ID2, result="failed")  # a new id emits again
         self.run_esc()

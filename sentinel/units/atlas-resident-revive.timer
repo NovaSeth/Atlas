@@ -1,0 +1,13 @@
+[Unit]
+Description=Atlas resident revive every 10 minutes, five minutes after the escalation
+
+[Timer]
+# D-AM-61: *:05/10, escalation is *:00/10, so a restart (stop <= 90 s, start in milliseconds) never overlaps an
+# escalation run's liveness probe. UTC for the same DST reason as the escalation timer.
+# Persistent=false: a missed run (the machine was off) must not fire a restart the moment it boots.
+OnCalendar=*-*-* *:05/10:00 UTC
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

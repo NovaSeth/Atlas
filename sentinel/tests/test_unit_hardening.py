@@ -206,8 +206,8 @@ REVIVE_PROPS = [
     "SystemCallArchitectures=native",
     "SystemCallFilter=@system-service",
 ]
-# the measured score of `systemd-analyze security --offline` for the unit above (systemd 257, 2026-12-15) + 0.3
-REVIVE_EXPOSURE_MEASURED = 0.0  # replaced with the measured value in the feat commit
+# the measured score of `systemd-analyze security --offline` for the unit above (systemd 257, 2026-12-15): 1.6; the test allows +0.3
+REVIVE_EXPOSURE_MEASURED = 1.6
 
 
 class ReviveUnit(unittest.TestCase):
