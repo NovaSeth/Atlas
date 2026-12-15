@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -50,9 +51,13 @@ class Base(unittest.TestCase):
             'env | sort > "$S/env"\n'
             'case "$1" in\n'
             "  show)\n"
-            '    if [ "$3" = ControlGroup ]; then cat "$S/cg" 2>/dev/null; exit 0; fi\n'
+            '    if [ "$3" = ControlGroup ]; then\n'
+            '      [ -e "$S/flip-inactive" ] && sed -i "s/^ActiveState=.*/ActiveState=inactive/" "$S/show"\n'
+            '      [ -e "$S/flip-inv" ] && sed -i "s/^InvocationID=.*/InvocationID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/" "$S/show"\n'
+            '      cat "$S/cg" 2>/dev/null; exit 0\n'
+            "    fi\n"
             '    cat "$S/show"; exit 0 ;;\n'
-            "  restart)\n"
+            "  restart | try-restart)\n"
             '    echo "$2" >> "$S/restarts"\n'
             '    [ -e "$S/kill-parent" ] && { kill -9 "$PPID"; exit 1; }\n'
             '    n=$(( $(cat "$S/counter") + 1 )); echo "$n" > "$S/counter"\n'
@@ -116,6 +121,7 @@ class Base(unittest.TestCase):
             "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
             "SENTINEL_CGROUP_ROOT": str(self.cgroot),
             "SENTINEL_PROC_ROOT": str(self.proc),
+            "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid()),  # D-AM-56 (S-F5): the checkout is ours, not root's
         }
         if env:
             e.update(env)
@@ -507,9 +513,206 @@ class ReviveRestart(Base):
         self.set_absent_since(130)
         self.run_revive()
         calls = (self.stub / "calls").read_text().splitlines()
-        self.assertIn("restart %s" % UNIT, calls)
+        self.assertIn("try-restart %s" % UNIT, calls)  # D-AM-58 (C-F3): never starts an inactive unit
         self.assertIn("show -p LoadState -p ActiveState -p SubState -p InvocationID %s" % UNIT, calls)
-        self.assertEqual([c for c in calls if c.startswith("restart")], ["restart " + UNIT])
+        self.assertEqual([c for c in calls if "restart" in c], ["try-restart " + UNIT])
+
+
+class FixRound1(Base):
+    """Fix round 1 (T-AM-21 fix r1): C-F1..C-F4, C-F6, S-F1, S-F5."""
+
+    def test_c_f6_s_f1_unset_or_invalid_sensor_max_age_counts_as_60(self):
+        for key, value, hold, go in (
+            ("MAX", None, 50, 61),
+            ("MAX", "abc", 50, 61),
+            ("MAX", "0", None, 46),
+            ("MAX", "90", 80, 91),
+        ):
+            with self.subTest(value=value):
+                shutil.rmtree(self.rdir, True)
+                self.set_settings(AFTER="45", INTERVAL="360", **{key: value})
+                if hold:
+                    self.set_absent_since(hold)
+                    self.run_revive()
+                    self.assertEqual(self.restarts(), [], value)
+                    self.assertEqual(self.status(), "absent %d" % hold)
+                self.set_absent_since(go)
+                self.run_revive()
+                self.assertEqual(len(self.restarts()), 1, value)
+                (self.stub / "restarts").unlink()
+
+    def test_c_f1_symlinked_pauses_dir_counts_as_paused(self):
+        real = self.tmp / "elsewhere"
+        real.mkdir()
+        (self.state / "pauses").symlink_to(real)
+        self.set_absent_since(500)
+        self.assert_never("paused")
+
+    def test_c_f1_lookup_errors_count_as_switch_present(self):
+        import errno
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "sentinel"))
+        import revive
+
+        self.assertIsNone(revive.switch_present(str(self.state)))
+        (self.state / "RESIDENT-OFF").write_text("")
+        self.assertEqual(revive.switch_present(str(self.state)), "resident-off")
+        (self.state / "RESIDENT-OFF").unlink()
+        real_lstat = os.lstat
+        for err in (errno.EIO, errno.EACCES, errno.ELOOP, errno.ENOTDIR):
+
+            def fake(path, *a, _err=err, **k):
+                if path == "RESIDENT-OFF":
+                    raise OSError(_err, "boom")
+                return real_lstat(path, *a, **k)
+
+            with mock.patch.object(os, "lstat", fake):
+                self.assertEqual(revive.switch_present(str(self.state)), "resident-off", err)
+        (self.state / "pauses").mkdir()
+        self.assertIsNone(revive.switch_present(str(self.state)))
+        real_lstat = os.lstat
+
+        def fake2(path, *a, **k):
+            if path == "resident-revive":
+                raise OSError(errno.EIO, "boom")
+            return real_lstat(path, *a, **k)
+
+        with mock.patch.object(os, "lstat", fake2):
+            self.assertEqual(revive.switch_present(str(self.state)), "paused")
+
+    def test_c_f2_uninspectable_backoff_never_restarts(self):
+        import errno
+        from unittest import mock
+
+        sys.path.insert(0, str(ROOT / "sentinel"))
+        import revive
+
+        self.set_absent_since(500)
+        self.write_epoch_file("backoff", "%d\n" % (int(time.time()) - 99999))  # an old, harmless stamp
+        od = revive.OwnDir(str(self.rdir))
+        self.addCleanup(os.close, od.fd)
+        real_lstat = os.lstat
+
+        def fake(path, *a, **k):
+            if path == "backoff":
+                raise OSError(errno.EIO, "boom")
+            return real_lstat(path, *a, **k)
+
+        with mock.patch.object(os, "lstat", fake):
+            got = revive.backoff_gate(od, int(time.time()), 360)
+        self.assertEqual(got, ("clock-reset", None))
+        self.assertAlmostEqual(int((self.rdir / "backoff").read_text()), time.time(), delta=10)
+
+    def test_c_f2_unreadable_backoff_file_never_restarts(self):
+        self.set_absent_since(500)
+        (self.rdir / "backoff").mkdir()  # exists, is not a regular file: unknown state
+        r = self.run_revive()
+        self.assertEqual(self.restarts(), [], r.stdout + r.stderr)
+        self.assertEqual(self.status().split()[0] in ("clock-reset", "restart-failed"), True)
+
+    def test_c_f3_unit_stopped_between_measurement_and_restart_is_not_restarted(self):
+        self.set_absent_since(500)
+        (self.stub / "flip-inactive").write_text("")
+        r = self.run_revive()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.restarts(), [])
+        self.assertEqual(self.status(), "not-active")
+
+    def test_c_f3_new_invocation_between_measurement_and_restart_is_not_restarted(self):
+        self.set_absent_since(500)
+        (self.stub / "flip-inv").write_text("")
+        r = self.run_revive()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.restarts(), [])
+        self.assertEqual(self.status(), "not-active")
+
+    def test_c_f3_switch_appearing_before_the_restart_is_honoured(self):
+        sys.path.insert(0, str(ROOT / "sentinel"))
+        import revive
+
+        class Args:
+            state = str(self.state)
+            unit = UNIT
+            code = str(ROOT)
+
+        self.set_absent_since(500)
+        od = revive.OwnDir(str(self.rdir))
+        self.addCleanup(os.close, od.fd)
+        self.assertIsNone(revive.recheck(Args, od, INV0))
+        (self.state / "RESIDENT-OFF").write_text("")
+        self.assertEqual(revive.recheck(Args, od, INV0), "resident-off")
+
+    def test_s_f5_group_writable_code_is_refused(self):
+        code = self.tmp / "code"
+        shutil.copytree(ROOT / "sentinel", code / "sentinel", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        (code / "atlas").mkdir()
+        shutil.copy(ROOT / "atlas" / "envfile.py", code / "atlas" / "envfile.py")
+        self.set_absent_since(500)
+
+        def go(**kw):
+            cmd = [
+                "python3",
+                "-I",
+                str(code / "sentinel" / "revive.py"),
+                "--state",
+                str(self.state),
+                "--code",
+                str(code),
+            ]
+            cmd += ["--unit", UNIT, "--dir", str(self.rdir)]
+            e = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid())}
+            e.update(kw)
+            return subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=60)
+
+        r = go()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # control: owned by the trusted uid, not writable
+        self.assertEqual(self.restarts(), [UNIT])
+        (self.stub / "restarts").unlink()
+        shutil.rmtree(self.rdir, True)
+        self.set_absent_since(500)
+        for victim, mode in (
+            (code / "sentinel" / "revive.py", 0o775),
+            (code / "sentinel" / "resident-sensor.sh", 0o757),
+            (code / "atlas" / "envfile.py", 0o666),
+            (code / "sentinel", 0o775),
+            (code / "atlas", 0o777),
+            (code, 0o777),
+        ):
+            with self.subTest(victim=str(victim.relative_to(self.tmp))):
+                old = stat.S_IMODE(victim.stat().st_mode)
+                victim.chmod(mode)
+                try:
+                    r = go()
+                finally:
+                    victim.chmod(old)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(self.restarts(), [])
+                self.assertEqual(self.status(), "unsafe-code")
+        r = go(SENTINEL_REVIVE_TRUSTED_UID=str(os.getuid() + 1))  # foreign owner
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.restarts(), [])
+
+    def test_s_f5_symlinked_code_file_is_refused(self):
+        code = self.tmp / "code2"
+        shutil.copytree(ROOT / "sentinel", code / "sentinel", ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        (code / "atlas").mkdir()
+        real = self.tmp / "real-envfile.py"
+        shutil.copy(ROOT / "atlas" / "envfile.py", real)
+        (code / "atlas" / "envfile.py").symlink_to(real)
+        cmd = ["python3", "-I", str(code / "sentinel" / "revive.py"), "--state", str(self.state), "--code", str(code)]
+        cmd += ["--unit", UNIT, "--dir", str(self.rdir)]
+        e = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid())}
+        r = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.status(), "unsafe-code")
+
+    def test_s_f5_default_trusted_uid_is_root(self):
+        if os.getuid() == 0:
+            self.skipTest("running as root")
+        r = self.run_revive(env={"SENTINEL_REVIVE_TRUSTED_UID": None})  # the checkout belongs to us, not to uid 0
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.status(), "unsafe-code")
 
 
 class ReviveUsage(Base):

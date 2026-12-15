@@ -455,8 +455,46 @@ class ReviveInstall(unittest.TestCase):
         self.assertIn("rm -f /etc/systemd/system/atlas-resident-revive.service", out)
         self.assertIn("rm -f /etc/systemd/system/atlas-resident-revive.timer", out)
         self.assertRegex(out, r"reset-failed .*atlas-resident-revive\.service")
-        self.assertRegex(out, r"rm -r --one-file-system -- /var/lib/atlas-revive")
+        # C-F5: only the revive's own file names, then a non-recursive rmdir
+        self.assertRegex(out, r"rm -f -- /var/lib/atlas-revive/absent-since /var/lib/atlas-revive/backoff")
+        self.assertRegex(out, r"rmdir -- /var/lib/atlas-revive")
         self.assertNotIn("rm -rf", out)
+        self.assertNotRegex(out, r"rm -[a-zA-Z]*r")
+
+    def test_c_f5_uninstall_with_state_inside_the_revive_dir_removes_no_state(self):
+        d = self.tmp / "revive"
+        (d / "data").mkdir(parents=True)
+        (d / "data" / "sentinel.env").write_text("")
+        (d / "status").write_text("1 off\n")
+        r = subprocess.run(
+            ["bash", str(UNINSTALL), "--state", str(d / "data"), "--user", "atlas-test-nobody", "--dry-run"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "ATLAS_REVIVE_DIR": str(d)},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotRegex(r.stdout, r"rm -[a-zA-Z]*r")
+        self.assertTrue((d / "data" / "sentinel.env").exists())
+
+    def test_c_f5_install_refuses_state_or_code_overlapping_the_revive_dir(self):
+        d = self.tmp / "revive"
+        d.mkdir()
+        for flag, value in (("--state", d / "data"), ("--state", d), ("--code", d / "code"), ("--code", self.tmp)):
+            with self.subTest(flag=flag, value=str(value)):
+                args = ["--state", str(self.state), "--code", "/opt/atlas"]
+                args[args.index(flag) + 1] = str(value)
+                r = subprocess.run(
+                    ["bash", str(INSTALL), "--dry-run", *args, "--user", "atlas-test-nobody"],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    stdin=subprocess.DEVNULL,
+                    env={**os.environ, "ATLAS_ETC_DIR": str(self.etc), "ATLAS_REVIVE_DIR": str(d)},
+                )
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertIn("revive", r.stderr)
+                self.assertNotIn("[dry-run]", r.stdout)
 
 
 if __name__ == "__main__":

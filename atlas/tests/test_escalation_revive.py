@@ -222,6 +222,38 @@ class Forged(Base):
         self.assertEqual(self.events(), [])
 
 
+class MarkerNeverBlocks(Base):
+    def test_c_f4_fifo_as_revive_seen_does_not_stall_escalation(self):
+        self.stamp()
+        self.state.mkdir(exist_ok=True)
+        os.mkfifo(self.state / "revive-seen")
+        marker = self.state / "resident-sensor-absent-since"
+        marker.touch()
+        t = time.time() - 7200
+        os.utime(marker, (t, t))
+        t0 = time.monotonic()
+        r = self.run_esc()
+        self.assertLess(time.monotonic() - t0, 60, r.stderr)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)  # the existing alarm still goes out
+        self.assertIn("MAIL", self.mails.read_text())
+        self.assertIn("RESIDENT NOT RESPONDING", self.mails.read_text())
+        # at-least-once: the event may repeat, the marker is replaced by a regular file
+        self.assertTrue((self.state / "revive-seen").is_file())
+        self.run_esc()
+        self.assertLessEqual(len(self.events()), 2)
+        self.assertEqual((self.state / "revive-seen").read_text().strip(), ID1)
+
+    def test_c_f4_fifo_as_stamp_or_status_is_ignored_without_blocking(self):
+        for name in ("last", "status"):
+            (self.rev / name).unlink(missing_ok=True)
+            os.mkfifo(self.rev / name)
+        t0 = time.monotonic()
+        r = self.run_esc()
+        self.assertLess(time.monotonic() - t0, 60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.events(), [])
+
+
 class SettingsHeartbeat(Base):
     def test_invalid_settings_one_heartbeat_value_not_echoed(self):
         r = self.run_esc(SENTINEL_RESIDENT_REVIVE_AFTER="SECRETVAL$(x)", SENTINEL_RESIDENT_REVIVE_INTERVAL="12 h")
@@ -242,7 +274,7 @@ class SettingsHeartbeat(Base):
         p.chmod(0o644)
 
     def test_unit_mismatch_status_is_shown(self):
-        for code in ("unit-mismatch", "invalid-setting", "restart-failed"):
+        for code in ("unit-mismatch", "invalid-setting", "restart-failed", "unsafe-code"):
             with self.subTest(code=code):
                 shutil.rmtree(self.state, True)
                 self.status(code)
