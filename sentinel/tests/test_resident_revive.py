@@ -60,6 +60,7 @@ class Base(unittest.TestCase):
             "  restart | try-restart)\n"
             '    echo "$2" >> "$S/restarts"\n'
             '    [ -e "$S/kill-parent" ] && { kill -9 "$PPID"; exit 1; }\n'
+            '    [ -e "$S/no-change" ] && exit 0\n'
             '    n=$(( $(cat "$S/counter") + 1 )); echo "$n" > "$S/counter"\n'
             '    sed -i "s/^InvocationID=.*/InvocationID=$(printf \'%032x\' "$n")/" "$S/show"\n'
             '    exit "$(cat "$S/restart-rc" 2>/dev/null || echo 0)" ;;\n'
@@ -508,6 +509,22 @@ class ReviveRestart(Base):
         self.set_absent_since(500)
         self.run_revive()
         self.assertEqual(self.restarts(), [UNIT])  # a failed restart also waits the interval
+
+    def test_f7_try_restart_exit_0_without_a_new_invocation_is_a_failure(self):
+        """Codex r3 F7: try-restart can exit 0 and do nothing (the unit stopped meanwhile): not a revive."""
+        self.set_absent_since(130)
+        (self.stub / "no-change").write_text("")
+        r = self.run_revive()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.restarts(), [UNIT])
+        self.assertEqual(self.status(), "restart-failed")
+        self.assertIn("try-restart returned 0 but the unit did not restart", r.stderr)
+        self.assertEqual((self.rdir / "last").read_text().split()[-1], "failed")
+        self.assertTrue((self.rdir / "backoff").exists())
+        self.shift(10)
+        self.set_absent_since(500)
+        self.run_revive()
+        self.assertEqual(self.restarts(), [UNIT])  # the backoff holds either way
 
     def test_restart_command_is_exactly_systemctl_restart_unit(self):
         self.set_absent_since(130)

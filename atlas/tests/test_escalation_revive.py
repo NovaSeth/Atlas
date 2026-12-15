@@ -243,6 +243,25 @@ class MarkerNeverBlocks(Base):
         self.assertLessEqual(len(self.events()), 2)
         self.assertEqual((self.state / "revive-seen").read_text().strip(), ID1)
 
+    def test_r3_c_f4_directory_at_revive_seen_is_not_entered_and_alarms_still_run(self):
+        """Codex r3 C-F4: mv -fT, a random temp name; a directory planted at the marker gets no file."""
+        self.stamp()
+        self.state.mkdir(exist_ok=True)
+        (self.state / "revive-seen").mkdir()
+        os.mkfifo(self.state / "revive-seen.tmp")  # predictable old temp names have no effect
+        (self.state / ".revive-seen.tmp").symlink_to(self.tmp / "victim")
+        marker = self.state / "resident-sensor-absent-since"
+        marker.touch()
+        t = time.time() - 7200
+        os.utime(marker, (t, t))
+        r = self.run_esc()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("RESIDENT NOT RESPONDING", self.mails.read_text())
+        self.assertEqual(list((self.state / "revive-seen").iterdir()), [])
+        self.assertFalse((self.tmp / "victim").exists())
+        self.assertIn("marker not written", self.log())
+        self.assertEqual([p.name for p in self.state.glob(".revive-seen.*") if p.name != ".revive-seen.tmp"], [])
+
     def test_c_f4_fifo_as_stamp_or_status_is_ignored_without_blocking(self):
         for name in ("last", "status"):
             (self.rev / name).unlink(missing_ok=True)

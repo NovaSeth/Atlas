@@ -499,6 +499,70 @@ class InstallHardening(unittest.TestCase):
         named = re.findall(r"^  %s/\S+$" % re.escape(str(co)), r.stderr, re.M)
         self.assertEqual(len(named), 3, r.stderr)
 
+    def test_r3_f5_in_place_code_owned_by_a_non_root_account_gets_no_revive_units(self):
+        """Codex r3 F5: the root revive unit must never run a checkout a non-root account owns."""
+        co = self.checkout(git=True)  # owned by the current non-root user
+        sysd = self.tmp / "systemd"
+        sysd.mkdir()
+        r = subprocess.run(
+            [
+                "bash",
+                str(co / "install.sh"),
+                "--dry-run",
+                "--code",
+                str(co),
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**os.environ, "ATLAS_SYSTEMD_DIR": str(sysd)},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("atlas-resident-revive", r.stdout)
+        self.assertNotIn("resident revive timer not enabled", r.stdout)
+        self.assertRegex(r.stderr, r"revive units not installed")
+        self.assertIn("separate root-owned --code", r.stderr)
+        self.assertIn("sentinel-escalation.timer", r.stdout)  # everything else is unchanged
+        # an upgrade over existing revive unit files removes them, so a stale root unit never points at that tree
+        for n in ("atlas-resident-revive.service", "atlas-resident-revive.timer"):
+            (sysd / n).write_text("[Unit]\n")
+        r = subprocess.run(
+            [
+                "bash",
+                str(co / "install.sh"),
+                "--dry-run",
+                "--code",
+                str(co),
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env={**os.environ, "ATLAS_SYSTEMD_DIR": str(sysd)},
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(
+            "[dry-run] systemctl disable --now atlas-resident-revive.timer atlas-resident-revive.service", r.stdout
+        )
+        self.assertIn(
+            "[dry-run] rm -f %s/atlas-resident-revive.service %s/atlas-resident-revive.timer" % (sysd, sysd), r.stdout
+        )
+        self.assertNotIn("install -m 0644", "\n".join(ln for ln in r.stdout.splitlines() if "revive" in ln))
+
+    def test_r3_f5_a_copied_install_still_gets_the_revive_units(self):
+        co = self.checkout(git=True)
+        r = self.dry(co)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("[dry-run] render %s/code/sentinel/units/atlas-resident-revive.service" % self.tmp, r.stdout)
+        self.assertNotIn("revive units not installed", r.stderr)
+
     # --- fix round 1: C-F1, S-F1, S-F2, S-F4 ------------------------------------------------------------
 
     def test_templates_are_read_from_the_installed_code_dir(self):
