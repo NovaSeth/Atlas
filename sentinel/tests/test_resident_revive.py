@@ -45,7 +45,7 @@ class Base(unittest.TestCase):
         s = self.stub
         (self.bin / "systemctl").write_text(
             "#!/bin/bash\n"
-            f'S={s}\n'
+            f"S={s}\n"
             'echo "$*" >> "$S/calls"\n'
             'env | sort > "$S/env"\n'
             'case "$1" in\n'
@@ -54,7 +54,7 @@ class Base(unittest.TestCase):
             '    cat "$S/show"; exit 0 ;;\n'
             "  restart)\n"
             '    echo "$2" >> "$S/restarts"\n'
-            '    [ -e "$S/kill-parent" ] && kill -9 "$PPID"\n'
+            '    [ -e "$S/kill-parent" ] && { kill -9 "$PPID"; exit 1; }\n'
             '    n=$(( $(cat "$S/counter") + 1 )); echo "$n" > "$S/counter"\n'
             '    sed -i "s/^InvocationID=.*/InvocationID=$(printf \'%032x\' "$n")/" "$S/show"\n'
             '    exit "$(cat "$S/restart-rc" 2>/dev/null || echo 0)" ;;\n'
@@ -69,9 +69,7 @@ class Base(unittest.TestCase):
 
     # --- fixtures
     def set_show(self, load="loaded", active="active", sub="running", inv=INV0):
-        (self.stub / "show").write_text(
-            f"LoadState={load}\nActiveState={active}\nSubState={sub}\nInvocationID={inv}\n"
-        )
+        (self.stub / "show").write_text(f"LoadState={load}\nActiveState={active}\nSubState={sub}\nInvocationID={inv}\n")
 
     def inv(self):
         for ln in (self.stub / "show").read_text().splitlines():
@@ -84,11 +82,15 @@ class Base(unittest.TestCase):
             lines.append(f"SENTINEL_RESIDENT_UNIT={unit}")
         for k, v in kw.items():
             if v is not None:
-                name = k if k.startswith("SENTINEL_") else {
-                    "AFTER": "SENTINEL_RESIDENT_REVIVE_AFTER",
-                    "INTERVAL": "SENTINEL_RESIDENT_REVIVE_INTERVAL",
-                    "MAX": "SENTINEL_RESIDENT_SENSOR_MAX_AGE",
-                }[k]
+                name = (
+                    k
+                    if k.startswith("SENTINEL_")
+                    else {
+                        "AFTER": "SENTINEL_RESIDENT_REVIVE_AFTER",
+                        "INTERVAL": "SENTINEL_RESIDENT_REVIVE_INTERVAL",
+                        "MAX": "SENTINEL_RESIDENT_SENSOR_MAX_AGE",
+                    }[k]
+                )
                 lines.append(f"{name}={v}")
         (self.state / "sentinel.env").write_text("\n".join(lines) + "\n" + extra)
 
@@ -420,7 +422,10 @@ class ReviveForged(Base):
         self.assertEqual(self.status(), "off")
 
     def test_rf3_env_file_symlink_fifo_or_huge_is_off(self):
-        good = "SENTINEL_RESIDENT_UNIT=%s\nSENTINEL_RESIDENT_REVIVE_AFTER=120\nSENTINEL_RESIDENT_REVIVE_INTERVAL=360\n" % UNIT
+        good = (
+            "SENTINEL_RESIDENT_UNIT=%s\nSENTINEL_RESIDENT_REVIVE_AFTER=120\nSENTINEL_RESIDENT_REVIVE_INTERVAL=360\n"
+            % UNIT
+        )
         env = self.state / "sentinel.env"
         real = self.tmp / "real.env"
         real.write_text(good)

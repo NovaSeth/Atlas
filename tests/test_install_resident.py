@@ -338,8 +338,17 @@ class ReviveInstall(unittest.TestCase):
             else:
                 p.write_text(env_text)
         return subprocess.run(
-            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state), "--user",
-             "atlas-test-nobody"],
+            [
+                "bash",
+                str(INSTALL),
+                "--dry-run",
+                "--code",
+                "/opt/atlas",
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+            ],
             capture_output=True,
             text=True,
             timeout=120,
@@ -407,8 +416,21 @@ class ReviveInstall(unittest.TestCase):
         r = self.install()
         self.assertIn("SENTINEL_RESIDENT_REVIVE_AFTER", r.stdout)
         r = subprocess.run(
-            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state), "--user",
-             "atlas-test-nobody", "--resident-user", "ops-test", "--permission-mode", "default"],
+            [
+                "bash",
+                str(INSTALL),
+                "--dry-run",
+                "--code",
+                "/opt/atlas",
+                "--state",
+                str(self.state),
+                "--user",
+                "atlas-test-nobody",
+                "--resident-user",
+                "ops-test",
+                "--permission-mode",
+                "default",
+            ],
             capture_output=True,
             text=True,
             timeout=120,

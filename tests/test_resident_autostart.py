@@ -859,8 +859,10 @@ class StartScript(unittest.TestCase):
         d.mkdir(exist_ok=True)
         d.chmod(0o755)
         epoch = int(time.time()) - age
-        line = text if text is not None else "v1 %s %d %s %s %d %s\n" % (
-            self.REVIVE_ID, epoch, boot or self.boot_id(), unit, minutes, result
+        line = (
+            text
+            if text is not None
+            else "v1 %s %d %s %s %d %s\n" % (self.REVIVE_ID, epoch, boot or self.boot_id(), unit, minutes, result)
         )
         p = d / "last"
         p.unlink(missing_ok=True)
@@ -877,7 +879,9 @@ class StartScript(unittest.TestCase):
         boot = (self.notes / "BOOT").read_text().splitlines()
         self.assertTrue(boot[1].startswith("Machine came up after a restart. Uptime when the resident started: "), why)
         trace = self.trace.read_text()
-        self.assertIn("The machine (re)started and I was started automatically by atlas-resident.service. Follow", trace)
+        self.assertIn(
+            "The machine (re)started and I was started automatically by atlas-resident.service. Follow", trace
+        )
         self.assertNotIn("revive", (self.notes / "BOOT").read_text().lower(), why)
         self.assertNotIn("revive", trace.lower(), why)
         self.assertFalse((self.notes / "revive-seen").exists(), why)
@@ -948,7 +952,11 @@ class StartScript(unittest.TestCase):
         self.assertEqual((self.notes / "revive-seen").read_text().strip(), self.REVIVE_ID)
 
     def test_rf3_hostile_stamp_not_in_boot(self):
-        good = "v1 %s %d %s atlas-resident.service 130 pending\n" % (self.REVIVE_ID, int(time.time()) - 20, self.boot_id())
+        good = "v1 %s %d %s atlas-resident.service 130 pending\n" % (
+            self.REVIVE_ID,
+            int(time.time()) - 20,
+            self.boot_id(),
+        )
         cases = {
             "oversized": good.rstrip("\n") + " " * 600 + "\n",
             "old epoch": {"age": 1000},
