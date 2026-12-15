@@ -280,119 +280,122 @@ def clean(text, limit=200):
     return "".join(c for c in text if c.isprintable())[:limit]
 
 
-def decide(args, od):
-    """One decision. Returns (code, detail or None, exit code)."""
-    now = int(time.time())
-    # 2. settings
+def settings_gate(args):
+    """Steps 2-4. Returns (refusal code, effective AFTER, effective INTERVAL); the code is None when it may go on."""
     cfg = read_settings(args.state)
     after = cfg.get(KEY_AFTER)
     if after is None or (NUM_RE.match(after) and int(after) == 0):
-        return "off", None, 0
+        return "off", 0, 0
     interval = cfg.get(KEY_INTERVAL, DEFAULT_INTERVAL)
     if not NUM_RE.match(after) or not NUM_RE.match(interval):
-        return "invalid-setting", None, 0
+        return "invalid-setting", 0, 0
     after_eff = effective_after(int(after), cfg.get(KEY_MAX_AGE))
     interval_eff = effective_interval(int(interval))
-    # 3. the unit
     cfg_unit = cfg.get(KEY_UNIT, "")
     if not cfg_unit:
-        return "no-unit", None, 0
+        return "no-unit", 0, 0
     if cfg_unit != args.unit:
-        return "unit-mismatch", None, 0
-    # 4. switches (any entry by the name counts: a forged one only prevents a restart, the safe direction)
-    for path in (
-        os.path.join(args.state, "RESIDENT-OFF"),
-        os.path.join(args.state, "pauses", "resident-revive"),
-    ):
+        return "unit-mismatch", 0, 0
+    # any entry by the name counts: a forged switch only prevents a restart, the safe direction
+    for name, code in (("RESIDENT-OFF", "resident-off"), (os.path.join("pauses", "resident-revive"), "paused")):
         try:
-            os.lstat(path)
+            os.lstat(os.path.join(args.state, name))
         except OSError:
             continue
-        return ("resident-off" if path.endswith("RESIDENT-OFF") else "paused"), None, 0
-    # 5. the unit must be loaded, active and running, with an invocation id
+        return code, 0, 0
+    return None, after_eff, interval_eff
+
+
+def observe(args, od):
+    """Steps 5-6. Returns (code, invocation id): `absent` means go on, every other code is a refusal."""
     props = show_unit(args.unit)
     if props is None:
         od.remove("absent-since")
-        return "unmeasurable", None, 0
-    if (props.get("LoadState"), props.get("ActiveState"), props.get("SubState")) != (
-        "loaded",
-        "active",
-        "running",
-    ):
+        return "unmeasurable", ""
+    if (props.get("LoadState"), props.get("ActiveState"), props.get("SubState")) != ("loaded", "active", "running"):
         od.remove("absent-since")
-        return "not-active", None, 0
+        return "not-active", ""
     inv = props.get("InvocationID", "")
     if not INVOCATION_RE.match(inv):
-        return "no-invocation-id", None, 0
-    # 6. measure
+        return "no-invocation-id", ""
     state = measure(args.code, args.unit)
-    if state == "present":
-        od.remove("absent-since")
-        return "present", None, 0
-    if state == "unmeasurable":
-        od.remove("absent-since")
-        return "unmeasurable", None, 0
-    # 7. our own absence clock, keyed by the invocation (a restarted unit starts again)
-    since = None
+    if state != "absent":
+        od.remove("absent-since")  # present or unmeasurable: the clock stops
+    return state, inv
+
+
+def absent_seconds(od, inv, now):
+    """Step 7: how long this invocation has been without a sensor, by our own clock (a restarted unit starts again)."""
     m = ABSENT_RE.match((od.read("absent-since", 128) or "").strip())
     if m and m.group(1) == inv and int(m.group(2)) <= now:
-        since = int(m.group(2))
-    if since is None:
-        od.write("absent-since", "%s %d\n" % (inv, now))
-        since = now
-    absent_s = now - since
-    absent_min = min(absent_s // 60, 999999)
-    if absent_s < after_eff * 60:
-        return "absent", absent_min, 0
-    # 8. backoff
-    if od.exists("backoff"):  # an unreadable or oversized own file counts as malformed, not as missing
-        text = (od.read("backoff", 64) or "").strip()
-        if not EPOCH_RE.match(text) or int(text) > now + FUTURE_SLACK:
-            od.write("backoff", "%d\n" % now, durable=True)
-            return "clock-reset", None, 0
-        young = now - int(text)
-        if young < interval_eff * 60:
-            return (
-                "waiting-interval",
-                min(-(-(interval_eff * 60 - young) // 60), 999999),
-                0,
-            )
-    # 9. restart: the backoff first (durable), then the stamp, then the one command
+        return now - int(m.group(2))
+    od.write("absent-since", "%s %d\n" % (inv, now))
+    return 0
+
+
+def backoff_gate(od, now, interval_eff):
+    """Step 8. Returns (code, detail) for a refusal, or None when a restart is allowed."""
+    if not od.exists("backoff"):
+        return None
+    text = (od.read("backoff", 64) or "").strip()  # an unreadable or oversized own file counts as malformed
+    if not EPOCH_RE.match(text) or int(text) > now + FUTURE_SLACK:
+        od.write("backoff", "%d\n" % now, durable=True)
+        return "clock-reset", None
+    young = now - int(text)
+    if young < interval_eff * 60:
+        return "waiting-interval", min(-(-(interval_eff * 60 - young) // 60), 999999)
+    return None
+
+
+def restart(args, od, now, absent_min):
+    """Step 9: the backoff first (durable), then the stamp, then the one command. Returns (code, exit code)."""
     try:
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except OSError:
         boot_id = ""
     if not BOOT_ID_RE.match(boot_id):
-        return "unmeasurable", None, 0
-    rid = secrets.token_hex(8)
-    stamp = "v1 %s %d %s %s %d %%s\n" % (rid, now, boot_id, args.unit, absent_min)
+        return "unmeasurable", 0
+    stamp = "v1 %s %d %s %s %d %%s\n" % (secrets.token_hex(8), now, boot_id, args.unit, absent_min)
     try:
         od.write("backoff", "%d\n" % now, durable=True)
         od.write("last", stamp % "pending", durable=True)
     except OSError as e:
         print(
-            "resident-revive: cannot record the restart, not restarting: %s" % clean(e.strerror or ""),
-            file=sys.stderr,
+            "resident-revive: cannot record the restart, not restarting: %s" % clean(e.strerror or ""), file=sys.stderr
         )
-        return "restart-failed", None, 1
+        return "restart-failed", 1
     rc, _, err = run(["systemctl", "restart", args.unit], RESTART_TIMEOUT)
     ok = rc == 0
     try:
         od.write("last", stamp % ("ok" if ok else "failed"), durable=True)
         od.remove("absent-since")
     except OSError as e:
-        print(
-            "resident-revive: cannot update the stamp: %s" % clean(e.strerror or ""),
-            file=sys.stderr,
-        )
-    if not ok:
-        print(
-            "resident-revive: systemctl restart failed (%s): %s"
-            % (rc, clean(err.strip().splitlines()[0] if err.strip() else "")),
-            file=sys.stderr,
-        )
-        return "restart-failed", None, 1
-    return "revived", None, 0
+        print("resident-revive: cannot update the stamp: %s" % clean(e.strerror or ""), file=sys.stderr)
+    if ok:
+        return "revived", 0
+    first = err.strip().splitlines()[0] if err.strip() else ""
+    print("resident-revive: systemctl restart failed (%s): %s" % (rc, clean(first)), file=sys.stderr)
+    return "restart-failed", 1
+
+
+def decide(args, od):
+    """One decision, in the order of the brief. Returns (code, detail or None, exit code)."""
+    now = int(time.time())
+    refusal, after_eff, interval_eff = settings_gate(args)
+    if refusal:
+        return refusal, None, 0
+    state, inv = observe(args, od)
+    if state != "absent":
+        return state, None, 0
+    absent_s = absent_seconds(od, inv, now)
+    absent_min = min(absent_s // 60, 999999)
+    if absent_s < after_eff * 60:
+        return "absent", absent_min, 0
+    wait = backoff_gate(od, now, interval_eff)
+    if wait is not None:
+        return wait[0], wait[1], 0
+    code, rc = restart(args, od, now, absent_min)
+    return code, None, rc
 
 
 def main(argv=None):
