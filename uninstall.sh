@@ -15,6 +15,8 @@ ETC_DIR=${ATLAS_ETC_DIR:-/etc/atlas}
 SUDOERS_DIR=${ATLAS_SUDOERS_DIR:-/etc/sudoers.d}
 APACHE_CONF_DIR=${ATLAS_APACHE_CONF_DIR:-/etc/apache2/conf-available}
 UNITS=(sentinel-stream.service sentinel-escalation.service sentinel-escalation.timer)
+REVIVE_UNITS=(atlas-resident-revive.service atlas-resident-revive.timer)   # D-AM-64
+REVIVE_DIR=${ATLAS_REVIVE_DIR:-/var/lib/atlas-revive}   # tests only: production removes the StateDirectory of the revive unit
 export PATH="$PATH:/usr/sbin:/sbin"
 
 while [ $# -gt 0 ]; do
@@ -67,12 +69,20 @@ fi
 
 say "stopping and removing the units"
 run systemctl disable --now sentinel-stream.service sentinel-escalation.timer sentinel-escalation.service || true
-for u in "${UNITS[@]}"; do
+run systemctl disable --now atlas-resident-revive.timer atlas-resident-revive.service || true
+for u in "${UNITS[@]}" "${REVIVE_UNITS[@]}"; do
     present "$SYSTEMD_DIR/$u" && run rm -f "$SYSTEMD_DIR/$u"
 done
 run systemctl daemon-reload
 # a removed unit that last ended in error stays listed by `systemctl --failed` until reset
-run systemctl reset-failed sentinel-stream.service sentinel-escalation.service atlas-resident.service 2>/dev/null || true
+run systemctl reset-failed sentinel-stream.service sentinel-escalation.service atlas-resident.service atlas-resident-revive.service 2>/dev/null || true
+
+# D-AM-64: the revive's own state directory (root's, written only by the revive unit). Removed only when it is a root-owned
+# directory and not a symlink; a dry run prints the command.
+if [ "$DRY" -eq 1 ] || { [ -d "$REVIVE_DIR" ] && [ ! -L "$REVIVE_DIR" ] && [ "$(stat -c %u "$REVIVE_DIR")" = 0 ]; }; then
+    say "removing the revive state $REVIVE_DIR"
+    run rm -r --one-file-system -- "$REVIVE_DIR"
+fi
 
 if present "$APACHE_CONF_DIR/sentinel-sensitive.conf"; then
     say "removing the Apache snippet"
