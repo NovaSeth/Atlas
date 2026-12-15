@@ -87,13 +87,11 @@ if [ "$DRY" -eq 1 ] || { [ -d "$REVIVE_DIR" ] && [ ! -L "$REVIVE_DIR" ] && [ "$(
     revive_files=()
     for n in "${REVIVE_NAMES[@]}"; do revive_files+=("$REVIVE_DIR/$n"); done
     run rm -f -- "${revive_files[@]}"
-    if [ "$DRY" -eq 0 ]; then
-        for t in "$REVIVE_DIR"/.*.????????; do
-            case ${t##*/} in
-                .absent-since.* | .backoff.* | .last.* | .status.*) [ -f "$t" ] && [ ! -L "$t" ] && rm -f -- "$t" ;;
-            esac
-        done
-    fi
+    # revive.py's temp names are exactly .<name>.<8 lowercase hex> (secrets.token_hex(4)); the whole basename is matched
+    revive_tmp_re='^\.(absent-since|backoff|last|status)\.[0-9a-f]{8}$'
+    for t in "$REVIVE_DIR"/.[!.]*; do
+        [[ ${t##*/} =~ $revive_tmp_re ]] && [ -f "$t" ] && [ ! -L "$t" ] && run rm -f -- "$t"
+    done
     run rmdir -- "$REVIVE_DIR" 2>/dev/null || say "$REVIVE_DIR kept: it holds files that are not the revive's own"
 fi
 

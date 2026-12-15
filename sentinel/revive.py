@@ -409,7 +409,7 @@ def recheck(args, od, inv):
     return None
 
 
-def restart(args, od, now, absent_min):
+def restart(args, od, now, absent_min, inv):
     """Step 9: the backoff first (durable), then the stamp, then the one command. Returns (code, exit code)."""
     try:
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -429,6 +429,13 @@ def restart(args, od, now, absent_min):
     # try-restart: a stop that slips in after the recheck can never turn into a start of an inactive unit (C-F3)
     rc, _, err = run(["systemctl", "try-restart", args.unit], RESTART_TIMEOUT)
     ok = rc == 0
+    if ok:
+        # F7: try-restart exits 0 also when it did nothing (the unit stopped meanwhile): a revive needs a NEW invocation
+        after = show_unit(args.unit)
+        new_inv = (after or {}).get("InvocationID", "")
+        if not INVOCATION_RE.match(new_inv) or new_inv == inv:
+            ok = False
+            print("resident-revive: try-restart returned 0 but the unit did not restart", file=sys.stderr)
     try:
         od.write("last", stamp % ("ok" if ok else "failed"), durable=True)
         od.remove("absent-since")
@@ -436,8 +443,9 @@ def restart(args, od, now, absent_min):
         print("resident-revive: cannot update the stamp: %s" % clean(e.strerror or ""), file=sys.stderr)
     if ok:
         return "revived", 0
-    first = err.strip().splitlines()[0] if err.strip() else ""
-    print("resident-revive: systemctl try-restart failed (%s): %s" % (rc, clean(first)), file=sys.stderr)
+    if rc != 0:
+        first = err.strip().splitlines()[0] if err.strip() else ""
+        print("resident-revive: systemctl try-restart failed (%s): %s" % (rc, clean(first)), file=sys.stderr)
     return "restart-failed", 1
 
 
@@ -481,7 +489,7 @@ def decide(args, od):
     refusal = recheck(args, od, inv)
     if refusal:
         return refusal, None, 0
-    code, rc = restart(args, od, now, absent_min)
+    code, rc = restart(args, od, now, absent_min, inv)
     return code, None, rc
 
 

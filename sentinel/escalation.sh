@@ -338,10 +338,13 @@ if [[ "$revive_stamp" =~ $revive_re ]]; then
             # the seen marker only after the emit succeeded: a failed emit is retried by the next run
             # atomic (temp + rename, which also replaces a FIFO or a symlink someone put there); a failure here means the
             # event may repeat next run: at-least-once is acceptable, the heartbeat says so
-            if printf '%s\n' "$r_id" > "$STATE/revive-seen.tmp.$$" 2>/dev/null && mv -f "$STATE/revive-seen.tmp.$$" "$STATE/revive-seen" 2>/dev/null; then
+            # mktemp: exclusive create under a random name (0600), so nothing planted at a predictable name is written
+            # through; mv -fT: a directory at the marker is not entered (the mv fails, the temp is removed)
+            r_tmp=$(mktemp "$STATE/.revive-seen.XXXXXXXX" 2>/dev/null)
+            if [ -n "$r_tmp" ] && printf '%s\n' "$r_id" > "$r_tmp" 2>/dev/null && mv -fT -- "$r_tmp" "$STATE/revive-seen" 2>/dev/null; then
                 heartbeat "resident revived: $r_unit after $r_min min without its session sensor ($r_result)"
             else
-                rm -f "$STATE/revive-seen.tmp.$$" 2>/dev/null
+                [ -z "$r_tmp" ] || rm -f -- "$r_tmp" 2>/dev/null
                 heartbeat "resident revived: $r_unit after $r_min min without its session sensor ($r_result); marker not written (the event may repeat)"
             fi
         else
