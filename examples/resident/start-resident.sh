@@ -20,6 +20,9 @@ log() { echo "start-resident: $*" >&2; }
 # env file is parsed, like RESIDENT_ENV_TRUSTED_*: harness-only (tests), never an env-file key, so the agent account
 # cannot point it elsewhere.
 REVIVE_DIR="${RESIDENT_REVIVE_DIR:-/var/lib/atlas-revive}"
+# The uid that must own the stamp and its ancestors: the env-file trusted uid (root) unless a harness says otherwise
+# (RESIDENT_REVIVE_TRUSTED_UID, tests only, same rules as RESIDENT_ENV_TRUSTED_UID).
+REVIVE_TRUSTED_UID="${RESIDENT_REVIVE_TRUSTED_UID:-${RESIDENT_ENV_TRUSTED_UID:-0}}"
 
 ENV_FILE="${RESIDENT_ENV:-/etc/atlas/resident.env}"
 if [ ! -r "$ENV_FILE" ]; then
@@ -383,17 +386,22 @@ fi
 # read into a variable and matched; it is never sourced, evaluated or printed raw, and only the validated fields are used.
 revive_id="" revive_when="" revive_unit="" revive_min=""
 revive_re='^v1 ([0-9a-f]{16}) ([0-9]{1,12}) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([A-Za-z0-9@._:-]{1,120}[.]service) ([0-9]{1,6}) (pending|ok)$'
+revive_trusted() { # path: owned by the stamp's trusted uid and not group/other-writable (a sticky world-writable dir is refused too)
+    local u m
+    read -r u m < <(stat -c '%u %a' "$1") || return 1
+    [ "$u" = "$REVIVE_TRUSTED_UID" ] && [ $((8#$m & 8#1022)) -eq 0 ]
+}
 revive_stamp() {
     local f="$REVIVE_DIR/last" real dir line boot now seen epoch
     [ -f "$f" ] && [ ! -L "$f" ] || return 1
     command -v realpath >/dev/null 2>&1 || return 1
     real=$(realpath -e -- "$f" 2>/dev/null) && [ "$real" = "$f" ] || return 1
-    mcp_trusted "$f" || return 1
+    revive_trusted "$f" || return 1
     dir="$f"
     while :; do
         dir="${dir%/*}"
         [ -n "$dir" ] || dir="/"
-        mcp_trusted "$dir" || return 1
+        revive_trusted "$dir" || return 1
         { [ "$dir" = "/" ] || [ "$dir" = "${RESIDENT_ENV_TRUSTED_ROOT:-/}" ]; } && break
     done
     [ "$(wc -c <"$f" 2>/dev/null)" -le 512 ] 2>/dev/null || return 1

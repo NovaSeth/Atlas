@@ -437,7 +437,7 @@ def restart(args, od, now, absent_min):
     if ok:
         return "revived", 0
     first = err.strip().splitlines()[0] if err.strip() else ""
-    print("resident-revive: systemctl restart failed (%s): %s" % (rc, clean(first)), file=sys.stderr)
+    print("resident-revive: systemctl try-restart failed (%s): %s" % (rc, clean(first)), file=sys.stderr)
     return "restart-failed", 1
 
 

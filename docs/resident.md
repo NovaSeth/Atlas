@@ -121,21 +121,22 @@ It is off until you set it. Three steps:
 1. `SENTINEL_RESIDENT_UNIT=atlas-resident.service` in `sentinel.env` (the revive restarts only the unit named in its
    root-owned unit file, `atlas-resident.service`; another value shows `unit-mismatch` and nothing happens).
 2. `SENTINEL_RESIDENT_REVIVE_AFTER=120` (recommended) in `sentinel.env`. Floors that hold whatever the file says: at least 30
-   minutes, and at least `SENTINEL_RESIDENT_SENSOR_MAX_AGE` when that is above 0; restarts are at least 60 minutes apart
+   minutes, and at least `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (unset or invalid counts as 60, as in escalation; an explicit `0`
+   adds no floor beyond 30); restarts are at least 60 minutes apart
    (`SENTINEL_RESIDENT_REVIVE_INTERVAL`, default 360). A bad value turns the revive off and escalation names the key in its log.
 3. `sudo systemctl enable --now atlas-resident-revive.timer`. `install.sh` installs the unit and the timer on every run and
    enables the timer itself when `sentinel.env` already names `atlas-resident.service`; it never disables it.
 
 What it does, every 10 minutes at :05 (escalation runs at :00): it measures the sensor itself with the same code as
 escalation (`sentinel/resident-sensor.sh`), keeps its own absence clock per unit invocation, writes its backoff stamp
-**before** it restarts (so a crash never repeats a restart within the interval), and runs `systemctl restart` on the one
+**before** it restarts (so a crash never repeats a restart within the interval), and runs `systemctl try-restart` on the one
 unit. It acts on nothing it cannot measure: a unit that is not active and running, `RESIDENT-OFF`, the pause
 `pauses/resident-revive` (a file with a reason, like the other pauses), an unreadable cgroup, a missing `InvocationID`, an
 invalid or zero setting each mean no restart.
 
 Where to look: `journalctl -u atlas-resident-revive` has one line per run (`resident-revive: <code>`), and
 `/var/lib/atlas-revive/status` the last code with its time. Codes: `off`, `invalid-setting`, `no-unit`, `unit-mismatch`,
-`resident-off`, `paused`, `not-active`, `no-invocation-id`, `unmeasurable`, `present`, `absent <minutes>`,
+`resident-off`, `paused`, `not-active`, `no-invocation-id`, `unmeasurable`, `unsafe-code`, `present`, `absent <minutes>`,
 `waiting-interval <minutes left>`, `clock-reset`, `revived`, `restart-failed`. After a restart escalation (the next run, up
 to 10 minutes later) emits one `resident.revived` bus event (warning; the daily digest lists it) and writes
 `resident revived: <unit> after <n> min without its session sensor (<result>)` to its log; it also logs
@@ -143,6 +144,20 @@ to 10 minutes later) emits one `resident.revived` bus event (warning; the daily 
 `resident-unresponsive` mail keeps coming every 6 hours while the resident stays blocked: the revive does not replace it.
 The session that a revive starts finds `Session restarted by Atlas revive at <time> ...; the machine did not reboot` in
 its `BOOT` file and in its first prompt.
+
+Accepted limits: a revive that is cut off after it wrote its `pending` stamp but before the restart can leave the stamp behind,
+and one unrelated restart of the unit within 15 minutes may then be labelled a revive in `BOOT` (a wording error only; the id is
+used once). With `SuccessExitStatus=1` a launcher exit 1 (network down) is retried without a `systemd.unit-failed` alert until
+the unit's `StartLimitBurst` is reached. The revive runs only when its code (the code directory, `sentinel/`, `atlas/`,
+`revive.py`, `resident-sensor.sh`, `envfile.py`) is root-owned, not group/other-writable and not a symlink; otherwise the status
+is `unsafe-code` and nothing is restarted. The restart is `systemctl try-restart`, after a second look at the unit and the
+switches, so a stop in between is never turned into a start.
+
+Check once on a new host that the revive can act: `sudo systemctl start atlas-resident-revive.service`, then read
+`/var/lib/atlas-revive/status` (with the feature off it says `off`, with a bad setup `unit-mismatch`, `invalid-setting` or
+`unsafe-code`) and `journalctl -u atlas-resident-revive`. A real restart test only where restarting the session is
+acceptable: set `SENTINEL_RESIDENT_REVIVE_AFTER=30`, stop the sensor, wait for status `revived`, then put the value back. If
+the status is `restart-failed`, use the drop-in below.
 
 **A resident that does long work must keep its sensor armed (run it in the background, re-arm it after each event)**, or
 it may be restarted in the middle of the work.
@@ -154,7 +169,7 @@ MODE` again, or add the two lines `SuccessExitStatus=1` and `RestartForceExitSta
 SIGTERM, which would otherwise log `Failed with result` and raise a `systemd.unit-failed` alert); a launcher exit 1
 (network down) is still restarted. Without them every revive adds one such alert.
 
-If `systemctl restart` fails inside the hardened revive unit (the status says `restart-failed` and the unit fails), widen
+If `systemctl try-restart` fails inside the hardened revive unit (the status says `restart-failed` and the unit fails), widen
 it with `sudo systemctl edit atlas-resident-revive.service`: raise `CapabilityBoundingSet=` or
 `RestrictAddressFamilies=` as the journal line suggests. The default stays narrow (`CAP_DAC_READ_SEARCH` only).
 

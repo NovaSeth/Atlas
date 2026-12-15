@@ -7,7 +7,7 @@
 #    environment. revive.py reads four allowlisted keys from it as data (D-AM-56).
 #  - The unit to restart is fixed on the ExecStart line below, not taken from the state; sentinel.env must name the same
 #    unit or nothing happens. To revive another resident unit use `systemctl edit atlas-resident-revive` (root).
-#  - CAP_DAC_READ_SEARCH only reads the 0750 atlas state dir (sentinel.env, pauses). If `systemctl restart` fails
+#  - CAP_DAC_READ_SEARCH only reads the 0750 atlas state dir (sentinel.env, pauses). If `systemctl try-restart` fails
 #    with permission errors on a host, widen CapabilityBoundingSet= / RestrictAddressFamilies= with a drop-in.
 #  - It writes only its StateDirectory (/var/lib/atlas-revive): the absence clock, the backoff, the stamp, the status.
 [Unit]
