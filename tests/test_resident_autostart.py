@@ -1007,6 +1007,24 @@ class StartScript(unittest.TestCase):
         self.real_run(rdir)  # control: the very same stamp is accepted
         self.assertIn("Session restarted by Atlas revive", (self.notes / "BOOT").read_text())
 
+    def test_c_f7_stamp_owned_by_another_uid_is_not_trusted(self):
+        # RESIDENT_REVIVE_TRUSTED_UID is harness-only (default: the env-file trusted uid); the env file check still passes
+        rdir, _ = self.revive_stamp()
+        r = self.real_run_env(rdir, RESIDENT_REVIVE_TRUSTED_UID=str(os.getuid() + 1))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assert_normal_start("foreign owner")
+        r = self.real_run_env(
+            rdir, RESIDENT_REVIVE_TRUSTED_UID=str(os.getuid())
+        )  # control: the matching uid is accepted
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Session restarted by Atlas revive", (self.notes / "BOOT").read_text())
+
+    def real_run_env(self, rdir, **env):
+        self.trace.unlink(missing_ok=True)
+        (self.notes / "BOOT").unlink(missing_ok=True)
+        (self.notes / "revive-seen").unlink(missing_ok=True)
+        return self.run_script(RESIDENT_REVIVE_DIR=str(rdir), **env)
+
     def test_rf3_revive_dir_is_not_an_env_file_key(self):
         rdir, _ = self.revive_stamp()
         self.write_env("RESIDENT_REVIVE_DIR=%s\n" % rdir)
