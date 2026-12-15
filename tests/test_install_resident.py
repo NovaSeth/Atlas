@@ -3,6 +3,7 @@
 choice; the installer renders the resident files but never enables or starts the unit. uninstall.sh removes them."""
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -314,6 +315,124 @@ class InstallResident(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("atlas-resident.service", r.stdout)
         self.assertRegex(r.stdout, r"rm -f \S*/atlas/resident\.env")
+
+
+class ReviveInstall(unittest.TestCase):
+    """T-AM-21 (D-AM-64): the revive unit and timer are rendered and installed with the other units; the timer is
+    enabled only when sentinel.env names the fixed resident unit; uninstall removes both and the directory."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="atlas-install-revive-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state = self.tmp / "state"
+        self.state.mkdir()
+        self.etc = self.tmp / "etc" / "atlas"
+
+    def install(self, env_text=None, symlink=False):
+        p = self.state / "sentinel.env"
+        if env_text is not None:
+            if symlink:
+                real = self.tmp / "real.env"
+                real.write_text(env_text)
+                p.symlink_to(real)
+            else:
+                p.write_text(env_text)
+        return subprocess.run(
+            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state), "--user",
+             "atlas-test-nobody"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "ATLAS_ETC_DIR": str(self.etc)},
+        )
+
+    def test_dry_run_renders_and_installs_both_units(self):
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        for u in ("atlas-resident-revive.service", "atlas-resident-revive.timer"):
+            self.assertIn("[dry-run] render /opt/atlas/sentinel/units/%s" % u, out)
+            self.assertRegex(out, r"install -m 0644 \S+ /etc/systemd/system/%s" % re.escape(u))
+        # installed after the other units and before the one daemon-reload
+        last_install = out.rindex("/etc/systemd/system/atlas-resident-revive.timer")
+        self.assertLess(out.index("/etc/systemd/system/sentinel-escalation.timer"), last_install)
+        self.assertLess(last_install, out.index("systemctl daemon-reload"))
+        self.assertEqual(out.count("systemctl daemon-reload"), 1)
+
+    def test_timer_enabled_when_the_key_names_the_resident_unit(self):
+        for text in (
+            "SENTINEL_RESIDENT_UNIT=atlas-resident.service\n",
+            'SENTINEL_RESIDENT_UNIT="atlas-resident.service"\n',
+            "SENTINEL_RESIDENT_UNIT=\nSENTINEL_RESIDENT_UNIT=atlas-resident.service\n",  # the last line wins
+        ):
+            with self.subTest(text=text):
+                (self.state / "sentinel.env").unlink(missing_ok=True)
+                r = self.install(text)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("[dry-run] systemctl enable --now atlas-resident-revive.timer", r.stdout)
+                self.assertNotIn("resident revive timer not enabled", r.stdout)
+                self.assertLess(
+                    r.stdout.index("enable --now sentinel-escalation.timer"),
+                    r.stdout.index("enable --now atlas-resident-revive.timer"),
+                )
+
+    def test_timer_not_enabled_otherwise_and_never_disabled(self):
+        cases = {
+            "empty key": "SENTINEL_RESIDENT_UNIT=\n",
+            "other unit": "SENTINEL_RESIDENT_UNIT=other.service\n",
+            "later empty": "SENTINEL_RESIDENT_UNIT=atlas-resident.service\nSENTINEL_RESIDENT_UNIT=\n",
+            "no file": None,
+        }
+        for name, text in cases.items():
+            with self.subTest(name=name):
+                (self.state / "sentinel.env").unlink(missing_ok=True)
+                r = self.install(text)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("enable --now atlas-resident-revive.timer", r.stdout.replace("sudo systemctl", ""))
+                self.assertIn(
+                    "resident revive timer not enabled: SENTINEL_RESIDENT_UNIT in %s/sentinel.env is not "
+                    "atlas-resident.service; after setting it: sudo systemctl enable --now "
+                    "atlas-resident-revive.timer (and SENTINEL_RESIDENT_REVIVE_AFTER, docs/resident.md)" % self.state,
+                    r.stdout,
+                )
+                self.assertNotRegex(r.stdout, r"disable.*atlas-resident-revive")
+
+    def test_symlinked_sentinel_env_is_not_read(self):
+        r = self.install("SENTINEL_RESIDENT_UNIT=atlas-resident.service\n", symlink=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("resident revive timer not enabled", r.stdout)
+
+    def test_next_lines_mention_the_revive(self):
+        r = self.install()
+        self.assertIn("SENTINEL_RESIDENT_REVIVE_AFTER", r.stdout)
+        r = subprocess.run(
+            ["bash", str(INSTALL), "--dry-run", "--code", "/opt/atlas", "--state", str(self.state), "--user",
+             "atlas-test-nobody", "--resident-user", "ops-test", "--permission-mode", "default"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "ATLAS_ETC_DIR": str(self.etc)},
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SENTINEL_RESIDENT_REVIVE_AFTER", r.stdout.split("AI resident: NOT started", 1)[1])
+
+    def test_uninstall_dry_run_removes_both_units_and_the_directory(self):
+        r = subprocess.run(
+            ["bash", str(UNINSTALL), "--dry-run", "--state", str(self.state), "--user", "atlas-test-nobody"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        self.assertIn("systemctl disable --now atlas-resident-revive.timer atlas-resident-revive.service", out)
+        self.assertIn("rm -f /etc/systemd/system/atlas-resident-revive.service", out)
+        self.assertIn("rm -f /etc/systemd/system/atlas-resident-revive.timer", out)
+        self.assertRegex(out, r"reset-failed .*atlas-resident-revive\.service")
+        self.assertRegex(out, r"rm -r --one-file-system -- /var/lib/atlas-revive")
+        self.assertNotIn("rm -rf", out)
 
 
 if __name__ == "__main__":
