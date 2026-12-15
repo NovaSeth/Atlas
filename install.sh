@@ -255,6 +255,19 @@ CODE=${CODE%/}; STATE=${STATE%/}
 # dir inside one of them (e.g. --state /opt/atlas/atlas) would lose its baseline, config and history.
 # Real paths, so a symlink cannot hide the overlap. Checked before any action, dry run included.
 RCODE=$(realpath -m "$CODE"); RSTATE=$(realpath -m "$STATE")
+# D-AM-64 (C-F5): the revive's own directory is deleted by uninstall.sh; code or state at, above or below it would be
+# deleted or replaced with it. ATLAS_REVIVE_DIR is a test seam, like the other ATLAS_*_DIR variables.
+RREVIVE=$(realpath -m "${ATLAS_REVIVE_DIR:-/var/lib/atlas-revive}")
+for rp in "$RCODE" "$RSTATE"; do
+    case "$rp/" in
+        "$RREVIVE"/* ) revive_clash=1 ;;
+        *) case "$RREVIVE/" in "$rp"/*) revive_clash=1 ;; *) revive_clash=0 ;; esac ;;
+    esac
+    if [ "$revive_clash" = 1 ]; then
+        echo "install.sh: refusing: --code/--state ($rp) equals, contains or lies inside the revive directory $RREVIVE" \
+             "(it is owned by the revive unit and removed by uninstall.sh)" >&2; exit 2
+    fi
+done
 # D-AM-9: the state dir is chowned and chmodded as root: never a system directory, never somebody else's data.
 case $RSTATE in
     /|/etc|/usr|/bin|/sbin|/lib|/lib[0-9]*|/boot|/dev|/proc|/sys|/run|/root|/home|/var|/var/lib|/var/log|/opt|/srv|/tmp|/var/tmp)

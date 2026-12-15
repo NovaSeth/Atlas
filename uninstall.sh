@@ -77,11 +77,24 @@ run systemctl daemon-reload
 # a removed unit that last ended in error stays listed by `systemctl --failed` until reset
 run systemctl reset-failed sentinel-stream.service sentinel-escalation.service atlas-resident.service atlas-resident-revive.service 2>/dev/null || true
 
-# D-AM-64: the revive's own state directory (root's, written only by the revive unit). Removed only when it is a root-owned
-# directory and not a symlink; a dry run prints the command.
+# D-AM-64 (C-F5): the revive's own state directory (root's, written only by the revive unit). NEVER removed recursively:
+# only the file names revive.py writes (and its temp names .<name>.<hex>) are removed, then a non-recursive rmdir; a
+# directory that holds anything else stays and says so. Only when it is a root-owned directory and not a symlink; a dry
+# run prints the commands.
+REVIVE_NAMES=(absent-since backoff last status lock)
 if [ "$DRY" -eq 1 ] || { [ -d "$REVIVE_DIR" ] && [ ! -L "$REVIVE_DIR" ] && [ "$(stat -c %u "$REVIVE_DIR")" = 0 ]; }; then
-    say "removing the revive state $REVIVE_DIR"
-    run rm -r --one-file-system -- "$REVIVE_DIR"
+    say "removing the revive state files in $REVIVE_DIR"
+    revive_files=()
+    for n in "${REVIVE_NAMES[@]}"; do revive_files+=("$REVIVE_DIR/$n"); done
+    run rm -f -- "${revive_files[@]}"
+    if [ "$DRY" -eq 0 ]; then
+        for t in "$REVIVE_DIR"/.*.????????; do
+            case ${t##*/} in
+                .absent-since.* | .backoff.* | .last.* | .status.*) [ -f "$t" ] && [ ! -L "$t" ] && rm -f -- "$t" ;;
+            esac
+        done
+    fi
+    run rmdir -- "$REVIVE_DIR" 2>/dev/null || say "$REVIVE_DIR kept: it holds files that are not the revive's own"
 fi
 
 if present "$APACHE_CONF_DIR/sentinel-sensitive.conf"; then

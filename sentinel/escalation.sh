@@ -299,7 +299,7 @@ revive_read() {
     read -r rv_uid rv_mode rv_size < <(stat -c '%u %a %s' "$rv_file" 2>/dev/null) || return 1
     [ "$rv_uid" = "$REVIVE_UID" ] && [[ "$rv_mode" =~ ^[0-7]{3,4}$ ]] && [ $((8#$rv_mode & 8#022)) -eq 0 ] \
         && [[ "$rv_size" =~ ^[0-9]+$ ]] && [ "$rv_size" -le "$rv_max" ] || return 1
-    head -c "$((rv_max + 1))" "$rv_file" 2>/dev/null
+    timeout 2 head -c "$((rv_max + 1))" "$rv_file" 2>/dev/null
 }
 
 REVIVE_PY='import json, sys
@@ -318,7 +318,11 @@ revive_re='^v1 ([0-9a-f]{16}) ([0-9]{1,12}) [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 if [[ "$revive_stamp" =~ $revive_re ]]; then
     r_id=${BASH_REMATCH[1]} r_epoch=$((10#${BASH_REMATCH[2]})) r_unit=${BASH_REMATCH[3]}
     r_min=$((10#${BASH_REMATCH[4]})) r_result=${BASH_REMATCH[5]}
-    r_seen=$(head -c 64 "$STATE/revive-seen" 2>/dev/null)
+    # C-F4: the marker is atlas's own file but never allowed to stall the run: a regular file only, a bounded read
+    r_seen=
+    if [ -f "$STATE/revive-seen" ] && [ ! -L "$STATE/revive-seen" ]; then
+        r_seen=$(timeout 2 head -c 64 "$STATE/revive-seen" 2>/dev/null)
+    fi
     r_due=yes
     if [ "$r_id" = "$r_seen" ]; then
         r_due=no
@@ -332,8 +336,14 @@ if [[ "$revive_stamp" =~ $revive_re ]]; then
         if [ -n "$r_json" ] && SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" \
             timeout "$PROBE_TIMEOUT" python3 -I "$SDIR/bus.py" emit --json "$r_json" >/dev/null 2>&1; then
             # the seen marker only after the emit succeeded: a failed emit is retried by the next run
-            printf '%s\n' "$r_id" > "$STATE/revive-seen" 2>/dev/null
-            heartbeat "resident revived: $r_unit after $r_min min without its session sensor ($r_result)"
+            # atomic (temp + rename, which also replaces a FIFO or a symlink someone put there); a failure here means the
+            # event may repeat next run: at-least-once is acceptable, the heartbeat says so
+            if printf '%s\n' "$r_id" > "$STATE/revive-seen.tmp.$$" 2>/dev/null && mv -f "$STATE/revive-seen.tmp.$$" "$STATE/revive-seen" 2>/dev/null; then
+                heartbeat "resident revived: $r_unit after $r_min min without its session sensor ($r_result)"
+            else
+                rm -f "$STATE/revive-seen.tmp.$$" 2>/dev/null
+                heartbeat "resident revived: $r_unit after $r_min min without its session sensor ($r_result); marker not written (the event may repeat)"
+            fi
         else
             heartbeat "resident revived: bus emit failed (retried next run)"
         fi
@@ -346,7 +356,7 @@ revive_status_re='^([0-9]{1,12}) ([a-z-]{2,24})( [0-9]{1,6})?$'
 if [[ "$revive_status" =~ $revive_status_re ]]; then
     s_epoch=$((10#${BASH_REMATCH[1]}))
     case "${BASH_REMATCH[2]}" in
-        unit-mismatch | invalid-setting | restart-failed)
+        unit-mismatch | invalid-setting | restart-failed | unsafe-code)
             if [ $((now - s_epoch)) -lt 1800 ] && [ "$s_epoch" -le $((now + 60)) ]; then
                 heartbeat "resident revive: not acting (${BASH_REMATCH[2]})"
             fi
