@@ -33,7 +33,6 @@ sys.dont_write_bytecode = (
     True  # -I ignores PYTHONDONTWRITEBYTECODE; root must never write __pycache__ into the code dir
 )
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "atlas"))
-import envfile  # noqa: E402  (only envfile.parse is used: never envfile.load, which writes into the environment)
 
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._:-]{1,120}[.]service$")
 NUM_RE = re.compile(r"^[0-9]{1,6}$")
@@ -56,6 +55,7 @@ ALLOWED_KEYS = (KEY_UNIT, KEY_AFTER, KEY_INTERVAL, KEY_MAX_AGE)
 FLOOR_AFTER = 30
 FLOOR_INTERVAL = 60
 DEFAULT_INTERVAL = "360"
+DEFAULT_MAX_AGE = 60  # escalation.sh's SENSOR_MAX_AGE default and fallback
 MAX_ENV_FILE = 65536
 FUTURE_SLACK = 300  # a backoff stamp further in the future than this is a clock problem, not a young stamp
 SHOW_TIMEOUT = 30
@@ -147,10 +147,13 @@ class OwnDir:
             os.fsync(self.fd)
 
     def exists(self, name):
+        """False only when the name is certainly absent (ENOENT); any other error means "there, state unknown"."""
         try:
             os.lstat(name, dir_fd=self.fd)
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError:
+            return True
         return True
 
     def remove(self, name):
@@ -165,6 +168,8 @@ def read_settings(state):
     """The four allowlisted values. sentinel.env is atlas-writable, so it is opened without following a symlink and
     without blocking on a FIFO, must be a regular file of at most 64 KiB (else it counts as absent = revive off), and
     is parsed, never sourced. The environment wins as everywhere else; it comes from the root-owned unit."""
+    import envfile  # only envfile.parse is used (never load, which writes into the environment); imported after check_code
+
     values = {}
     try:
         fd = os.open(
@@ -192,9 +197,13 @@ def read_settings(state):
 
 
 def effective_after(after, max_age):
-    """D-AM-56: max(AFTER, SENSOR_MAX_AGE when it is a valid number > 0, 30)."""
+    """D-AM-56: max(AFTER, SENSOR_MAX_AGE, 30). An unset or invalid SENSOR_MAX_AGE counts as 60, the value escalation.sh
+    itself uses then (the plan's default; this settles the spec wording "if valid and > 0"); an explicit 0 switches the
+    escalation check off and adds no floor beyond 30."""
     floor = FLOOR_AFTER
-    if max_age is not None and NUM_RE.match(max_age) and int(max_age) > 0:
+    if max_age is None or not NUM_RE.match(max_age):
+        floor = max(floor, DEFAULT_MAX_AGE)
+    else:
         floor = max(floor, int(max_age))
     return max(after, floor)
 
@@ -280,6 +289,42 @@ def clean(text, limit=200):
     return "".join(c for c in text if c.isprintable())[:limit]
 
 
+def _absent(open_or_stat, *a, **k):
+    """True only when the lookup says ENOENT. Success and every other error (ELOOP, EACCES, EIO, ENOTDIR) mean the
+    switch may be there, so the caller counts it as present: an unknown state never restarts (C-F1)."""
+    try:
+        open_or_stat(*a, **k)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def switch_present(state):
+    """`resident-off`, `paused` or None. Looked up relative to descriptors; a symlinked pauses directory is not followed.
+    Any entry by the name counts: a forged switch only prevents a restart, the safe direction."""
+    try:
+        sfd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return "resident-off"
+    try:
+        if not _absent(os.lstat, "RESIDENT-OFF", dir_fd=sfd):
+            return "resident-off"
+        try:
+            pfd = os.open("pauses", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=sfd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return "paused"
+        try:
+            return None if _absent(os.lstat, "resident-revive", dir_fd=pfd) else "paused"
+        finally:
+            os.close(pfd)
+    finally:
+        os.close(sfd)
+
+
 def settings_gate(args):
     """Steps 2-4. Returns (refusal code, effective AFTER, effective INTERVAL); the code is None when it may go on."""
     cfg = read_settings(args.state)
@@ -296,12 +341,8 @@ def settings_gate(args):
         return "no-unit", 0, 0
     if cfg_unit != args.unit:
         return "unit-mismatch", 0, 0
-    # any entry by the name counts: a forged switch only prevents a restart, the safe direction
-    for name, code in (("RESIDENT-OFF", "resident-off"), (os.path.join("pauses", "resident-revive"), "paused")):
-        try:
-            os.lstat(os.path.join(args.state, name))
-        except OSError:
-            continue
+    code = switch_present(args.state)
+    if code:
         return code, 0, 0
     return None, after_eff, interval_eff
 
@@ -339,11 +380,32 @@ def backoff_gate(od, now, interval_eff):
         return None
     text = (od.read("backoff", 64) or "").strip()  # an unreadable or oversized own file counts as malformed
     if not EPOCH_RE.match(text) or int(text) > now + FUTURE_SLACK:
-        od.write("backoff", "%d\n" % now, durable=True)
+        try:
+            od.write("backoff", "%d\n" % now, durable=True)
+        except OSError as e:
+            print("resident-revive: cannot rewrite backoff: %s" % clean(e.strerror or ""), file=sys.stderr)
         return "clock-reset", None
     young = now - int(text)
     if young < interval_eff * 60:
         return "waiting-interval", min(-(-(interval_eff * 60 - young) // 60), 999999)
+    return None
+
+
+def recheck(args, od, inv):
+    """C-F3: the state may have changed during the measurement. Right before the restart the unit must still be loaded,
+    active and running with the SAME invocation the absence clock belongs to, and no switch may have appeared.
+    Returns a refusal code or None."""
+    code = switch_present(args.state)
+    if code:
+        return code
+    props = show_unit(args.unit)
+    if props is None:
+        return "unmeasurable"
+    if (props.get("LoadState"), props.get("ActiveState"), props.get("SubState")) != ("loaded", "active", "running"):
+        od.remove("absent-since")
+        return "not-active"
+    if props.get("InvocationID") != inv:
+        return "not-active"
     return None
 
 
@@ -364,7 +426,8 @@ def restart(args, od, now, absent_min):
             "resident-revive: cannot record the restart, not restarting: %s" % clean(e.strerror or ""), file=sys.stderr
         )
         return "restart-failed", 1
-    rc, _, err = run(["systemctl", "restart", args.unit], RESTART_TIMEOUT)
+    # try-restart: a stop that slips in after the recheck can never turn into a start of an inactive unit (C-F3)
+    rc, _, err = run(["systemctl", "try-restart", args.unit], RESTART_TIMEOUT)
     ok = rc == 0
     try:
         od.write("last", stamp % ("ok" if ok else "failed"), durable=True)
@@ -376,6 +439,27 @@ def restart(args, od, now, absent_min):
     first = err.strip().splitlines()[0] if err.strip() else ""
     print("resident-revive: systemctl restart failed (%s): %s" % (rc, clean(first)), file=sys.stderr)
     return "restart-failed", 1
+
+
+def check_code(code_dir):
+    """S-F5: root runs only root-owned code. The code directory, its sentinel and atlas subdirectories and the three files
+    this run executes or imports must be real (no symlink), owned by the trusted uid (0; SENTINEL_REVIVE_TRUSTED_UID is a
+    test seam read from our own root-owned environment) and not group/other-writable. Returns a problem text or None."""
+    raw = os.environ.get("SENTINEL_REVIVE_TRUSTED_UID", "0")
+    uid = int(raw) if raw.isdigit() else 0
+    for rel in ("", "sentinel", "atlas", "sentinel/revive.py", "sentinel/resident-sensor.sh", "atlas/envfile.py"):
+        path = os.path.join(code_dir, rel) if rel else code_dir
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return "%s is missing or unreadable" % (rel or "the code directory")
+        if stat.S_ISLNK(st.st_mode):
+            return "%s is a symlink" % (rel or "the code directory")
+        if st.st_uid != uid:
+            return "%s is not owned by the trusted user" % (rel or "the code directory")
+        if st.st_mode & 0o022:
+            return "%s is group- or other-writable" % (rel or "the code directory")
+    return None
 
 
 def decide(args, od):
@@ -394,6 +478,9 @@ def decide(args, od):
     wait = backoff_gate(od, now, interval_eff)
     if wait is not None:
         return wait[0], wait[1], 0
+    refusal = recheck(args, od, inv)
+    if refusal:
+        return refusal, None, 0
     code, rc = restart(args, od, now, absent_min)
     return code, None, rc
 
@@ -429,7 +516,12 @@ def main(argv=None):
     except Usage as e:
         print("resident-revive: %s" % e, file=sys.stderr)
         return 2
-    code, detail, rc = decide(args, od)
+    problem = check_code(args.code)
+    if problem:
+        print("resident-revive: unsafe code, not acting: %s" % problem, file=sys.stderr)
+        code, detail, rc = "unsafe-code", None, 2
+    else:
+        code, detail, rc = decide(args, od)
     line = code if detail is None else "%s %d" % (code, detail)
     try:
         od.write("status", "%d %s\n" % (int(time.time()), line))

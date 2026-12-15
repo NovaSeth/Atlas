@@ -599,7 +599,14 @@ class FixRound1(Base):
                 raise OSError(errno.EIO, "boom")
             return real_lstat(path, *a, **k)
 
-        with mock.patch.object(os, "lstat", fake):
+        real_open = os.open
+
+        def fake_open(path, *a, **k):
+            if path == "backoff":
+                raise OSError(errno.EIO, "boom")
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(os, "lstat", fake), mock.patch.object(os, "open", fake_open):
             got = revive.backoff_gate(od, int(time.time()), 360)
         self.assertEqual(got, ("clock-reset", None))
         self.assertAlmostEqual(int((self.rdir / "backoff").read_text()), time.time(), delta=10)
@@ -628,6 +635,8 @@ class FixRound1(Base):
         self.assertEqual(self.status(), "not-active")
 
     def test_c_f3_switch_appearing_before_the_restart_is_honoured(self):
+        from unittest import mock
+
         sys.path.insert(0, str(ROOT / "sentinel"))
         import revive
 
@@ -639,9 +648,10 @@ class FixRound1(Base):
         self.set_absent_since(500)
         od = revive.OwnDir(str(self.rdir))
         self.addCleanup(os.close, od.fd)
-        self.assertIsNone(revive.recheck(Args, od, INV0))
-        (self.state / "RESIDENT-OFF").write_text("")
-        self.assertEqual(revive.recheck(Args, od, INV0), "resident-off")
+        with mock.patch.dict(os.environ, {"PATH": "%s:%s" % (self.bin, os.environ["PATH"])}):
+            self.assertIsNone(revive.recheck(Args, od, INV0))
+            (self.state / "RESIDENT-OFF").write_text("")
+            self.assertEqual(revive.recheck(Args, od, INV0), "resident-off")
 
     def test_s_f5_group_writable_code_is_refused(self):
         code = self.tmp / "code"
@@ -661,7 +671,12 @@ class FixRound1(Base):
                 str(code),
             ]
             cmd += ["--unit", UNIT, "--dir", str(self.rdir)]
-            e = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid())}
+            e = {
+                "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
+                "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid()),
+                "SENTINEL_CGROUP_ROOT": str(self.cgroot),
+                "SENTINEL_PROC_ROOT": str(self.proc),
+            }
             e.update(kw)
             return subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=60)
 
@@ -702,7 +717,12 @@ class FixRound1(Base):
         (code / "atlas" / "envfile.py").symlink_to(real)
         cmd = ["python3", "-I", str(code / "sentinel" / "revive.py"), "--state", str(self.state), "--code", str(code)]
         cmd += ["--unit", UNIT, "--dir", str(self.rdir)]
-        e = {"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid())}
+        e = {
+            "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
+            "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid()),
+            "SENTINEL_CGROUP_ROOT": str(self.cgroot),
+            "SENTINEL_PROC_ROOT": str(self.proc),
+        }
         r = subprocess.run(cmd, env=e, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertEqual(self.status(), "unsafe-code")
@@ -744,7 +764,11 @@ class ReviveUsage(Base):
         d = self.tmp / "fresh"
         r = subprocess.run(
             ["python3", "-I", str(REVIVE), "--state", str(self.state), "--code", str(ROOT), "--unit", UNIT],
-            env={"PATH": "%s:%s" % (self.bin, os.environ["PATH"]), "STATE_DIRECTORY": str(d)},
+            env={
+                "PATH": "%s:%s" % (self.bin, os.environ["PATH"]),
+                "STATE_DIRECTORY": str(d),
+                "SENTINEL_REVIVE_TRUSTED_UID": str(os.getuid()),
+            },
             capture_output=True,
             text=True,
             timeout=60,
