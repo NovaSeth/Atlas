@@ -16,6 +16,11 @@ DRY=0
 
 log() { echo "start-resident: $*" >&2; }
 
+# D-AM-63: where the root revive leaves its stamp (sentinel/revive.py). Read from this script's own environment BEFORE the
+# env file is parsed, like RESIDENT_ENV_TRUSTED_*: harness-only (tests), never an env-file key, so the agent account
+# cannot point it elsewhere.
+REVIVE_DIR="${RESIDENT_REVIVE_DIR:-/var/lib/atlas-revive}"
+
 ENV_FILE="${RESIDENT_ENV:-/etc/atlas/resident.env}"
 if [ ! -r "$ENV_FILE" ]; then
     log "env file $ENV_FILE not readable"
@@ -371,14 +376,61 @@ if [ "$RESIDENT_PLUGINS" != all ]; then
     done
 fi
 
+# f3. Did Atlas itself restart this session (D-AM-63)? The stamp /var/lib/atlas-revive/last is written by the root revive
+# unit; it is accepted only when it cannot have come from the agent account: a regular file, not a symlink, trusted on
+# the file and on every ancestor (same walk as the MCP config), at most 512 bytes, exactly one line of the stamp form, from
+# THIS boot (a real reboot has a new boot id), fresh (15 min) and not yet used by an earlier start (revive-seen). It is
+# read into a variable and matched; it is never sourced, evaluated or printed raw, and only the validated fields are used.
+revive_id="" revive_when="" revive_unit="" revive_min=""
+revive_re='^v1 ([0-9a-f]{16}) ([0-9]{1,12}) ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}) ([A-Za-z0-9@._:-]{1,120}[.]service) ([0-9]{1,6}) (pending|ok)$'
+revive_stamp() {
+    local f="$REVIVE_DIR/last" real dir line boot now seen epoch
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    command -v realpath >/dev/null 2>&1 || return 1
+    real=$(realpath -e -- "$f" 2>/dev/null) && [ "$real" = "$f" ] || return 1
+    mcp_trusted "$f" || return 1
+    dir="$f"
+    while :; do
+        dir="${dir%/*}"
+        [ -n "$dir" ] || dir="/"
+        mcp_trusted "$dir" || return 1
+        { [ "$dir" = "/" ] || [ "$dir" = "${RESIDENT_ENV_TRUSTED_ROOT:-/}" ]; } && break
+    done
+    [ "$(wc -c <"$f" 2>/dev/null)" -le 512 ] 2>/dev/null || return 1
+    line=$(head -c 513 "$f" 2>/dev/null)
+    [[ $line =~ $revive_re ]] || return 1
+    epoch=$((10#${BASH_REMATCH[2]}))
+    read -r boot </proc/sys/kernel/random/boot_id 2>/dev/null || return 1
+    [ "$boot" = "${BASH_REMATCH[3]}" ] || return 1
+    now=$(date +%s)
+    [ "$epoch" -ge $((now - 900)) ] && [ "$epoch" -le $((now + 60)) ] || return 1
+    seen=$(head -c 64 "$NOTES/revive-seen" 2>/dev/null)
+    [ "$seen" != "${BASH_REMATCH[1]}" ] || return 1
+    revive_id="${BASH_REMATCH[1]}"
+    revive_unit="${BASH_REMATCH[4]}"
+    revive_min=$((10#${BASH_REMATCH[5]}))
+    revive_when=$(date -u -d "@$epoch" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null) || return 1
+}
+revive_stamp || revive_id=""
+
 if [ "$DRY" != 1 ]; then
     {
         date -u +%Y-%m-%dT%H:%M:%SZ
-        echo "Machine came up after a restart. Uptime when the resident started: $(uptime -p 2>/dev/null || cut -d' ' -f1 /proc/uptime)"
+        if [ -n "$revive_id" ]; then
+            echo "Session restarted by Atlas revive at $revive_when ($revive_unit ran $revive_min minutes without its session sensor); the machine did not reboot. Uptime: $(uptime -p 2>/dev/null || cut -d' ' -f1 /proc/uptime)"
+        else
+            echo "Machine came up after a restart. Uptime when the resident started: $(uptime -p 2>/dev/null || cut -d' ' -f1 /proc/uptime)"
+        fi
         echo "Kernel: $(uname -r)"
         echo "Toolset: plugins $plugins_word; MCP $mcp_word"
         if [ -n "$toolset_warn" ]; then echo "Toolset WARNING: the plugin allowlist was NOT applied ($toolset_warn); this session has the account's plugins."; fi
     } >"$NOTES/BOOT" || log "could not write BOOT (continuing)"
+    # the id is consumed once the session has been told, so a later crash restart or an operator restart is not a revive
+    if [ -n "$revive_id" ]; then
+        (umask 077 && printf '%s\n' "$revive_id" >"$NOTES/revive-seen") || log "could not write $NOTES/revive-seen (continuing)"
+    fi
+elif [ -n "$revive_id" ]; then
+    log "dry run: revive start $revive_id"
 fi
 
 # g. Fresh session (no --continue): cheap and predictable; context comes from the note files.
@@ -388,7 +440,9 @@ tool_line=""
 [ "${#toolset[@]}" -gt 0 ] && tool_line="Your plugins and MCP servers are limited on purpose to what $NOTES/BOOT lists; widening them is the human's change in the env file, not yours.
 "
 [ -r "$SENTINEL_ATLAS/AFTER-REBOOT.md" ] && legacy=" A legacy note also exists at $SENTINEL_ATLAS/AFTER-REBOOT.md (read it; you cannot delete it)."
-PROMPT="The machine (re)started and I was started automatically by atlas-resident.service. Follow $ATLAS_CODE/AGENTS.md.
+first_sentence="The machine (re)started and I was started automatically by atlas-resident.service."
+[ -n "$revive_id" ] && first_sentence="Atlas revive restarted me at $revive_when because $revive_unit ran $revive_min minutes without its session sensor; the machine did not reboot."
+PROMPT="$first_sentence Follow $ATLAS_CODE/AGENTS.md.
 Read $NOTES/BOOT and, if it exists, $NOTES/AFTER-REBOOT.md (a note the previous session left) and carry it out.$legacy
 Check Atlas: the stream is active, the heartbeat is fresh, and \`python3 $ATLAS_CODE/atlas/atlas.py check\` is clean.
 Arm the session sensor: if your harness can run a command in the background and wake you when it exits (Claude Code: Bash with run_in_background), run exactly: SENTINEL_ATLAS=$SENTINEL_ATLAS $ATLAS_CODE/sentinel/session-sensor.sh --once --reset ; after you have handled what it printed, run it again without --reset. Otherwise arm your monitor tool on the same command without --once and --reset, and re-arm it when it expires.
