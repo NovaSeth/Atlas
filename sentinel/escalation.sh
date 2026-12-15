@@ -18,6 +18,8 @@
 #   SENTINEL_RESIDENT_SCREEN  screen session name of the AI resident (empty = not checked)
 #   SENTINEL_RESIDENT_SENSOR_MAX_AGE  minutes the resident unit may run without its session sensor before it is
 #                           reported as not responding (default 60, 0 = check off)
+#   SENTINEL_RESIDENT_REVIVE_AFTER / _INTERVAL  read by the root revive (sentinel/revive.py); escalation only validates
+#                           them and shows its trail (step 2c). SENTINEL_REVIVE_DIR: where the revive keeps its files
 #   SENTINEL_LANG          language of the mail texts (en default, pl available)
 # State: $SENTINEL_ATLAS/runtime (SENTINEL_STATE overrides, for tests), SENTINEL_STREAM_HEARTBEAT.
 set -uo pipefail
@@ -273,6 +275,83 @@ if [ "$sensor_check" = yes ]; then
     esac
 else
     rm -f "$SENSOR_ABSENT_MARKER" "$SENSOR_FLAG"
+fi
+
+# --- 2c. The revive trail (D-AM-59, D-AM-65) ---
+# sentinel/revive.py (root, atlas-resident-revive.timer) restarts an active resident whose session sensor stays absent
+# and leaves a stamp in its own root-owned directory. This step only READS it: the stamp becomes ONE bus event and ONE
+# heartbeat line per revive id, and a stuck revive is named in the heartbeat. The resident-unresponsive marker, flag
+# and mail above are unchanged (the human keeps being told while the account is blocked) and no problem kind is added,
+# so the exit code is unchanged. The directory is root's, so a file is trusted only when it is a regular file that is
+# not a symlink, owned by SENTINEL_REVIVE_TRUSTED_UID (default 0; a test seam), not group/other-writable and small.
+REVIVE_DIR=${SENTINEL_REVIVE_DIR:-/var/lib/atlas-revive}
+REVIVE_UID=${SENTINEL_REVIVE_TRUSTED_UID:-0}
+for revive_key in SENTINEL_RESIDENT_REVIVE_AFTER SENTINEL_RESIDENT_REVIVE_INTERVAL; do
+    if [ -n "${!revive_key+x}" ] && [[ ! "${!revive_key}" =~ ^[0-9]{1,6}$ ]]; then
+        heartbeat "$revive_key is not a number of minutes, revive off"
+    fi
+done
+
+# Prints the content of $1 (at most $2 bytes; the size is checked first, so an oversized file never matches), or nothing.
+revive_read() {
+    local rv_file=$1 rv_max=$2 rv_uid rv_mode rv_size
+    [ ! -L "$REVIVE_DIR" ] && [ -f "$rv_file" ] && [ ! -L "$rv_file" ] || return 1
+    read -r rv_uid rv_mode rv_size < <(stat -c '%u %a %s' "$rv_file" 2>/dev/null) || return 1
+    [ "$rv_uid" = "$REVIVE_UID" ] && [[ "$rv_mode" =~ ^[0-7]{3,4}$ ]] && [ $((8#$rv_mode & 8#022)) -eq 0 ] \
+        && [[ "$rv_size" =~ ^[0-9]+$ ]] && [ "$rv_size" -le "$rv_max" ] || return 1
+    head -c "$((rv_max + 1))" "$rv_file" 2>/dev/null
+}
+
+REVIVE_PY='import json, sys
+unit, minutes, result, rid = sys.argv[1:5]
+print(json.dumps({
+    "sensor": "resident.revived", "severity": "warning", "confidence": "measured",
+    "what": "resident unit %s restarted by Atlas revive after %s min without its session sensor (result %s)"
+            % (unit, minutes, result),
+    "fingerprint": "resident.revived:" + unit,
+    "evidence": {"unit": unit, "absent_minutes": int(minutes), "result": result, "revive_id": rid, "digest": True},
+    "command": "systemctl status --lines=0 --no-pager " + unit,
+    "message": sys.argv[5],
+}, separators=(",", ":")))'
+revive_stamp=$(revive_read "$REVIVE_DIR/last" 512)
+revive_re='^v1 ([0-9a-f]{16}) ([0-9]{1,12}) [0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} ([A-Za-z0-9@._:-]{1,120}[.]service) ([0-9]{1,6}) (pending|ok|failed)$'
+if [[ "$revive_stamp" =~ $revive_re ]]; then
+    r_id=${BASH_REMATCH[1]} r_epoch=$((10#${BASH_REMATCH[2]})) r_unit=${BASH_REMATCH[3]}
+    r_min=$((10#${BASH_REMATCH[4]})) r_result=${BASH_REMATCH[5]}
+    r_seen=$(head -c 64 "$STATE/revive-seen" 2>/dev/null)
+    r_due=yes
+    if [ "$r_id" = "$r_seen" ]; then
+        r_due=no
+    elif [ "$r_result" = pending ]; then
+        # the run that wrote it may still be restarting; a stamp that stays pending was cut off: shown as unknown
+        if [ $((now - r_epoch)) -gt 900 ]; then r_result=unknown; else r_due=no; fi
+    fi
+    if [ "$r_due" = yes ]; then
+        r_json=$(python3 -I -c "$REVIVE_PY" "$r_unit" "$r_min" "$r_result" "$r_id" \
+            "$(t esc.resident_revived unit="$r_unit" minutes="$r_min")" 2>/dev/null)
+        if [ -n "$r_json" ] && SENTINEL_ATLAS="$ATLAS" SENTINEL_STATE_DIR="${SENTINEL_STATE_DIR:-$STATE}" \
+            timeout "$PROBE_TIMEOUT" python3 -I "$SDIR/bus.py" emit --json "$r_json" >/dev/null 2>&1; then
+            # the seen marker only after the emit succeeded: a failed emit is retried by the next run
+            printf '%s\n' "$r_id" > "$STATE/revive-seen" 2>/dev/null
+            heartbeat "resident revived: $r_unit after $r_min min without its session sensor ($r_result)"
+        else
+            heartbeat "resident revived: bus emit failed (retried next run)"
+        fi
+    fi
+fi
+
+# A revive that cannot act says so for 30 minutes after its last run (the code only, never free text).
+revive_status=$(revive_read "$REVIVE_DIR/status" 128)
+revive_status_re='^([0-9]{1,12}) ([a-z-]{2,24})( [0-9]{1,6})?$'
+if [[ "$revive_status" =~ $revive_status_re ]]; then
+    s_epoch=$((10#${BASH_REMATCH[1]}))
+    case "${BASH_REMATCH[2]}" in
+        unit-mismatch | invalid-setting | restart-failed)
+            if [ $((now - s_epoch)) -lt 1800 ] && [ "$s_epoch" -le $((now + 60)) ]; then
+                heartbeat "resident revive: not acting (${BASH_REMATCH[2]})"
+            fi
+            ;;
+    esac
 fi
 
 # --- 3. An alarm stands and the resident has not acknowledged it ---

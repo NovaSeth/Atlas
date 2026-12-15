@@ -70,6 +70,7 @@
   "esc.sign_unit": "{unit} inactive",
   "esc.sign_and": " and ",
   "esc.revive": " Revive: sudo systemctl start {unit}",
+  "esc.resident_revived": "Atlas restarted {unit} after {minutes} min without its session sensor: its session was not answering.",
   "esc.alert_unacked": "ALERT WITHOUT A RECIPIENT for {age} min — nobody acknowledged it. Content:\n{body}\n",
   "esc.stream_missing": "EVENT STREAM SILENT: file {file} is missing — the sentinel-stream daemon did not start or the file was deleted.\nCheck: systemctl status sentinel-stream\n",
   "esc.stream_silent": "EVENT STREAM SILENT for {age} min (threshold {limit}). The sentinel-stream daemon stopped beating.\nCheck: systemctl status sentinel-stream\n",

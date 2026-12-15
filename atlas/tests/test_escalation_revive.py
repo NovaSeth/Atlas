@@ -89,7 +89,7 @@ class Base(unittest.TestCase):
         return p.read_text() if p.exists() else ""
 
     def events(self):
-        p = self.rt / "events.jsonl"
+        p = self.atlas / "events.jsonl"
         if not p.exists():
             return []
         out = [json.loads(ln) for ln in p.read_text().splitlines() if ln.strip()]
@@ -105,7 +105,7 @@ class RevivedEvent(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         evs = self.events()
         self.assertEqual(
-            len(evs), 1, (self.rt / "events.jsonl").read_text() if (self.rt / "events.jsonl").exists() else ""
+            len(evs), 1, (self.atlas / "events.jsonl").read_text() if (self.atlas / "events.jsonl").exists() else ""
         )
         ev = evs[0]
         self.assertEqual((ev["severity"], ev["confidence"]), ("warning", "measured"))

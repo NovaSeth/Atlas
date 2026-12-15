@@ -44,8 +44,9 @@ _TS_PATTERNS = [
 
 # Sensors whose `what` text is written by this product, never copied from attacker-controlled input.
 # Everything else is shown to the agent by identifier only when redaction is on (audit 3).
+# resident.revived: its text is built by escalation.sh from fields it validated (unit name, minutes, result), never copied.
 TRUSTED_TEXT_SENSORS = frozenset(
-    {"atlas.patrol", "systemd.unit-failed", "stream.source-unreadable", "sentinel.wake-limit"}
+    {"atlas.patrol", "systemd.unit-failed", "stream.source-unreadable", "sentinel.wake-limit", "resident.revived"}
 )
 SENSOR_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 DEFAULT_WAKE_MAX_PER_HOUR = 12
