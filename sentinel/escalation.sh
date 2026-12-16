@@ -74,6 +74,7 @@ PING_TIMEOUT=20      # the optional external heartbeat
 BUS_TIMEOUT=60       # the bus alerts step (its own deadline inside)
 DRAIN_TIMEOUT=60     # the outbox drain (its own deadline inside)
 DIGEST_TIMEOUT=60    # the daily digest
+READ_TIMEOUT=2       # one bounded read of a small revive file (stamp, status, seen marker); D-AM-65
 RUN_BUDGET=240       # seconds after the start for the retry-safe steps
 STEP_MIN=10          # a step with less time left than this is skipped
 
@@ -299,7 +300,7 @@ revive_read() {
     read -r rv_uid rv_mode rv_size < <(stat -c '%u %a %s' "$rv_file" 2>/dev/null) || return 1
     [ "$rv_uid" = "$REVIVE_UID" ] && [[ "$rv_mode" =~ ^[0-7]{3,4}$ ]] && [ $((8#$rv_mode & 8#022)) -eq 0 ] \
         && [[ "$rv_size" =~ ^[0-9]+$ ]] && [ "$rv_size" -le "$rv_max" ] || return 1
-    timeout 2 head -c "$((rv_max + 1))" "$rv_file" 2>/dev/null
+    timeout "$READ_TIMEOUT" head -c "$((rv_max + 1))" "$rv_file" 2>/dev/null
 }
 
 REVIVE_PY='import json, sys
@@ -321,7 +322,7 @@ if [[ "$revive_stamp" =~ $revive_re ]]; then
     # C-F4: the marker is atlas's own file but never allowed to stall the run: a regular file only, a bounded read
     r_seen=
     if [ -f "$STATE/revive-seen" ] && [ ! -L "$STATE/revive-seen" ]; then
-        r_seen=$(timeout 2 head -c 64 "$STATE/revive-seen" 2>/dev/null)
+        r_seen=$(timeout "$READ_TIMEOUT" head -c 64 "$STATE/revive-seen" 2>/dev/null)
     fi
     r_due=yes
     if [ "$r_id" = "$r_seen" ]; then
