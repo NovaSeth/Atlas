@@ -104,9 +104,9 @@ class VersionAgreement(unittest.TestCase):
         text = (ROOT / "CHANGELOG.md").read_text()
         self.assertIn("## [%s] - " % self.version(), text)
         section = text.split("## [%s]" % self.version(), 1)[1].split("\n## [", 1)[0]
-        # D-AM-3: the release section names the tasks of its own batch (0.5.2: T-AM-18, T-AM-19, D-AM-47);
+        # D-AM-3: the release section names the tasks of its own batch (0.5.3: T-AM-21, D-AM-54);
         # T-AM-8..17 belong to the earlier sections, which stay in the file
-        for n in (18, 19):
+        for n in (21,):
             self.assertIn("[T-AM-%d]" % n, section)
         for part in (
             "### Added",
