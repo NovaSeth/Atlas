@@ -4,6 +4,36 @@ All notable changes to Atlas are listed here, one section per release tag
 ([Keep a Changelog](https://keepachangelog.com/en/1.1.0/) style). The release number is the `VERSION` file;
 `python3 atlas/atlas.py --version` prints it. The bracketed IDs name the work item behind each line.
 
+## [0.5.3] - 2026-12-15
+
+### Added
+
+- [T-AM-21] Resident revive: a root oneshot `atlas-resident-revive.service` with `atlas-resident-revive.timer` (every 10 minutes at :05, UTC; the escalation runs at :00) runs the new `sentinel/revive.py`. When the resident unit is active, not switched off (`RESIDENT-OFF`), not paused (`pauses/resident-revive`) and its session sensor has been absent for `SENTINEL_RESIDENT_REVIVE_AFTER` minutes, it runs `systemctl try-restart` of the unit fixed in its own unit file (`atlas-resident.service`; `sentinel.env` must name the same unit in `SENTINEL_RESIDENT_UNIT`, otherwise nothing happens), at most once per `SENTINEL_RESIDENT_REVIVE_INTERVAL` minutes (default 360). Floors that hold whatever the file says: `AFTER` is at least 30 minutes and at least `SENTINEL_RESIDENT_SENSOR_MAX_AGE` (60 when that is unset or invalid; an explicit 0 adds no floor beyond 30), the interval is at least 60. It is off by default (`AFTER` unset or 0). It keeps its own state in `/var/lib/atlas-revive` (`status`, `last`, `backoff`, the absence clock and a lock), writes the backoff before it restarts, measures the sensor itself with the shared `sentinel/resident-sensor.sh`, and never restarts because of a file the atlas account owns. The next escalation run turns a revive into one `resident.revived` warning on the bus (listed in the daily digest) and a heartbeat line. The session that the revive starts finds `Session restarted by Atlas revive at <time>` in its `BOOT` file and its first prompt instead of a reboot message (D-AM-55, D-AM-56, D-AM-57, D-AM-58, D-AM-59, D-AM-61, D-AM-62, D-AM-63, D-AM-64, D-AM-65, D-AM-66).
+
+### Changed
+
+- [T-AM-21] `examples/systemd/atlas-resident.service` gets `SuccessExitStatus=1` and `RestartForceExitStatus=1`: `screen` exits 1 on SIGTERM, so a deliberate stop or restart is a success; a launcher exit 1 (network down) is still restarted (D-AM-60).
+- [T-AM-21] The escalation sources the shared measurement in `sentinel/resident-sensor.sh` and checks `SENTINEL_RESIDENT_REVIVE_AFTER` and `SENTINEL_RESIDENT_REVIVE_INTERVAL`: a value that is not a number of minutes is named in a heartbeat line and switches the revive off (D-AM-57, D-AM-65).
+- [T-AM-21] `install.sh` installs the revive units with the other units and enables the timer only when `sentinel.env` has `SENTINEL_RESIDENT_UNIT=atlas-resident.service`. It refuses a `--state` or `--code` that equals, contains or lies inside `/var/lib/atlas-revive`, and installs no revive units (and removes existing ones) for an in-place code tree (`--code` equal to the checkout) that a non-root account owns or can write. `uninstall.sh` removes the two units and only the revive's own files in its state directory, then the directory if it is empty (D-AM-64).
+
+### Fixed
+
+- [T-AM-21] A resident that was alive but blocked by a usage limit or an expired login stayed down until a human typed into it; nothing woke its session again. The revive restarts it (D-AM-54, D-AM-55).
+- [T-AM-21] A deliberate stop or restart of `atlas-resident.service` raised a `systemd.unit-failed` alert because `screen` exits 1 on SIGTERM; with the new unit lines it no longer does (D-AM-60).
+
+Known limits (D-AM-67): the ancestor directories of the code path are not checked, so keep the code under a root-owned path such as `/opt/atlas`. It is not yet verified on a live host that `systemctl try-restart` works under the hardening of the revive unit; see the smoke test in `docs/resident.md`.
+
+### Upgrade notes
+
+- Run from the new checkout of the tag (verify it first, see the README): re-run `sudo ./install.sh` with the same options as the existing installation (`--code`, `--state`, `--user`, and `--with-apache`, `--install-cron` or `--resident-user ...` only if you used them before). The sudoers drop-ins and the crontab entry are unchanged in this release (no sudoers change, no new sudo rule); the new files are the two revive units.
+- New units: `/etc/systemd/system/atlas-resident-revive.service` and `/etc/systemd/system/atlas-resident-revive.timer`. The installer enables the timer only when `sentinel.env` already has `SENTINEL_RESIDENT_UNIT=atlas-resident.service`; otherwise it says so, and after you set that key you enable it with `sudo systemctl enable --now atlas-resident-revive.timer`. The installer never disables it.
+- The revive does nothing until you set `SENTINEL_RESIDENT_REVIVE_AFTER` in `sentinel.env` (120 is recommended in `docs/resident.md`; `SENTINEL_RESIDENT_REVIVE_INTERVAL` is optional). An in-place install (`--code` equal to the checkout) of a tree that a non-root account owns or can write installs no revive units and prints a warning; install with a separate root-owned `--code` (for example `./install.sh --code /opt/atlas`) to get the revive. If revive unit files from an earlier run exist in such a case, the same run disables the revive timer and removes both unit files, so a root unit never points at an operator-owned tree.
+- The resident unit file is re-rendered only when `install.sh` runs with `--resident-user NAME --permission-mode MODE` again. Otherwise add the two lines `SuccessExitStatus=1` and `RestartForceExitStatus=1` under `[Service]` with `sudo systemctl edit atlas-resident.service`; without them every stop or revive of the resident raises one `systemd.unit-failed` alert.
+- The first `atlas.py check` after the upgrade shows the changed code tree (the new `sentinel/revive.py` and `sentinel/resident-sensor.sh`, changed scripts) and the two new unit files in the watched systemd directory. Review it with `atlas.py show`, then `bless` once.
+- The Claude Code plugin is 0.5.3: restart the resident session (`sudo systemctl restart atlas-resident.service`) to load the new plugin skill text.
+- The taint gate is unchanged: `copy-unresolved` denials behave as in 0.5.2.
+- Once on a new host, run the smoke test in `docs/resident.md` (`sudo systemctl start atlas-resident-revive.service`, then read `/var/lib/atlas-revive/status` and `journalctl -u atlas-resident-revive`).
+
 ## [0.5.2] - 2026-12-12
 
 ### Added
