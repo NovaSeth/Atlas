@@ -789,6 +789,8 @@ class ReviveUsage(Base):
             capture_output=True,
             text=True,
             timeout=60,
+            # the unit runs it with UMask=0022; an in-process atlas.py main() earlier in the suite leaves 027 (D-AM-71)
+            preexec_fn=lambda: os.umask(0o022),
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(oct(stat.S_IMODE(d.stat().st_mode)), "0o755")
